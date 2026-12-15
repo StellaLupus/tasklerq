@@ -31,17 +31,19 @@ use tasklerq::security_audit::Audit;
 use tasklerq::storage;
 use tasklerq::storage::repositories::households::{self, NewOwner};
 use tasklerq::storage::repositories::{items, lists, tokens};
-use testcontainers::core::{IntoContainerPort, WaitFor};
+use testcontainers::core::{IntoContainerPort, Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use tower::ServiceExt;
 use uuid::Uuid;
 
 static DATABASE: OnceCell<SharedDatabase> = OnceCell::const_new();
+static TEMPLATE_LOCK: Mutex<()> = Mutex::const_new(());
 static NEXT_HOUSEHOLD: AtomicI64 = AtomicI64::new(1);
 static NEXT_TELEGRAM: AtomicI64 = AtomicI64::new(1);
 static CONTAINER_ID: OnceLock<String> = OnceLock::new();
+static DB_REAPER: OnceLock<std::sync::mpsc::Sender<String>> = OnceLock::new();
 
 /// Удалить контейнер при выходе процесса. Статик не получает `Drop`, поэтому
 /// testcontainers сам контейнер не остановит, а Ryuk в Rust-крейте нет:
@@ -64,6 +66,22 @@ struct SharedDatabase {
 pub struct TestDb {
     /// Пул, привязанный к runtime текущего теста.
     pub pool: PgPool,
+    /// URL базы для передачи во внешние процессы и `Config`.
+    pub url: String,
+    /// Имя базы на тестовом сервере PostgreSQL.
+    pub db_name: String,
+    /// Имя временной базы, которую нужно удалить после завершения теста.
+    drop_db: Option<String>,
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if let Some(name) = self.drop_db.take()
+            && let Some(tx) = DB_REAPER.get()
+        {
+            let _ = tx.send(name);
+        }
+    }
 }
 
 /// Получить пул тестовой базы для текущего теста.
@@ -74,7 +92,12 @@ pub async fn db() -> TestDb {
         .connect(&shared.url)
         .await
         .expect("database should accept connections");
-    TestDb { pool }
+    TestDb {
+        pool,
+        url: shared.url.clone(),
+        db_name: "tasklerq".to_owned(),
+        drop_db: None,
+    }
 }
 
 /// Отдельная база с применёнными миграциями на том же сервере.
@@ -84,16 +107,23 @@ pub async fn db() -> TestDb {
 pub async fn isolated_db() -> TestDb {
     let shared = DATABASE.get_or_init(start_db).await;
     let name = format!("isolated_{}", Uuid::now_v7().simple());
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&shared.url)
-        .await
-        .expect("database should accept connections");
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    let admin_url = shared.url.replace("/tasklerq?", "/postgres?");
+    {
+        // PostgreSQL forbids concurrent CREATE DATABASE against the same TEMPLATE database.
+        let _guard = TEMPLATE_LOCK.lock().await;
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .expect("database should accept connections");
+        sqlx::query(&format!(
+            "CREATE DATABASE {name} WITH TEMPLATE tasklerq_template"
+        ))
         .execute(&admin)
         .await
-        .expect("isolated database should be created");
-    admin.close().await;
+        .expect("isolated database should be created from template");
+        admin.close().await;
+    }
 
     let url = shared.url.replace("/tasklerq?", &format!("/{name}?"));
     let pool = PgPoolOptions::new()
@@ -101,10 +131,12 @@ pub async fn isolated_db() -> TestDb {
         .connect(&url)
         .await
         .expect("isolated database should accept connections");
-    storage::migrations::run(&pool)
-        .await
-        .expect("migrations should apply");
-    TestDb { pool }
+    TestDb {
+        pool,
+        url,
+        db_name: name.clone(),
+        drop_db: Some(name),
+    }
 }
 
 /// Свежая база без применённых миграций на том же сервере.
@@ -119,15 +151,22 @@ pub async fn empty_db() -> TestDb {
         .connect(&url)
         .await
         .expect("empty database should accept connections");
-    TestDb { pool }
+    TestDb {
+        pool,
+        url,
+        db_name: name.clone(),
+        drop_db: Some(name),
+    }
 }
 
 /// Создать базу с уникальным именем на тестовом сервере.
 pub async fn create_database(name: &str) {
     let shared = DATABASE.get_or_init(start_db).await;
+    let admin_url = shared.url.replace("/tasklerq?", "/postgres?");
+    let _guard = TEMPLATE_LOCK.lock().await;
     let admin = PgPoolOptions::new()
         .max_connections(1)
-        .connect(&shared.url)
+        .connect(&admin_url)
         .await
         .expect("database should accept connections");
     sqlx::query(&format!("CREATE DATABASE {name}"))
@@ -173,18 +212,71 @@ pub fn new_member(name: &str) -> tasklerq::domain::identity::NewMember {
     }
 }
 
+fn start_db_reaper(admin_url: String) {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if DB_REAPER.set(tx).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("test-db-reaper".to_owned())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let Ok(pool) = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&admin_url)
+                    .await
+                else {
+                    return;
+                };
+                while let Ok(name) = rx.recv() {
+                    let _ =
+                        sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+                            .execute(&pool)
+                            .await;
+                }
+            });
+        });
+}
+
 async fn start_db() -> SharedDatabase {
-    let container = GenericImage::new("postgres", "18-alpine")
+    let durable = std::env::var_os("TASKLERQ_TEST_DURABLE_PG").is_some();
+    let request = GenericImage::new("postgres", "18-alpine")
         .with_exposed_port(5432.tcp())
         .with_wait_for(WaitFor::message_on_stderr(
             "database system is ready to accept connections",
         ))
         .with_env_var("POSTGRES_USER", "tasklerq")
         .with_env_var("POSTGRES_PASSWORD", "tasklerq")
-        .with_env_var("POSTGRES_DB", "tasklerq")
-        .start()
-        .await
-        .expect("postgres container should start");
+        .with_env_var("POSTGRES_DB", "tasklerq");
+    let container = if durable {
+        request
+            .with_cmd(["postgres", "-c", "max_connections=300"])
+            .start()
+            .await
+    } else {
+        request
+            .with_mount(Mount::tmpfs_mount("/var/lib/postgresql/18/docker"))
+            .with_cmd([
+                "postgres",
+                "-c",
+                "fsync=off",
+                "-c",
+                "synchronous_commit=off",
+                "-c",
+                "full_page_writes=off",
+                "-c",
+                "max_connections=300",
+            ])
+            .start()
+            .await
+    }
+    .expect("postgres container should start");
 
     if CONTAINER_ID.set(container.id().to_owned()).is_ok() {
         // SAFETY: обработчик не паникует и только запускает `docker rm`.
@@ -205,6 +297,40 @@ async fn start_db() -> SharedDatabase {
         .await
         .expect("migrations should apply");
     pool.close().await;
+
+    // Clone the freshly migrated database into a read-only template so `isolated_db()`
+    // can create pre-migrated databases without re-running all migrations per test.
+    let admin_url = url.replace("/tasklerq?", "/postgres?");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("database should accept connections");
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) \
+         FROM pg_stat_activity \
+         WHERE datname = 'tasklerq' AND pid <> pg_backend_pid()",
+    )
+    .execute(&admin)
+    .await
+    .expect("disconnect leftover sessions from tasklerq");
+    for attempt in 0..20 {
+        match sqlx::query("CREATE DATABASE tasklerq_template WITH TEMPLATE tasklerq")
+            .execute(&admin)
+            .await
+        {
+            Ok(_) => break,
+            Err(err)
+                if attempt < 19 && err.to_string().contains("being accessed by other users") =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(err) => panic!("template database should be created: {err}"),
+        }
+    }
+    admin.close().await;
+
+    start_db_reaper(admin_url);
 
     SharedDatabase {
         url,

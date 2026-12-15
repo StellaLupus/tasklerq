@@ -7,6 +7,9 @@ description = "Семейные задачи и покупки: Telegram, Home A
 license = "MIT"
 publish = false
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1.0.104"
 arc-swap = "1.9.5"
@@ -45,3 +48,26 @@ libc = "0.2"
 testcontainers = "0.28.0"
 tower = { version = "0.5.3", features = ["util"] }
 wiremock = "0.6.5"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
+
+# Hot CPU dependencies in dev/test runs (Argon2id, AEAD, TLS/crypto, Postgres driver, regex).
+[profile.dev.package.argon2]
+opt-level = 2
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.ring]
+opt-level = 2
+[profile.dev.package.sqlx-postgres]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.blake2]
+opt-level = 2

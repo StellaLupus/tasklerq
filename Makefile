@@ -32,7 +32,7 @@ build: ## Собрать release-бинарник
 	cargo build --release --locked
 
 load: ## Нагрузочный тест webhook (10 пользователей, 10 000 задач, 50/с)
-	cargo test --release --locked --test load_webhook -- --ignored --nocapture
+	TASKLERQ_TEST_DURABLE_PG=1 cargo test --release --locked --test load_webhook -- --ignored --nocapture
 
 deps: ## Показать дубли критичных зависимостей
 	cargo tree --duplicates
