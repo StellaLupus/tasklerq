@@ -9783,6 +9783,211 @@ async fn sync_does_not_close_snooze_copy_of_a_different_occurrence() {
     assert!(!html.contains("✅ Выполнено"), "{html}");
 }
 
+/// Получатель сменил чат: при выполнении задачи другим участником старая копия
+/// пропускается, а в новый (и старый) чат не ставятся ни правка, ни удаление.
+/// При неизменном чате правка и отложенное удаление ставятся в прежний чат.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_skips_notice_after_recipient_changed_chat_on_complete() {
+    let db = support::isolated_db().await;
+    let mut stand = shared_task_stand(&db, "Вынести мусор").await;
+    let old_chat = stand.bot.chat;
+    let new_chat = support::next_telegram_id();
+    sqlx::query("UPDATE users SET telegram_chat_id = $2 WHERE id = $1")
+        .bind(stand.household.owner_id)
+        .bind(new_chat)
+        .execute(&db.pool)
+        .await
+        .expect("change chat");
+
+    let done_at = stand.at + Duration::minutes(1);
+    stand.member.advance(Duration::minutes(1));
+    let member_html = message_html(&stand.member, stand.member_msg);
+    stand
+        .member
+        .press_data(&button_of(&member_html, "Выполнено"), stand.member_msg)
+        .await;
+
+    let deletes_old_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND kind = 'delete'")
+            .bind(old_chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("deletes old before");
+
+    let stats = sync_tick(&mut stand, done_at).await;
+    assert_eq!(stats.synced, 0, "{stats:?}");
+    let rows = notice_closed_rows(&db.pool, old_chat, stand.bot_msg).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].0.is_none(), "delivery must remain open: {rows:?}");
+    assert_eq!(edit_count(&db.pool, new_chat).await, 0);
+    assert_eq!(edit_count(&db.pool, old_chat).await, 0);
+    let deletes_new: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND kind = 'delete'")
+            .bind(new_chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("deletes new");
+    let deletes_old_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND kind = 'delete'")
+            .bind(old_chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("deletes old after");
+    assert_eq!(deletes_new, 0);
+    assert_eq!(deletes_old_after, deletes_old_before);
+    assert!(
+        notice_expire_rows(&db.pool, old_chat, stand.bot_msg)
+            .await
+            .is_empty()
+    );
+
+    // При неизменном чате (совпадающем с o.chat_id) правка и удаление ставятся в него.
+    sqlx::query("UPDATE users SET telegram_chat_id = $2 WHERE id = $1")
+        .bind(stand.household.owner_id)
+        .bind(old_chat)
+        .execute(&db.pool)
+        .await
+        .expect("restore chat");
+    let stats = sync_tick(&mut stand, done_at + Duration::seconds(10)).await;
+    assert_eq!(stats.synced, 1, "{stats:?}");
+    assert_eq!(edit_count(&db.pool, old_chat).await, 1);
+    assert_eq!(edit_count(&db.pool, new_chat).await, 0);
+    let deletes = notice_expire_rows(&db.pool, old_chat, stand.bot_msg).await;
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    let rows = notice_closed_rows(&db.pool, old_chat, stand.bot_msg).await;
+    assert_eq!(rows[0].1.as_deref(), Some("completed"), "{rows:?}");
+}
+
+/// Получатель сменил чат: при переназначении задачи другому участнику старая
+/// копия пропускается без постановки правок и удалений в новый или старый чат.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_skips_notice_after_recipient_changed_chat_on_reassign() {
+    let db = support::isolated_db().await;
+    let mut stand = shared_task_stand(&db, "Полить цветы").await;
+    let old_chat = stand.bot.chat;
+    let new_chat = support::next_telegram_id();
+    sqlx::query("UPDATE users SET telegram_chat_id = $2 WHERE id = $1")
+        .bind(stand.household.owner_id)
+        .bind(new_chat)
+        .execute(&db.pool)
+        .await
+        .expect("change chat");
+
+    let reassign_at = stand.at + Duration::minutes(1);
+    update_assignee(
+        &db,
+        &stand.household,
+        &Actor::user(stand.member_id, UserRole::Member),
+        &stand.item,
+        Some(stand.member_id),
+        reassign_at,
+    )
+    .await;
+
+    let deletes_old_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND kind = 'delete'")
+            .bind(old_chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("deletes old before");
+
+    let stats = sync_tick(&mut stand, reassign_at).await;
+    assert_eq!(stats.synced, 0, "{stats:?}");
+    let rows = notice_closed_rows(&db.pool, old_chat, stand.bot_msg).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].0.is_none(), "delivery must remain open: {rows:?}");
+    assert_eq!(edit_count(&db.pool, new_chat).await, 0);
+    assert_eq!(edit_count(&db.pool, old_chat).await, 0);
+    let deletes_new: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND kind = 'delete'")
+            .bind(new_chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("deletes new");
+    let deletes_old_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND kind = 'delete'")
+            .bind(old_chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("deletes old after");
+    assert_eq!(deletes_new, 0);
+    assert_eq!(deletes_old_after, deletes_old_before);
+    assert!(
+        notice_expire_rows(&db.pool, old_chat, stand.bot_msg)
+            .await
+            .is_empty()
+    );
+
+    // При неизменном чате правка и отложенное удаление ставятся в прежний чат.
+    sqlx::query("UPDATE users SET telegram_chat_id = $2 WHERE id = $1")
+        .bind(stand.household.owner_id)
+        .bind(old_chat)
+        .execute(&db.pool)
+        .await
+        .expect("restore chat");
+    let stats = sync_tick(&mut stand, reassign_at + Duration::seconds(10)).await;
+    assert_eq!(stats.synced, 1, "{stats:?}");
+    assert_eq!(edit_count(&db.pool, old_chat).await, 1);
+    assert_eq!(edit_count(&db.pool, new_chat).await, 0);
+    let deletes = notice_expire_rows(&db.pool, old_chat, stand.bot_msg).await;
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    let rows = notice_closed_rows(&db.pool, old_chat, stand.bot_msg).await;
+    assert_eq!(rows[0].1.as_deref(), Some("assigned"), "{rows:?}");
+}
+
+/// Задержанная доставка: `d.updated_at` и `o.created_at` старше 48 часов, но
+/// `o.sent_at` внутри окна 47 часов — синхронизация закрывает копию.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_closes_delayed_notice_with_stale_updated_at_and_recent_sent_at() {
+    let db = support::isolated_db().await;
+    let mut stand = shared_task_stand(&db, "Проверить счётчики").await;
+    let done_at = stand.at + Duration::minutes(1);
+
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT d.outbox_seq FROM notification_deliveries d
+         JOIN outbox o ON o.seq = d.outbox_seq
+         WHERE o.chat_id = $1 AND o.message_id = $2",
+    )
+    .bind(stand.bot.chat)
+    .bind(stand.bot_msg)
+    .fetch_one(&db.pool)
+    .await
+    .expect("outbox seq");
+    sqlx::query("UPDATE notification_deliveries SET updated_at = $2 WHERE outbox_seq = $1")
+        .bind(seq)
+        .bind(done_at - Duration::hours(50))
+        .execute(&db.pool)
+        .await
+        .expect("backdate delivery updated_at");
+    sqlx::query("UPDATE outbox SET created_at = $2, sent_at = $3 WHERE seq = $1")
+        .bind(seq)
+        .bind(done_at - Duration::hours(50))
+        .bind(done_at - Duration::hours(30))
+        .execute(&db.pool)
+        .await
+        .expect("backdate outbox");
+
+    stand.member.advance(Duration::minutes(1));
+    let member_html = message_html(&stand.member, stand.member_msg);
+    stand
+        .member
+        .press_data(&button_of(&member_html, "Выполнено"), stand.member_msg)
+        .await;
+
+    let stats = sync_tick(&mut stand, done_at).await;
+    assert_eq!(stats.synced, 1, "{stats:?}");
+    assert_eq!(edit_count(&db.pool, stand.bot.chat).await, 1);
+    let deletes = notice_expire_rows(&db.pool, stand.bot.chat, stand.bot_msg).await;
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    let rows = notice_closed_rows(&db.pool, stand.bot.chat, stand.bot_msg).await;
+    assert_eq!(rows[0].1.as_deref(), Some("completed"), "{rows:?}");
+    let html = message_html(&stand.bot, stand.bot_msg);
+    assert!(
+        html.contains("✅ Выполнено: Проверить счётчики · Маша"),
+        "{html}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Шаг синхронизации сводок `sync_digests` (0019, design решение 6, пункт 5.1).
 // ---------------------------------------------------------------------------

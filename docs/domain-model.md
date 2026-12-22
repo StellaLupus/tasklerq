@@ -448,8 +448,12 @@ notice`, действие `notice_close`): выполняется и после 
 `UNIQUE NULLS NOT DISTINCT` (PostgreSQL 15+). Составные внешние ключи
 `(user_id, household_id)` и `(item_id, household_id)` не дают записать
 получателя или элемент из чужого household. `outbox_seq` ссылается на
-поставленное сообщение; после retention outbox ссылка обнуляется, а запись
-доставки остаётся для аудита дедупликации. Завершённые доставки (`sent`,
+поставленное сообщение; пока строка `outbox` жива (срок завершённых строк
+`outbox` считается от `sent_at`/`dead_at`, а для `skipped` — от `created_at`,
+не меньше 48 часов от этого момента), связанная `sent`-доставка не удаляется.
+После удаления строки `outbox` внешний ключ обнуляет `outbox_seq`, и
+устаревшая `sent`-доставка удаляется в том же проходе retention (а более свежая
+остаётся для аудита дедупликации). Завершённые доставки (`sent`,
 `cancelled`) хранятся 30 дней (`RETENTION_OUTBOX_DAYS`), но не меньше 48 часов
 при любом значении; `pending` не удаляются.
 
@@ -864,8 +868,8 @@ slot_time: time | null — время суток серии при заданн�
 | `capture_requests` | 30 дней | retention job вместе с черновиками. |
 | `llm_runs` | 90 дней | retention job. |
 | `item_events` | 365 дней | retention job. |
-| `outbox` sent, skipped, dead | 30 дней | retention job. |
-| `notification_deliveries` (sent, cancelled) | 30 дней | retention job. |
+| `outbox` sent, skipped, dead | 30 дней от `sent_at`/`dead_at` (для `skipped` — от `created_at`), не меньше 48 часов | retention job. |
+| `notification_deliveries` (sent, cancelled) | 30 дней (не меньше 48 часов; `sent` не удаляются, пока жива их строка `outbox`) | retention job. |
 | `notification_batches` без доставок | 30 дней | retention job. |
 | `invites` (used, revoked, expired) | 365 дней | retention job. |
 | `audit_events` | 365 дней | retention job. |

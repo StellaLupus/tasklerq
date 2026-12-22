@@ -819,6 +819,196 @@ async fn retention_keeps_finished_deliveries_younger_than_48_hours_with_one_day_
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_keeps_delayed_sent_outbox_and_linked_delivery_until_48h_after_sent_at() {
+    let db = support::isolated_db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+    let tag = Uuid::now_v7().to_string();
+    let config = RetentionConfig {
+        outbox_days: 1,
+        ..config()
+    };
+
+    // Задержанная отправка: поставлена 50 ч назад, но доставлена 30 ч назад.
+    // При RETENTION_OUTBOX_DAYS=1 (пол 48 ч от sent_at) должны выжить и строка
+    // outbox, и связанная sent-доставка с устаревшим updated_at.
+    let recent_seq: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (
+             chat_id, kind, payload, status, created_at, sent_at, message_id, dedupe_key
+         )
+         VALUES (1, 'message', '{}'::jsonb, 'sent', $1, $2, 101, $3)
+         RETURNING seq",
+    )
+    .bind(now - Duration::hours(50))
+    .bind(now - Duration::hours(30))
+    .bind(format!("{tag}:delayed-recent"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("delayed recent outbox");
+    let recent_delivery = insert_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        "delayed-recent",
+        "sent",
+        now - Duration::hours(50),
+        false,
+        Some(recent_seq),
+    )
+    .await;
+
+    // Отправка старше 48 ч от sent_at: в одном проходе удаляются и outbox,
+    // и связанная sent-доставка (после ON DELETE SET NULL).
+    let old_seq: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (
+             chat_id, kind, payload, status, created_at, sent_at, message_id, dedupe_key
+         )
+         VALUES (1, 'message', '{}'::jsonb, 'sent', $1, $2, 102, $3)
+         RETURNING seq",
+    )
+    .bind(now - Duration::hours(60))
+    .bind(now - Duration::hours(50))
+    .bind(format!("{tag}:delayed-old"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("delayed old outbox");
+    let old_delivery = insert_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        "delayed-old",
+        "sent",
+        now - Duration::hours(50),
+        false,
+        Some(old_seq),
+    )
+    .await;
+
+    retention::run(&db.pool, &config, now)
+        .await
+        .expect("retention");
+
+    let recent_outbox_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM outbox WHERE seq = $1)")
+            .bind(recent_seq)
+            .fetch_one(&db.pool)
+            .await
+            .expect("recent outbox exists");
+    assert!(
+        recent_outbox_exists,
+        "delayed sent outbox row with sent_at 30h ago must survive"
+    );
+    let recent_delivery_outbox_seq: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT outbox_seq FROM notification_deliveries WHERE id = $1")
+            .bind(recent_delivery)
+            .fetch_optional(&db.pool)
+            .await
+            .expect("recent delivery");
+    assert_eq!(
+        recent_delivery_outbox_seq,
+        Some(Some(recent_seq)),
+        "linked sent delivery must survive while its outbox row is alive"
+    );
+
+    let old_outbox_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM outbox WHERE seq = $1)")
+            .bind(old_seq)
+            .fetch_one(&db.pool)
+            .await
+            .expect("old outbox exists");
+    assert!(
+        !old_outbox_exists,
+        "sent outbox row with sent_at 50h ago must be purged"
+    );
+    let old_delivery_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM notification_deliveries WHERE id = $1)")
+            .bind(old_delivery)
+            .fetch_one(&db.pool)
+            .await
+            .expect("old delivery exists");
+    assert!(
+        !old_delivery_exists,
+        "linked sent delivery must be purged in the same pass once its outbox row is deleted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_purges_dead_by_dead_at_and_skipped_by_created_at() {
+    let db = support::isolated_db().await;
+    let now = Utc::now();
+    let tag = Uuid::now_v7().to_string();
+    let config = RetentionConfig {
+        outbox_days: 1,
+        ..config()
+    };
+
+    let dead_recent: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (chat_id, kind, payload, status, created_at, dead_at, dedupe_key)
+         VALUES (1, 'message', '{}'::jsonb, 'dead', $1, $2, $3)
+         RETURNING seq",
+    )
+    .bind(now - Duration::hours(50))
+    .bind(now - Duration::hours(30))
+    .bind(format!("{tag}:dead-recent"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("dead recent");
+
+    let dead_old: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (chat_id, kind, payload, status, created_at, dead_at, dedupe_key)
+         VALUES (1, 'message', '{}'::jsonb, 'dead', $1, $2, $3)
+         RETURNING seq",
+    )
+    .bind(now - Duration::hours(60))
+    .bind(now - Duration::hours(50))
+    .bind(format!("{tag}:dead-old"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("dead old");
+
+    let skipped_recent: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (chat_id, kind, payload, status, created_at, dedupe_key)
+         VALUES (1, 'message', '{}'::jsonb, 'skipped', $1, $2)
+         RETURNING seq",
+    )
+    .bind(now - Duration::hours(30))
+    .bind(format!("{tag}:skipped-recent"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("skipped recent");
+
+    let skipped_old: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (chat_id, kind, payload, status, created_at, dedupe_key)
+         VALUES (1, 'message', '{}'::jsonb, 'skipped', $1, $2)
+         RETURNING seq",
+    )
+    .bind(now - Duration::hours(50))
+    .bind(format!("{tag}:skipped-old"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("skipped old");
+
+    retention::run(&db.pool, &config, now)
+        .await
+        .expect("retention");
+
+    for (label, seq, expected) in [
+        ("dead_recent", dead_recent, true),
+        ("dead_old", dead_old, false),
+        ("skipped_recent", skipped_recent, true),
+        ("skipped_old", skipped_old, false),
+    ] {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM outbox WHERE seq = $1)")
+                .bind(seq)
+                .fetch_one(&db.pool)
+                .await
+                .expect(label);
+        assert_eq!(exists, expected, "{label} exists={expected}");
+    }
+}
+
 /// Выпустить callback-токен на действие в заданный момент.
 async fn issue_callback_token(
     pool: &PgPool,

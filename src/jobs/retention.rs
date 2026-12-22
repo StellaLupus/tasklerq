@@ -246,6 +246,11 @@ async fn run_in_tx(
     // меньше 48 часов). `pending` не трогаем никогда:
     // запись может ждать тихих часов или ещё не наступившего вхождения.
     //
+    // Пока жива строка `outbox` задержанной отправки, `d.outbox_seq IS NOT NULL`,
+    // и связанная `sent`-доставка не удаляется по старому `d.updated_at`. После
+    // удаления строки `outbox` выше внешний ключ `ON DELETE SET NULL` обнуляет
+    // `outbox_seq`, и доставка удаляется в этом же проходе retention.
+    //
     // Доставки батча, который ещё жив (его `updated_at` обновило листание или
     // «✓ Выполнить все»), не удаляем: иначе страница сводного опустеет, хотя
     // сообщение пользователь всё ещё открывает. Действия по отдельным блокам
@@ -270,6 +275,7 @@ async fn run_in_tx(
         &mut *conn,
         "DELETE FROM notification_deliveries d
          WHERE d.status IN ('sent', 'cancelled') AND d.updated_at < $1
+           AND (d.status = 'cancelled' OR d.outbox_seq IS NULL)
            AND NOT EXISTS (
                SELECT 1 FROM notification_batches b
                WHERE b.id = d.batch_id AND b.updated_at >= $1

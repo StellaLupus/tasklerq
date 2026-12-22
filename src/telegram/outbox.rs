@@ -502,11 +502,15 @@ pub async fn counts(conn: &mut PgConnection) -> Result<Counts, sqlx::Error> {
     Ok(counts)
 }
 
-/// Удалить завершённые сообщения (отправленные, пропущенные и мёртвые) старше
-/// `cutoff`. Ожидающие доставки остаются.
+/// Удалить завершённые сообщения (`sent`, `skipped`, `dead`), у которых момент
+/// завершения старше `cutoff`: `sent_at` для отправленных, `dead_at` для
+/// мёртвых и `created_at` для пропущенных (или при отсутствии `sent_at`/
+/// `dead_at`). Ожидающие доставки (`pending`) остаются.
 pub async fn purge(conn: &mut PgConnection, cutoff: DateTime<Utc>) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "DELETE FROM outbox WHERE status IN ('sent', 'skipped', 'dead') AND created_at < $1",
+        "DELETE FROM outbox
+         WHERE status IN ('sent', 'skipped', 'dead')
+           AND COALESCE(sent_at, dead_at, created_at) < $1",
     )
     .bind(cutoff)
     .execute(conn)
