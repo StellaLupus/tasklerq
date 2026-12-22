@@ -924,6 +924,13 @@ CREATE INDEX notification_deliveries_pending_idx
 -- 0026: выборка шага синхронизации отправленных уведомлений.
 CREATE INDEX notification_deliveries_sent_idx
   ON notification_deliveries (updated_at) WHERE status = 'sent';
+-- 0028: выборки синхронизации по sent_at, связь доставок с outbox и поиск по (chat_id, message_id).
+CREATE INDEX outbox_sent_at_idx
+  ON outbox (sent_at) WHERE status = 'sent';
+CREATE INDEX notification_deliveries_outbox_seq_idx
+  ON notification_deliveries (outbox_seq) WHERE outbox_seq IS NOT NULL;
+CREATE INDEX outbox_chat_message_idx
+  ON outbox (chat_id, message_id) WHERE message_id IS NOT NULL;
 -- UNIQUE NULLS NOT DISTINCT (user_id, item_id, occurrence_key, kind)
 -- объявлен в 0008 как ограничение таблицы, а не отдельный индекс.
 
