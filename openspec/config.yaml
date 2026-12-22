@@ -5,24 +5,32 @@ context: |
   All artifacts must be written in ru.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+  Project: Tasklerq — семейный сервис для ведения задач, списков покупок/чек-листов и календаря.
+  Stack & architecture:
+  - Rust модульный монолит (axum + tokio + sqlx + PostgreSQL), фоновые задачи — воркеры в том же процессе.
+  - PostgreSQL — единственный source of truth (включая настройки и секреты `settings`, очереди Telegram, черновики, уведомления и outbox); внешний postgres:18-alpine.
+  - Консоль оператора `/admin`: отдельный закрытый SSR listener (`ADMIN_BIND_ADDR`, `askama`), управление household/участниками/токенами, настройка слотов LLM и Telegram без перезапуска, шифрование секретов в БД (XChaCha20-Poly1305 под `TASKLERQ_SECRET_KEY`), одноразовые ссылки `own_`/`adm_` и аудит.
+  - Telegram-бот: приватный чат, RichMessage-интерфейс (кнопки и редактирование сообщений) с адаптером и деградацией; webhook с X-Telegram-Bot-Api-Secret-Token или polling; настраивается в консоли (`settings`, `TelegramSupervisor`) или через `.env`; без настроенного бота работает в headless-режиме (HTTP API, HA-компонент, capture).
+  - Home Assistant: тонкий Python custom_component (`tasklerq-ha`) с нативными сущностями todo и calendar (синхронизация через REST API). HA Container без Supervisor/add-on/ingress.
+  - LLM-разбор: прямые OpenAI-совместимые слоты LLM (`primary`/`fallback`, контракт `capture-v4`, предохранитель, суточная квота, проверка замороженным smoke-набором). LLM только парсит текст и не пишет в БД/не вызывает инструменты; Rust валидирует результат (в Telegram — черновик с подтверждением, во внешнем/голосовом `POST /api/v1/capture` — `auto`/`draft` и fallback в одну позицию при недоступности LLM).
+  Domain & security constraints:
+  - Поддерживается `TENANCY_MODE=single|multi` (один или несколько household на своей инсталляции; без частных списков и публичного SaaS), роли `owner` и `member`, вход по `telegram_user_id`, приглашения через deep link.
+  - Идемпотентность: `update_id` Telegram, callback-токены, черновики, завершение задач и уведомления.
+  - Время: хранение в UTC, отображение и расчёт повторений по локальному времени (таймзона настраивается для household, например `Europe/Moscow`, и переопределяется у участника `users.timezone`).
+  - Язык: русский UI/документация (строки не хардкодить в бизнес-логике), английский код/схема БД/API.
+  - Безопасность и наблюдаемость: авторизация каждого запроса, изоляция household, секреты/PII/текст сообщений не попадают в логи.
+  - Окружение: Synology NAS, Docker Compose, reverse proxy с TLS.
+  Docs: `docs/architecture.md`, `docs/domain-model.md`, `docs/telegram-ux.md`, `docs/llm-capture.md`, `docs/home-assistant.md`, `docs/ha-api.md`, `docs/deployment.md`, `docs/roadmap.md`, `openspec/specs/`.
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+rules:
+  proposal:
+    - Always include a "Non-goals" section (e.g. end-user web/mobile UI, CalDAV, group chats, SaaS, HA add-on).
+  tasks:
+    - Break tasks into small, verifiable chunks.
+
+operations:
+  apply:
+    guidance:
+      - Cover scenarios in `openspec/specs/` with tests or explicit manual verification.
+      - Run consolidated integration tests via `cargo test --test integration <module>` (standalone binaries remain `cargo test --test <bin>`).
+      - Keep secrets, PII, and raw message text out of logs and diagnostics.
