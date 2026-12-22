@@ -2860,3 +2860,222 @@ async fn backend_debt_migration_applies_over_existing_outbox_and_deliveries() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// 0029: на чистой базе `closed_reason` принимает NULL, `completed`, `assigned`
+/// и новое значение `unassigned`, а недопустимое значение отклоняется CHECK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notice_unassigned_migration_allows_unassigned_and_rejects_invalid_reason() {
+    let db = support::empty_db().await;
+    migrations::run(&db.pool)
+        .await
+        .expect("migrations should apply on a clean database");
+
+    let (household_id, owner_id, tasks_list_id) = create_household_before_events(&db.pool).await;
+    let item_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source, position, version
+         )
+         VALUES ($1, $2, $3, 'Задача с назначением', 'open', 'normal', 'api', 0, 1)",
+    )
+    .bind(item_id)
+    .bind(household_id)
+    .bind(tasks_list_id)
+    .execute(&db.pool)
+    .await
+    .expect("item on clean database");
+
+    let delivery_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, 'assign:clean', 'assignment',
+                 'sent', now(), now(), now())",
+    )
+    .bind(delivery_id)
+    .bind(household_id)
+    .bind(owner_id)
+    .bind(item_id)
+    .execute(&db.pool)
+    .await
+    .expect("assignment delivery with NULL closed_reason");
+
+    for reason in [
+        None,
+        Some("completed"),
+        Some("assigned"),
+        Some("unassigned"),
+    ] {
+        sqlx::query(
+            "UPDATE notification_deliveries
+             SET closed_at = CASE WHEN $2 IS NULL THEN NULL ELSE now() END,
+                 closed_reason = $2
+             WHERE id = $1",
+        )
+        .bind(delivery_id)
+        .bind(reason)
+        .execute(&db.pool)
+        .await
+        .unwrap_or_else(|error| panic!("closed_reason = {reason:?} must be accepted: {error}"));
+    }
+
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT closed_reason FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("closed_reason after unassigned update");
+    assert_eq!(stored.as_deref(), Some("unassigned"));
+
+    let invalid =
+        sqlx::query("UPDATE notification_deliveries SET closed_reason = 'invalid' WHERE id = $1")
+            .bind(delivery_id)
+            .execute(&db.pool)
+            .await;
+    assert_check_violation(&invalid, "notification_deliveries_closed_reason");
+}
+
+/// 0029 применяется поверх схемы до 0028 с существующими доставками
+/// (`closed_reason` = NULL / `completed` / `assigned`): старые строки
+/// сохраняются без изменений, после миграции принимается `unassigned`,
+/// а недопустимое значение отклоняется CHECK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notice_unassigned_migration_applies_over_existing_deliveries() {
+    let db = support::empty_db().await;
+    let dir = std::env::temp_dir().join(format!(
+        "tasklerq-migrations-0028-unassigned-{}",
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("temporary migration directory");
+    copy_migrations_through(28, &dir);
+
+    let before = Migrator::new(dir.as_path())
+        .await
+        .expect("a migrator through 0028 should resolve");
+    before
+        .run(&db.pool)
+        .await
+        .context("migrations through 0028 should apply")
+        .expect("migrations through 0028");
+
+    let (household_id, owner_id, tasks_list_id) = create_household_before_events(&db.pool).await;
+    let item_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source, position, version
+         )
+         VALUES ($1, $2, $3, 'Задача до 0029', 'open', 'normal', 'api', 0, 1)",
+    )
+    .bind(item_id)
+    .bind(household_id)
+    .bind(tasks_list_id)
+    .execute(&db.pool)
+    .await
+    .expect("item before 0029");
+
+    let open_id = Uuid::now_v7();
+    let completed_id = Uuid::now_v7();
+    let assigned_id = Uuid::now_v7();
+    for (id, key, reason) in [
+        (open_id, "01-open", None),
+        (completed_id, "02-completed", Some("completed")),
+        (assigned_id, "03-assigned", Some("assigned")),
+    ] {
+        sqlx::query(
+            "INSERT INTO notification_deliveries (
+                 id, household_id, user_id, item_id, occurrence_key, kind,
+                 status, scheduled_at, closed_at, closed_reason, created_at, updated_at
+             )
+             VALUES (
+                 $1, $2, $3, $4, $5, 'assignment', 'sent', now(),
+                 CASE WHEN $6 IS NULL THEN NULL ELSE now() END,
+                 $6, now(), now()
+             )",
+        )
+        .bind(id)
+        .bind(household_id)
+        .bind(owner_id)
+        .bind(item_id)
+        .bind(key)
+        .bind(reason)
+        .execute(&db.pool)
+        .await
+        .unwrap_or_else(|error| panic!("delivery {key} before 0029 failed: {error}"));
+    }
+
+    MIGRATOR
+        .run(&db.pool)
+        .await
+        .expect("0029 must apply over existing deliveries");
+
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 29 AND success)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("0029 migration record lookup");
+    assert!(applied, "0029 must be recorded in _sqlx_migrations");
+
+    let existing: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
+        "SELECT id, closed_reason, closed_at IS NOT NULL
+         FROM notification_deliveries
+         WHERE id IN ($1, $2, $3)
+         ORDER BY occurrence_key",
+    )
+    .bind(open_id)
+    .bind(completed_id)
+    .bind(assigned_id)
+    .fetch_all(&db.pool)
+    .await
+    .expect("existing deliveries after 0029");
+    assert_eq!(
+        existing,
+        vec![
+            (open_id, None, false),
+            (completed_id, Some("completed".to_owned()), true),
+            (assigned_id, Some("assigned".to_owned()), true),
+        ],
+        "existing deliveries must keep their closed_reason and closed_at after 0029"
+    );
+
+    let unassigned_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, closed_at, closed_reason, created_at, updated_at
+         )
+         VALUES (
+             $1, $2, $3, $4, '04-unassigned', 'assignment',
+             'sent', now(), now(), 'unassigned', now(), now()
+         )",
+    )
+    .bind(unassigned_id)
+    .bind(household_id)
+    .bind(owner_id)
+    .bind(item_id)
+    .execute(&db.pool)
+    .await
+    .expect("unassigned closed_reason must be accepted after 0029");
+
+    let unknown = sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, closed_at, closed_reason, created_at, updated_at
+         )
+         VALUES (
+             $1, $2, $3, $4, '05-unknown', 'assignment',
+             'sent', now(), now(), 'unknown', now(), now()
+         )",
+    )
+    .bind(Uuid::now_v7())
+    .bind(household_id)
+    .bind(owner_id)
+    .bind(item_id)
+    .execute(&db.pool)
+    .await;
+    assert_check_violation(&unknown, "notification_deliveries_closed_reason");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
