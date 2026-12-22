@@ -450,9 +450,9 @@ async fn all_phrases_passed_records_a_fingerprint_and_updates_one_row() {
         "the same configuration gives the same fingerprint"
     );
 
-    let (parts_model, parts_kind, parts_host): (String, String, String) = sqlx::query_as(
+    let (parts_model, parts_kind, parts_url): (String, String, String) = sqlx::query_as(
         "SELECT fingerprint_parts->>'model', fingerprint_parts->>'kind',
-                fingerprint_parts->>'host'
+                fingerprint_parts->>'url'
          FROM llm_slot_checks WHERE slot = 'primary'",
     )
     .fetch_one(&db.pool)
@@ -461,8 +461,8 @@ async fn all_phrases_passed_records_a_fingerprint_and_updates_one_row() {
     assert_eq!(parts_model, "test/model");
     assert_eq!(parts_kind, "openai");
     assert!(
-        parts_host.starts_with("127.0.0.1"),
-        "the host is stored without path or credentials: {parts_host}"
+        parts_url.starts_with("http://127.0.0.1") && parts_url.ends_with("/v1"),
+        "the normalized route is stored without credentials or query: {parts_url}"
     );
 
     std::fs::remove_dir_all(&dir).ok();

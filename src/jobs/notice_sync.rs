@@ -10,10 +10,11 @@
 //! Кандидаты — доставки `reminder`/`snooze`/`assignment` со `status = 'sent'`,
 //! без сводного блока (`batch_id IS NULL`) и без отметки уборки
 //! (`dismissed_at IS NULL`), задача не событие, сообщение отправлено не старше
-//! 47 часов, получатель жив, в том же household и с чатом. Каждая запись
-//! обрабатывается в своей транзакции под `FOR UPDATE SKIP LOCKED` с повторной
-//! проверкой условий после блокировки. Правки идут с `resend_if_gone = false`:
-//! удалённое пользователем сообщение не возвращается.
+//! 47 часов, получатель жив, в том же household и с чатом, совпадающим с чатом
+//! доставки (`o.chat_id = u.telegram_chat_id`). Каждая запись обрабатывается в
+//! своей транзакции под `FOR UPDATE SKIP LOCKED` с повторной проверкой условий
+//! после блокировки. Правки идут с `resend_if_gone = false`: удалённое
+//! пользователем сообщение не возвращается.
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sqlx::{FromRow, PgConnection, PgPool};
@@ -31,8 +32,6 @@ use crate::telegram::bot::model::Ui;
 use crate::telegram::bot::notify;
 use crate::telegram::outbox::{self, Outgoing};
 
-/// Окно выборки по `updated_at`: запись должна быть свежей.
-const UPDATED_WINDOW_HOURS: i64 = 48;
 /// Сообщение должно быть отправлено не старше этого срока: автоудаление должно
 /// успеть до лимита Telegram в 48 часов.
 const SENT_WINDOW_HOURS: i64 = 47;
@@ -44,14 +43,23 @@ const SENT_WINDOW_HOURS: i64 = 47;
 /// блокировки. Условие `closed_at` отсекает закрытые доставки, чьё окно возврата
 /// уже истекло: возврат возможен только до `closed_at + UNDO_WINDOW_MINUTES`
 /// (для выполнения — до момента выполнения + окно, что не позже).
+///
+/// Предфильтра по `d.updated_at` нет: `updated_at` фиксируется при постановке
+/// в outbox и не обновляется при отправке, поэтому задержанная доставка с
+/// `o.sent_at` внутри 47 часов должна обслуживаться через `o.sent_at >= $1`
+/// (по частичному индексу `outbox_sent_at_idx`).
+///
+/// `o.chat_id = u.telegram_chat_id` отсекает уведомления, доставленные в
+/// прежний чат получателя: их `message_id` принадлежит старому чату, править
+/// или удалять его в новом нельзя, а в прежний чат сервис данные не шлёт.
 const CANDIDATE_WHERE: &str = "d.status = 'sent'
      AND d.kind IN ('reminder', 'snooze', 'assignment')
      AND d.batch_id IS NULL
      AND d.dismissed_at IS NULL
-     AND d.updated_at >= $1
      AND o.message_id IS NOT NULL
-     AND o.sent_at >= $2
-     AND (d.closed_at IS NULL OR d.closed_at > $3)
+     AND o.sent_at >= $1
+     AND o.chat_id = u.telegram_chat_id
+     AND (d.closed_at IS NULL OR d.closed_at > $2)
      AND l.kind IS DISTINCT FROM 'events'
      AND u.id IS NOT NULL AND u.deleted_at IS NULL
      AND u.household_id = d.household_id
@@ -67,6 +75,7 @@ struct SyncRow {
     closed_at: Option<DateTime<Utc>>,
     closed_reason: Option<String>,
     closed_by_event: Option<Uuid>,
+    outbox_chat_id: i64,
     outbox_message_id: Option<i64>,
     outbox_created_at: DateTime<Utc>,
 }
@@ -76,6 +85,7 @@ fn columns() -> String {
     format!(
         "{NOTICE_ROW_COLUMNS},
          d.closed_at, d.closed_reason, d.closed_by_event,
+         o.chat_id AS outbox_chat_id,
          o.message_id AS outbox_message_id,
          o.created_at AS outbox_created_at"
     )
@@ -90,7 +100,6 @@ fn from() -> String {
 /// сообщений. Ошибка одной записи логируется и не прерывает остальные, но
 /// возвращается наверх, чтобы тик сообщил её с названием шага.
 pub(crate) async fn sync(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    let updated_since = now - Duration::hours(UPDATED_WINDOW_HOURS);
     let sent_since = now - Duration::hours(SENT_WINDOW_HOURS);
     let closed_since = now - Duration::minutes(items::UNDO_WINDOW_MINUTES);
     let sql = format!(
@@ -98,7 +107,6 @@ pub(crate) async fn sync(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx:
         from = from()
     );
     let ids: Vec<Uuid> = sqlx::query_scalar(&sql)
-        .bind(updated_since)
         .bind(sent_since)
         .bind(closed_since)
         .fetch_all(pool)
@@ -107,7 +115,7 @@ pub(crate) async fn sync(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx:
     let mut changed = 0;
     let mut last_error = None;
     for id in ids {
-        match sync_row(pool, id, now, updated_since, sent_since, closed_since).await {
+        match sync_row(pool, id, now, sent_since, closed_since).await {
             Ok(rows) => changed += rows,
             Err(error) => {
                 tracing::error!(
@@ -133,20 +141,18 @@ async fn sync_row(
     pool: &PgPool,
     id: Uuid,
     now: DateTime<Utc>,
-    updated_since: DateTime<Utc>,
     sent_since: DateTime<Utc>,
     closed_since: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let sql = format!(
         "SELECT {columns} {from}
-         WHERE d.id = $4 AND {CANDIDATE_WHERE}
+         WHERE d.id = $3 AND {CANDIDATE_WHERE}
          FOR UPDATE OF d SKIP LOCKED",
         columns = columns(),
         from = from()
     );
     let row: Option<SyncRow> = sqlx::query_as(&sql)
-        .bind(updated_since)
         .bind(sent_since)
         .bind(closed_since)
         .bind(id)
@@ -453,7 +459,7 @@ async fn edit_closed(
 /// Чат, сообщение и Telegram-пользователь получателя (проверены выборкой).
 fn target(row: &SyncRow) -> (i64, i64, i64) {
     (
-        row.notice.telegram_chat_id.expect("chat checked"),
+        row.outbox_chat_id,
         row.outbox_message_id.expect("message_id checked"),
         row.notice.telegram_user_id.expect("telegram user checked"),
     )

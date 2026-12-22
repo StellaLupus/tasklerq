@@ -448,8 +448,12 @@ notice`, действие `notice_close`): выполняется и после 
 `UNIQUE NULLS NOT DISTINCT` (PostgreSQL 15+). Составные внешние ключи
 `(user_id, household_id)` и `(item_id, household_id)` не дают записать
 получателя или элемент из чужого household. `outbox_seq` ссылается на
-поставленное сообщение; после retention outbox ссылка обнуляется, а запись
-доставки остаётся для аудита дедупликации. Завершённые доставки (`sent`,
+поставленное сообщение; пока строка `outbox` жива (срок завершённых строк
+`outbox` считается от `sent_at`/`dead_at`, а для `skipped` — от `created_at`,
+не меньше 48 часов от этого момента), связанная `sent`-доставка не удаляется.
+После удаления строки `outbox` внешний ключ обнуляет `outbox_seq`, и
+устаревшая `sent`-доставка удаляется в том же проходе retention (а более свежая
+остаётся для аудита дедупликации). Завершённые доставки (`sent`,
 `cancelled`) хранятся 30 дней (`RETENTION_OUTBOX_DAYS`), но не меньше 48 часов
 при любом значении; `pending` не удаляются.
 
@@ -468,7 +472,8 @@ jsonb`, `created_at`. Типы: `household_created`, `member_joined`,
 `auth_failed`, `rate_limited`, `llm_validation_failed`,
 `auth_failure_threshold_exceeded`, `household_deleted`, `admin_login`,
 `admin_login_failed`, `admin_setup_code_failed`, `admin_account_created`,
-`admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed`.
+`admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed`,
+`owner_claim_issued`, `admin_telegram_link_issued`.
 
 Раздел «Журнал» владельца показывает события членства
 (`household_created`, `member_*`, `role_changed`, `invite_*`,
@@ -625,7 +630,7 @@ expires_at > now()) RETURNING ...` в одной транзакции с дей�
 | `notification_kind` | `reminder`, `digest`, `assignment`, `snooze` |
 | `notification_status` | `pending`, `sent`, `cancelled` |
 | `capture_job_status` | `pending`, `running`, `done`, `dead` |
-| `audit_event_type` | `household_created`, `member_joined`, `member_left`, `member_removed`, `role_changed`, `invite_created`, `invite_used`, `invite_revoked`, `token_created`, `token_revoked`, `auth_failed`, `rate_limited`, `llm_validation_failed`, `auth_failure_threshold_exceeded`, `household_deleted`, `admin_login`, `admin_login_failed`, `admin_setup_code_failed`, `admin_account_created`, `admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed` |
+| `audit_event_type` | `household_created`, `member_joined`, `member_left`, `member_removed`, `role_changed`, `invite_created`, `invite_used`, `invite_revoked`, `token_created`, `token_revoked`, `auth_failed`, `rate_limited`, `llm_validation_failed`, `auth_failure_threshold_exceeded`, `household_deleted`, `admin_login`, `admin_login_failed`, `admin_setup_code_failed`, `admin_account_created`, `admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed`, `owner_claim_issued`, `admin_telegram_link_issued` |
 
 ## 5. Инварианты
 
@@ -864,8 +869,8 @@ slot_time: time | null — время суток серии при заданн�
 | `capture_requests` | 30 дней | retention job вместе с черновиками. |
 | `llm_runs` | 90 дней | retention job. |
 | `item_events` | 365 дней | retention job. |
-| `outbox` sent, skipped, dead | 30 дней | retention job. |
-| `notification_deliveries` (sent, cancelled) | 30 дней | retention job. |
+| `outbox` sent, skipped, dead | 30 дней от `sent_at`/`dead_at` (для `skipped` — от `created_at`), не меньше 48 часов | retention job. |
+| `notification_deliveries` (sent, cancelled) | 30 дней (не меньше 48 часов; `sent` не удаляются, пока жива их строка `outbox`) | retention job. |
 | `notification_batches` без доставок | 30 дней | retention job. |
 | `invites` (used, revoked, expired) | 365 дней | retention job. |
 | `audit_events` | 365 дней | retention job. |
@@ -924,6 +929,13 @@ CREATE INDEX notification_deliveries_pending_idx
 -- 0026: выборка шага синхронизации отправленных уведомлений.
 CREATE INDEX notification_deliveries_sent_idx
   ON notification_deliveries (updated_at) WHERE status = 'sent';
+-- 0028: выборки синхронизации по sent_at, связь доставок с outbox и поиск по (chat_id, message_id).
+CREATE INDEX outbox_sent_at_idx
+  ON outbox (sent_at) WHERE status = 'sent';
+CREATE INDEX notification_deliveries_outbox_seq_idx
+  ON notification_deliveries (outbox_seq) WHERE outbox_seq IS NOT NULL;
+CREATE INDEX outbox_chat_message_idx
+  ON outbox (chat_id, message_id) WHERE message_id IS NOT NULL;
 -- UNIQUE NULLS NOT DISTINCT (user_id, item_id, occurrence_key, kind)
 -- объявлен в 0008 как ограничение таблицы, а не отдельный индекс.
 

@@ -269,7 +269,9 @@ fn decrypt_setting(
     let Some(blob) = row.secret.as_deref() else {
         return (None, SecretState::NotSet);
     };
-    let context = secret_context(SettingScope::Installation, None, key);
+    let Ok(context) = secret_context(SettingScope::Installation, None, key) else {
+        return (None, SecretState::Undecryptable);
+    };
     match cipher.decrypt(&context, blob) {
         Ok(secret) if !secret.expose().trim().is_empty() => (Some(secret), SecretState::Set),
         Ok(_) => (None, SecretState::NotSet),

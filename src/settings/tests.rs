@@ -331,12 +331,53 @@ fn secret_contexts_are_built_from_the_setting_scope() {
 
     assert_eq!(
         secret_context(SettingScope::Installation, None, key),
-        SecretContext::installation(key)
+        Ok(SecretContext::installation(key))
     );
     assert_eq!(
         secret_context(SettingScope::Household, Some(household), key),
-        SecretContext::household(household, key)
+        Ok(SecretContext::household(household, key))
     );
+    assert_eq!(
+        secret_context(SettingScope::Household, None, key),
+        Err(SecretContextError::MissingHouseholdId)
+    );
+    assert_eq!(
+        secret_context(SettingScope::Installation, Some(household), key),
+        Err(SecretContextError::UnexpectedHouseholdId)
+    );
+}
+
+#[test]
+fn secret_health_reports_undecryptable_for_mismatched_scope_and_household_id() {
+    let cipher = cipher();
+    let household = Uuid::from_u64_pair(1, 2);
+    let key = "llm.primary.token";
+    let installation_blob = cipher
+        .encrypt(
+            &SecretContext::installation(key),
+            &SecretString::new("sk-test-token"),
+        )
+        .expect("encryption");
+
+    let household_without_id = vec![StoredSecret {
+        scope: SettingScope::Household.as_str().to_owned(),
+        household_id: None,
+        key: key.to_owned(),
+        secret: installation_blob.clone(),
+    }];
+    let health = secret_health(&household_without_id, &cipher);
+    assert_eq!(health.secrets(), 1);
+    assert_eq!(health.problem(), Some(SecretProblem::Undecryptable));
+
+    let installation_with_id = vec![StoredSecret {
+        scope: SettingScope::Installation.as_str().to_owned(),
+        household_id: Some(household),
+        key: key.to_owned(),
+        secret: installation_blob,
+    }];
+    let health = secret_health(&installation_with_id, &cipher);
+    assert_eq!(health.secrets(), 1);
+    assert_eq!(health.problem(), Some(SecretProblem::Undecryptable));
 }
 
 /// Конфигурация с окружением, в котором Telegram задан только перечисленными

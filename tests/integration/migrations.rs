@@ -2656,3 +2656,207 @@ async fn digest_snapshot_migration_keeps_existing_deliveries_without_snapshot() 
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// 0028: частичные индексы outbox / notification_deliveries и два новых
+/// значения `audit_event_type` для аудита одноразовых ссылок консоли.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backend_debt_migration_adds_partial_indexes_and_audit_values() {
+    let db = support::empty_db().await;
+    migrations::run(&db.pool)
+        .await
+        .expect("migrations should apply on a clean database");
+
+    for (table, index_name, columns, predicate) in [
+        (
+            "outbox",
+            "outbox_sent_at_idx",
+            "(sent_at)",
+            "status = 'sent'",
+        ),
+        (
+            "notification_deliveries",
+            "notification_deliveries_outbox_seq_idx",
+            "(outbox_seq)",
+            "outbox_seq IS NOT NULL",
+        ),
+        (
+            "outbox",
+            "outbox_chat_message_idx",
+            "(chat_id, message_id)",
+            "message_id IS NOT NULL",
+        ),
+    ] {
+        let indexdef: Option<String> = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes
+             WHERE schemaname = 'public' AND tablename = $1 AND indexname = $2",
+        )
+        .bind(table)
+        .bind(index_name)
+        .fetch_optional(&db.pool)
+        .await
+        .unwrap_or_else(|error| panic!("lookup for {index_name} failed: {error}"));
+        let indexdef =
+            indexdef.unwrap_or_else(|| panic!("0028 must create {index_name} on {table}"));
+        assert!(
+            indexdef.contains(columns)
+                && indexdef.contains("WHERE")
+                && indexdef.contains(predicate),
+            "{index_name} must index {columns} with WHERE {predicate}: {indexdef}"
+        );
+    }
+
+    let values: Vec<String> =
+        sqlx::query_scalar("SELECT unnest(enum_range(NULL::audit_event_type))::text")
+            .fetch_all(&db.pool)
+            .await
+            .expect("audit_event_type values");
+    for expected in ["owner_claim_issued", "admin_telegram_link_issued"] {
+        assert!(
+            values.iter().any(|value| value == expected),
+            "audit_event_type must contain {expected}: {values:?}"
+        );
+    }
+}
+
+/// 0028 применяется поверх базы с данными до 0027: существующие строки
+/// `outbox` и `notification_deliveries` сохраняются без изменений.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backend_debt_migration_applies_over_existing_outbox_and_deliveries() {
+    let db = support::empty_db().await;
+    let dir = std::env::temp_dir().join(format!(
+        "tasklerq-migrations-0027-backend-debt-{}",
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("temporary migration directory");
+    copy_migrations_through(27, &dir);
+
+    let before = Migrator::new(dir.as_path())
+        .await
+        .expect("a migrator through 0027 should resolve");
+    before
+        .run(&db.pool)
+        .await
+        .context("migrations through 0027 should apply")
+        .expect("migrations through 0027");
+
+    let (household_id, owner_id, tasks_list_id) = create_household_before_events(&db.pool).await;
+    let sent_seq: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (chat_id, kind, payload, status, message_id, sent_at)
+         VALUES (1001, 'message', '{\"text\":\"hello\"}'::jsonb, 'sent', 42, now())
+         RETURNING seq",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("sent outbox row before 0028");
+    let pending_seq: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox (chat_id, kind, payload, status)
+         VALUES (1002, 'message', '{\"text\":\"queued\"}'::jsonb, 'pending')
+         RETURNING seq",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("pending outbox row before 0028");
+
+    let item_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source, position, version
+         )
+         VALUES ($1, $2, $3, 'Задача до 0028', 'open', 'normal', 'api', 0, 1)",
+    )
+    .bind(item_id)
+    .bind(household_id)
+    .bind(tasks_list_id)
+    .execute(&db.pool)
+    .await
+    .expect("item before 0028");
+
+    let linked_delivery_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, outbox_seq, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, '2026-11-20T09:00:00+00:00', 'reminder',
+                 'sent', now(), $5, now(), now())",
+    )
+    .bind(linked_delivery_id)
+    .bind(household_id)
+    .bind(owner_id)
+    .bind(item_id)
+    .bind(sent_seq)
+    .execute(&db.pool)
+    .await
+    .expect("linked delivery before 0028");
+
+    let unlinked_delivery_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, outbox_seq, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, NULL, 'digest:2026-11-20', 'digest',
+                 'pending', now(), NULL, now(), now())",
+    )
+    .bind(unlinked_delivery_id)
+    .bind(household_id)
+    .bind(owner_id)
+    .execute(&db.pool)
+    .await
+    .expect("unlinked delivery before 0028");
+
+    MIGRATOR
+        .run(&db.pool)
+        .await
+        .expect("0028 must apply over existing outbox and notification_deliveries");
+
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 28 AND success)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("0028 migration record lookup");
+    assert!(applied, "0028 must be recorded in _sqlx_migrations");
+
+    let outbox_rows: Vec<(i64, i64, String, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT seq, chat_id, status::text, message_id, sent_at IS NOT NULL
+         FROM outbox
+         WHERE seq IN ($1, $2)
+         ORDER BY seq",
+    )
+    .bind(sent_seq)
+    .bind(pending_seq)
+    .fetch_all(&db.pool)
+    .await
+    .expect("outbox rows after 0028");
+    assert_eq!(
+        outbox_rows,
+        vec![
+            (sent_seq, 1001, "sent".to_owned(), Some(42), true),
+            (pending_seq, 1002, "pending".to_owned(), None, false),
+        ],
+        "existing outbox rows must stay intact after 0028"
+    );
+
+    let delivery_rows: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
+        "SELECT id, status::text, outbox_seq
+         FROM notification_deliveries
+         WHERE id IN ($1, $2)
+         ORDER BY occurrence_key",
+    )
+    .bind(linked_delivery_id)
+    .bind(unlinked_delivery_id)
+    .fetch_all(&db.pool)
+    .await
+    .expect("delivery rows after 0028");
+    assert_eq!(
+        delivery_rows,
+        vec![
+            (linked_delivery_id, "sent".to_owned(), Some(sent_seq)),
+            (unlinked_delivery_id, "pending".to_owned(), None),
+        ],
+        "existing notification_deliveries rows must stay intact after 0028"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

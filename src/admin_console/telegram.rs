@@ -745,6 +745,9 @@ fn reject_setting(error: SettingError) -> Option<TelegramSubmitOutcome> {
         SettingError::Cipher { .. } => Some(rejected_bad_request(
             "Не удалось зашифровать секрет; ничего не сохранено.",
         )),
+        SettingError::InvalidScopeContext { key } => Some(rejected_bad_request(&format!(
+            "Не удалось сохранить секрет `{key}`: несогласованная область настройки."
+        ))),
         SettingError::Database(error) => {
             tracing::error!(%error, "telegram setting write failed");
             None

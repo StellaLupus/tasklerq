@@ -168,6 +168,22 @@ pub async fn revoke_household_token(
     Ok(result)
 }
 
+/// Токен household без секрета; чужой, несуществующий токен и мягко удалённый
+/// household — `NotFound`.
+pub async fn get_household_token(
+    pool: &PgPool,
+    mode: TenancyMode,
+    household_id: Option<Uuid>,
+    token_id: Uuid,
+) -> Result<ApiToken, DomainError> {
+    let mut conn = pool.acquire().await?;
+    let household = resolve_household(&mut conn, mode, household_id).await?;
+    crate::storage::repositories::tokens::find_by_id(&mut conn, token_id)
+        .await?
+        .filter(|token| token.household_id == household.id)
+        .ok_or(DomainError::NotFound)
+}
+
 /// Токены household без секретов.
 pub async fn list_tokens(
     pool: &PgPool,

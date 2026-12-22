@@ -12,13 +12,16 @@ use chrono::{DateTime, Utc};
 use qrcode::QrCode;
 use qrcode::render::svg;
 use serde::Deserialize;
+use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::config::TenancyMode;
 use crate::domain::error::DomainError;
+use crate::domain::identity::AuditEventType;
+use crate::domain::models::{Actor, ActorType};
 use crate::settings;
-use crate::storage::repositories::{households, users};
+use crate::storage::repositories::{audit, households, users};
 
 use super::codes::{self, Purpose};
 use super::router::AdminState;
@@ -109,11 +112,10 @@ pub(crate) async fn targets(state: &AdminState) -> Result<OwnerTargets, DomainEr
 /// Выпустить ссылку-claim для цели формы.
 ///
 /// Сначала проверяется готовность Telegram и существование household. Выпуск
-/// кода и проверка владельца (или пустой инсталляции) идут одной транзакцией:
-/// недействительная цель откатывает и новый код, и гашение прежнего. Подходящего
-/// значения `audit_event_type` для выпуска claim-ссылки нет, поэтому отдельное
-/// событие не пишется: `admin_recovery_issued` относится к восстановлению
-/// доступа, а не к назначению владельца.
+/// кода, проверка владельца (или пустой инсталляции) и запись события аудита
+/// `owner_claim_issued` (без кода и полной ссылки) идут одной транзакцией:
+/// недействительная цель откатывает и новый код, и гашение прежнего, не
+/// оставляя записи в аудите.
 pub(crate) async fn issue(
     state: &AdminState,
     target: &str,
@@ -156,11 +158,23 @@ pub(crate) async fn issue(
         tx.rollback().await?;
         return Ok(OwnerIssueOutcome::Rejected(message));
     }
-    tx.commit().await?;
     let outstanding = issued
         .record
         .expires_at
         .expect("an owner_claim code always has an expiry");
+    audit::record(
+        &mut tx,
+        household_id,
+        &Actor::system(ActorType::System),
+        AuditEventType::OwnerClaimIssued,
+        json!({
+            "target": if household_id.is_some() { "household" } else { "empty" },
+            "expires_at": outstanding,
+        }),
+        now,
+    )
+    .await?;
+    tx.commit().await?;
     let link = format!(
         "https://t.me/{}?start=own_{}",
         username.unwrap_or_default(),

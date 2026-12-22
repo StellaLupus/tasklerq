@@ -629,7 +629,10 @@ pub async fn read_secret_health(
 
 fn secret_health(secrets: &[StoredSecret], cipher: &SecretCipher) -> SecretHealth {
     let problem = secrets.iter().find_map(|secret| {
-        let context = secret_context(scope_of(&secret.scope), secret.household_id, &secret.key);
+        let Ok(context) = secret_context(scope_of(&secret.scope), secret.household_id, &secret.key)
+        else {
+            return Some(SecretProblem::Undecryptable);
+        };
         match cipher.decrypt(&context, &secret.secret) {
             Ok(_) => None,
             Err(SecretError::KeyMissing) => Some(SecretProblem::KeyMissing),
@@ -704,7 +707,10 @@ pub async fn rotate_secret_key(
     let mut report = RotationReport::default();
 
     for secret in &secrets {
-        let context = secret_context(scope_of(&secret.scope), secret.household_id, &secret.key);
+        let context = secret_context(scope_of(&secret.scope), secret.household_id, &secret.key)
+            .map_err(|_| RotationError::Undecryptable {
+                setting: rotation_setting_label(secret),
+            })?;
         let plaintext = cipher
             .decrypt(&context, &secret.secret)
             .map_err(|error| rotation_error(secret, error))?;
@@ -760,24 +766,35 @@ fn scope_of(scope: &str) -> SettingScope {
     }
 }
 
+/// Несогласованная пара области настройки и `household_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+enum SecretContextError {
+    /// Для уровня `household` не передан `household_id`.
+    #[error("household setting requires household_id")]
+    MissingHouseholdId,
+    /// Для уровня `installation` передан лишний `household_id`.
+    #[error("installation setting must not have household_id")]
+    UnexpectedHouseholdId,
+}
+
 /// Контекст шифротекста по уровню строки.
 ///
-/// Единственное место построения AAD: запись, чтение слота и проверка
-/// readiness используют одну функцию, поэтому уровень из перечня ключей и
-/// уровень строки не расходятся. У household-ключа без идентификатора
-/// контекста строки не существует, и такой вызов остаётся инсталляционным —
-/// согласованность уровня обеспечивает CHECK таблицы при чтении и будущий
-/// писатель household-настроек при записи.
+/// Единственное место построения AAD: запись, чтение слота, чтение Telegram,
+/// ротация и проверка readiness используют одну функцию, поэтому уровень из
+/// перечня ключей и уровень строки не расходятся. Несогласованная пара
+/// `(scope, household_id)` отклоняется явно без отката к инсталляционному AAD.
 fn secret_context(
     scope: SettingScope,
     household_id: Option<uuid::Uuid>,
     key: &str,
-) -> SecretContext {
+) -> Result<SecretContext, SecretContextError> {
     match (scope, household_id) {
+        (SettingScope::Installation, None) => Ok(SecretContext::installation(key)),
         (SettingScope::Household, Some(household_id)) => {
-            SecretContext::household(household_id, key)
+            Ok(SecretContext::household(household_id, key))
         }
-        _ => SecretContext::installation(key),
+        (SettingScope::Household, None) => Err(SecretContextError::MissingHouseholdId),
+        (SettingScope::Installation, Some(_)) => Err(SecretContextError::UnexpectedHouseholdId),
     }
 }
 
@@ -827,7 +844,11 @@ pub async fn write_secret(
             reason: "expected a non-empty string".to_owned(),
         });
     }
-    let context = secret_context(descriptor.scope, None, descriptor.name);
+    let context = secret_context(descriptor.scope, None, descriptor.name).map_err(|_| {
+        SettingError::InvalidScopeContext {
+            key: descriptor.name,
+        }
+    })?;
     let blob = cipher
         .encrypt(&context, value)
         .map_err(|error| match error {
@@ -959,6 +980,12 @@ pub enum SettingError {
         /// Имя настройки.
         key: &'static str,
     },
+    /// Несогласованная пара области настройки и `household_id`.
+    #[error("invalid scope context for secret setting `{key}`")]
+    InvalidScopeContext {
+        /// Имя настройки.
+        key: &'static str,
+    },
     /// Ошибка шифрования, кроме отсутствующего ключа.
     #[error("cannot encrypt secret setting `{key}`: {source}")]
     Cipher {
@@ -1087,7 +1114,12 @@ fn resolve_slot(
         Some(row) => match row.secret.as_deref() {
             None => (None, SecretState::NotSet),
             Some(blob) => {
-                let context = secret_context(SettingScope::Installation, None, keys.token);
+                let Ok(context) = secret_context(SettingScope::Installation, None, keys.token)
+                else {
+                    return EffectiveSlot::Unavailable {
+                        problem: SlotProblem::SecretUndecryptable,
+                    };
+                };
                 match cipher.decrypt(&context, blob) {
                     Ok(secret) => (Some(secret), SecretState::Set),
                     Err(SecretError::KeyMissing) => {

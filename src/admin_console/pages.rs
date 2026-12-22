@@ -1802,6 +1802,9 @@ fn setting_error_message(error: &SettingError) -> Option<String> {
         SettingError::SecretKeyMissing { key } => Some(format!(
             "Не удалось сохранить секрет `{key}`: нужен ключ шифрования TASKLERQ_SECRET_KEY."
         )),
+        SettingError::InvalidScopeContext { key } => Some(format!(
+            "Не удалось сохранить секрет `{key}`: несогласованная область настройки."
+        )),
         SettingError::Cipher { key, .. } => Some(format!(
             "Не удалось зашифровать секрет `{key}`; ничего не сохранено."
         )),

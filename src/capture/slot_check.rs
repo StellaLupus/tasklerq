@@ -16,10 +16,13 @@
 //! проверка идёт в контейнере, где исходников `tests/` нет. `--set PATH` —
 //! переопределение для разработки.
 //!
-//! Отпечаток слота ([`fingerprint`]) переиспользуется статусом проверки в 9.4:
-//! он сравнивает отпечаток действующей конфигурации с сохранённым. В отпечаток
-//! входят вид слота, модель, хост адреса, хеш контракта, хеш набора, таймаут и
-//! стандарт сравнения названий; токен и квота не входят.
+//! Отпечаток слота ([`fingerprint`]) переиспользуется статусом проверки в 9.4
+//! и переносом предохранителя при пересборке цепочки: он сравнивает отпечаток
+//! действующей конфигурации с сохранённым или прежним. В отпечаток входят вид
+//! слота, модель, нормализованный маршрут адреса (`scheme://host[:port]/path`
+//! без учётных данных, query, fragment и хвостового `/` кроме корня `/`), хеши
+//! `query`, `extra_json`, контракта и набора, таймаут и стандарт сравнения
+//! названий; токен, квота и открытые значения `query`/`extra_json` не входят.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -424,14 +427,23 @@ async fn save(
 }
 
 /// Части отпечатка слота; сам отпечаток — SHA-256 этих частей.
+///
+/// Открытые значения `query`, `extra_json`, учётных данных URL, `fragment` и
+/// токена сюда не попадают — ни в JSON `llm_slot_checks.fingerprint_parts`, ни
+/// в `Debug`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FingerprintParts {
     /// Вид слота; сейчас только `openai`.
     pub kind: &'static str,
     /// Имя модели.
     pub model: String,
-    /// Хост адреса без пути, учётных данных и query.
-    pub host: String,
+    /// Нормализованный маршрут `scheme://host[:port]/path` без учётных данных,
+    /// `query`, `fragment` и хвостового `/` (кроме корня `/`).
+    pub url: String,
+    /// SHA-256 (hex) непустой строки `query` адреса слота.
+    pub query_hash: Option<String>,
+    /// SHA-256 (hex) канонического JSON непустого `extra_json` слота.
+    pub extra_json_hash: Option<String>,
     /// SHA-256 шаблона промпта и схемы контракта.
     pub contract_hash: String,
     /// SHA-256 содержимого файла smoke-набора.
@@ -460,9 +472,13 @@ pub struct SlotFingerprint {
 
 /// Отпечаток конфигурации слота, контракта, набора и стандарта сравнения.
 ///
-/// Токен и квота намеренно не входят: смена токена не делает проверку
-/// устаревшей, а квота относится к household, а не к слоту. Стандарт входит:
-/// смена режима сравнения названий — другая проверка, как смена модели.
+/// Включает вид слота, модель, нормализованный маршрут
+/// `scheme://host[:port]/path`, хеши `query` и `extra_json`, хеши контракта и
+/// набора, таймаут и стандарт сравнения названий. Токен, учётные данные и
+/// `fragment` URL, а также квота намеренно не входят: смена токена не делает
+/// проверку устаревшей и не сбрасывает предохранитель, а квота относится к
+/// household, а не к слоту. Открытые значения `query` и `extra_json` в
+/// отпечаток и его части не попадают.
 pub fn fingerprint(
     slot: &SlotConfig,
     contract_hash: &str,
@@ -472,7 +488,9 @@ pub fn fingerprint(
     let parts = FingerprintParts {
         kind: SLOT_KIND,
         model: slot.model.clone(),
-        host: host_of(&slot.url),
+        url: normalized_url(&slot.url),
+        query_hash: query_hash(&slot.url),
+        extra_json_hash: extra_json_hash(&slot.extra),
         contract_hash: contract_hash.to_owned(),
         set_hash: set_hash.to_owned(),
         timeout_ms: u64::try_from(slot.timeout.as_millis()).unwrap_or(u64::MAX),
@@ -492,14 +510,35 @@ pub fn set_hash(text: &str) -> String {
     hex(Sha256::digest(text.as_bytes()))
 }
 
-/// Хост адреса: без схемы, пути, учётных данных, query и fragment. Порт
-/// добавляется, если он задан явно.
-fn host_of(url: &Url) -> String {
-    let host = url.host_str().unwrap_or_default();
-    match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
+/// Нормализованный маршрут `scheme://host[:port]/path` без учётных данных,
+/// `query`, `fragment` и хвостового `/` (кроме корня `/`), согласованно с
+/// `completions_endpoint`.
+fn normalized_url(url: &Url) -> String {
+    let mut clean = url.clone();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.set_query(None);
+    clean.set_fragment(None);
+    if let Ok(mut segments) = clean.path_segments_mut() {
+        segments.pop_if_empty();
     }
+    clean.into()
+}
+
+/// SHA-256 (hex) непустой строки query; `None`, если query отсутствует или пуст.
+fn query_hash(url: &Url) -> Option<String> {
+    url.query()
+        .filter(|query| !query.is_empty())
+        .map(|query| hex(Sha256::digest(query.as_bytes())))
+}
+
+/// SHA-256 (hex) канонического JSON непустого `extra_json`; `None`, если пуст.
+fn extra_json_hash(extra: &serde_json::Map<String, Value>) -> Option<String> {
+    if extra.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(extra).expect("slot extra serializes");
+    Some(hex(Sha256::digest(&bytes)))
 }
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
@@ -567,9 +606,9 @@ mod tests {
     }
 
     #[test]
-    fn path_credentials_and_query_do_not_change_the_fingerprint() {
+    fn credentials_and_fragment_in_url_do_not_change_the_fingerprint() {
         let mut other = slot();
-        other.url = "https://user:password@api.example.test/other?token=secret"
+        other.url = "https://user:password@api.example.test/v1?api-version=1#section"
             .parse()
             .expect("url");
 
@@ -580,15 +619,135 @@ mod tests {
     }
 
     #[test]
+    fn scheme_path_query_and_extra_json_change_the_fingerprint() {
+        let base = fp(&slot(), CONTRACT, SET);
+
+        let mut other_scheme = slot();
+        other_scheme.url = "http://api.example.test/v1?api-version=1"
+            .parse()
+            .expect("url");
+        assert_ne!(base.value, fp(&other_scheme, CONTRACT, SET).value, "scheme");
+
+        let mut other_path = slot();
+        other_path.url = "https://api.example.test/v2?api-version=1"
+            .parse()
+            .expect("url");
+        assert_ne!(base.value, fp(&other_path, CONTRACT, SET).value, "path");
+
+        let mut no_query = slot();
+        no_query.url = "https://api.example.test/v1".parse().expect("url");
+        let no_query_fp = fp(&no_query, CONTRACT, SET);
+        assert_ne!(base.value, no_query_fp.value, "query removed");
+
+        let mut empty_query = slot();
+        empty_query.url = "https://api.example.test/v1?".parse().expect("url");
+        assert_eq!(
+            no_query_fp.value,
+            fp(&empty_query, CONTRACT, SET).value,
+            "empty query matches absent query"
+        );
+
+        let mut other_query = slot();
+        other_query.url = "https://api.example.test/v1?api-version=2"
+            .parse()
+            .expect("url");
+        assert_ne!(
+            base.value,
+            fp(&other_query, CONTRACT, SET).value,
+            "query changed"
+        );
+
+        let mut with_extra = slot();
+        with_extra
+            .extra
+            .insert("temperature".to_owned(), serde_json::json!(0.2));
+        let with_extra_fp = fp(&with_extra, CONTRACT, SET);
+        assert_ne!(base.value, with_extra_fp.value, "extra added");
+
+        let mut changed_extra = slot();
+        changed_extra
+            .extra
+            .insert("temperature".to_owned(), serde_json::json!(0.5));
+        assert_ne!(
+            with_extra_fp.value,
+            fp(&changed_extra, CONTRACT, SET).value,
+            "extra value changed"
+        );
+
+        let mut removed_extra = with_extra.clone();
+        removed_extra.extra.clear();
+        assert_eq!(
+            base.value,
+            fp(&removed_extra, CONTRACT, SET).value,
+            "extra removed returns to base"
+        );
+
+        let mut order_a = slot();
+        order_a.extra.insert("a".to_owned(), serde_json::json!(1));
+        order_a.extra.insert("b".to_owned(), serde_json::json!(2));
+
+        let mut order_b = slot();
+        order_b.extra.insert("b".to_owned(), serde_json::json!(2));
+        order_b.extra.insert("a".to_owned(), serde_json::json!(1));
+
+        assert_eq!(
+            fp(&order_a, CONTRACT, SET).value,
+            fp(&order_b, CONTRACT, SET).value,
+            "extra_json hash is independent of key insertion order"
+        );
+    }
+
+    #[test]
+    fn trailing_slash_and_default_ports_are_normalized() {
+        let mut no_slash = slot();
+        no_slash.url = "https://api.example.test/v1".parse().expect("url");
+        let mut with_slash = slot();
+        with_slash.url = "https://api.example.test/v1/".parse().expect("url");
+        let mut https_default_port = slot();
+        https_default_port.url = "https://api.example.test:443/v1/".parse().expect("url");
+
+        let no_slash_fp = fp(&no_slash, CONTRACT, SET);
+        assert_eq!(no_slash_fp.value, fp(&with_slash, CONTRACT, SET).value);
+        assert_eq!(
+            no_slash_fp.value,
+            fp(&https_default_port, CONTRACT, SET).value
+        );
+
+        let mut root_no_slash = slot();
+        root_no_slash.url = "https://api.example.test".parse().expect("url");
+        let mut root_with_slash = slot();
+        root_with_slash.url = "https://api.example.test/".parse().expect("url");
+        let root_fp = fp(&root_no_slash, CONTRACT, SET);
+        assert_eq!(root_fp.value, fp(&root_with_slash, CONTRACT, SET).value);
+
+        let mut http_no_port = slot();
+        http_no_port.url = "http://api.example.test/v1".parse().expect("url");
+        let mut http_default_port = slot();
+        http_default_port.url = "http://api.example.test:80/v1/".parse().expect("url");
+        assert_eq!(
+            fp(&http_no_port, CONTRACT, SET).value,
+            fp(&http_default_port, CONTRACT, SET).value
+        );
+
+        let mut custom_port = slot();
+        custom_port.url = "https://api.example.test:8443/v1".parse().expect("url");
+        assert_ne!(no_slash_fp.value, fp(&custom_port, CONTRACT, SET).value);
+    }
+
+    #[test]
     fn host_port_timeout_contract_and_set_are_part_of_the_fingerprint() {
         let base = fp(&slot(), CONTRACT, SET);
 
         let mut other_host = slot();
-        other_host.url = "https://api.other.test/v1".parse().expect("url");
+        other_host.url = "https://api.other.test/v1?api-version=1"
+            .parse()
+            .expect("url");
         assert_ne!(base.value, fp(&other_host, CONTRACT, SET).value, "host");
 
         let mut other_port = slot();
-        other_port.url = "https://api.example.test:8443/v1".parse().expect("url");
+        other_port.url = "https://api.example.test:8443/v1?api-version=1"
+            .parse()
+            .expect("url");
         assert_ne!(base.value, fp(&other_port, CONTRACT, SET).value, "port");
 
         let mut other_timeout = slot();
@@ -621,28 +780,82 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_parts_have_the_documented_shape_and_no_token() {
-        let slot = slot();
+    fn fingerprint_parts_have_the_documented_shape_and_hide_sensitive_values() {
+        let mut slot = slot();
+        slot.url =
+            "https://alice:top-secret-pass@api.example.test:443/v1/?api-key=query-secret#frag"
+                .parse()
+                .expect("url");
+        slot.extra.insert(
+            "provider_key".to_owned(),
+            serde_json::json!("extra-secret-value"),
+        );
+
         let value = fp(&slot, CONTRACT, SET);
         let parts = value.parts.to_json();
 
         assert_eq!(parts["kind"], "openai");
         assert_eq!(parts["model"], "vendor/model");
-        assert_eq!(parts["host"], "api.example.test");
+        assert_eq!(parts["url"], "https://api.example.test/v1");
+        let query_hash = parts["query_hash"].as_str().expect("query_hash string");
+        assert_eq!(query_hash.len(), 64, "query_hash is SHA-256 hex");
+        assert!(
+            query_hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "query_hash must be lowercase hex: {query_hash}"
+        );
+        let extra_hash = parts["extra_json_hash"]
+            .as_str()
+            .expect("extra_json_hash string");
+        assert_eq!(extra_hash.len(), 64, "extra_json_hash is SHA-256 hex");
+        assert!(
+            extra_hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "extra_json_hash must be lowercase hex: {extra_hash}"
+        );
         assert_eq!(parts["contract_hash"], CONTRACT);
         assert_eq!(parts["set_hash"], SET);
         assert_eq!(parts["timeout_ms"], 10_000);
         assert_eq!(parts["titles"], "strict");
         assert_eq!(
             parts.as_object().expect("object").len(),
-            7,
+            9,
             "only the documented parts, no token or quota: {parts}"
         );
-        assert!(
-            !value.value.contains("slot-token"),
-            "the fingerprint must not contain the token"
-        );
+
+        let json_text = parts.to_string();
+        let debug_text = format!("{value:?}");
+        for secret in [
+            "slot-token",
+            "alice",
+            "top-secret-pass",
+            "query-secret",
+            "extra-secret-value",
+            "frag",
+        ] {
+            assert!(
+                !json_text.contains(secret),
+                "fingerprint_parts JSON must not contain {secret}: {json_text}"
+            );
+            assert!(
+                !debug_text.contains(secret),
+                "Debug output must not contain {secret}: {debug_text}"
+            );
+            assert!(
+                !value.value.contains(secret),
+                "fingerprint value must not contain {secret}"
+            );
+        }
         assert_eq!(value.value.len(), 64, "SHA-256 hex");
+
+        let mut plain = self::slot();
+        plain.url = "https://api.example.test/".parse().expect("url");
+        let plain_parts = fp(&plain, CONTRACT, SET).parts.to_json();
+        assert_eq!(plain_parts["url"], "https://api.example.test/");
+        assert!(plain_parts["query_hash"].is_null());
+        assert!(plain_parts["extra_json_hash"].is_null());
     }
 
     #[test]
