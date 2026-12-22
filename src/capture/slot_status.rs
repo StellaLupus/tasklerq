@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_change_keeps_the_passed_status() {
+    fn a_token_or_credentials_change_keeps_the_passed_status() {
         let stored = passed_check(&slot(), CONTRACT, TitleMatch::Strict);
         let mut changed = slot();
         changed.token = Some(SecretString::new("another-token"));
@@ -418,6 +418,133 @@ mod tests {
             status(&changed, Some(&stored), CONTRACT, SET, TitleMatch::Strict),
             SlotStatus::Passed
         );
+
+        changed.url = "https://user:secret@api.example.test/v1#frag"
+            .parse()
+            .expect("url");
+        assert_eq!(
+            status(&changed, Some(&stored), CONTRACT, SET, TitleMatch::Strict),
+            SlotStatus::Passed
+        );
+    }
+
+    #[test]
+    fn route_query_or_extra_json_change_makes_the_status_stale() {
+        let stored = passed_check(&slot(), CONTRACT, TitleMatch::Strict);
+
+        let mut other_scheme = slot();
+        other_scheme.url = "http://api.example.test/v1".parse().expect("url");
+        assert_eq!(
+            status(
+                &other_scheme,
+                Some(&stored),
+                CONTRACT,
+                SET,
+                TitleMatch::Strict
+            ),
+            SlotStatus::Stale,
+            "scheme change"
+        );
+
+        let mut other_path = slot();
+        other_path.url = "https://api.example.test/v2".parse().expect("url");
+        assert_eq!(
+            status(
+                &other_path,
+                Some(&stored),
+                CONTRACT,
+                SET,
+                TitleMatch::Strict
+            ),
+            SlotStatus::Stale,
+            "path change"
+        );
+
+        let mut other_query = slot();
+        other_query.url = "https://api.example.test/v1?api-version=2"
+            .parse()
+            .expect("url");
+        assert_eq!(
+            status(
+                &other_query,
+                Some(&stored),
+                CONTRACT,
+                SET,
+                TitleMatch::Strict
+            ),
+            SlotStatus::Stale,
+            "query change"
+        );
+
+        let mut other_extra = slot();
+        other_extra
+            .extra
+            .insert("reasoning".to_owned(), serde_json::json!({"effort": "low"}));
+        assert_eq!(
+            status(
+                &other_extra,
+                Some(&stored),
+                CONTRACT,
+                SET,
+                TitleMatch::Strict
+            ),
+            SlotStatus::Stale,
+            "extra_json change"
+        );
+    }
+
+    #[test]
+    fn a_legacy_check_with_host_keeps_titles_and_becomes_stale() {
+        use serde::Serialize;
+        use sha2::{Digest, Sha256};
+
+        #[derive(Serialize)]
+        struct LegacyFingerprintParts<'a> {
+            kind: &'a str,
+            model: &'a str,
+            host: &'a str,
+            contract_hash: &'a str,
+            set_hash: &'a str,
+            timeout_ms: u64,
+            titles: &'a str,
+        }
+
+        for (titles_code, expected_titles) in [
+            ("strict", TitleMatch::Strict),
+            ("normalized", TitleMatch::Normalized),
+        ] {
+            let legacy_parts = LegacyFingerprintParts {
+                kind: "openai",
+                model: "vendor/model",
+                host: "api.example.test",
+                contract_hash: CONTRACT,
+                set_hash: SET,
+                timeout_ms: 10_000,
+                titles: titles_code,
+            };
+            let legacy_bytes = serde_json::to_vec(&legacy_parts).expect("legacy parts");
+            let legacy_fp: String = Sha256::digest(&legacy_bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let legacy_json = serde_json::to_value(&legacy_parts).expect("legacy json");
+            let stored = StoredCheck {
+                fingerprint: legacy_fp,
+                passed: 22,
+                total: 22,
+                titles: legacy_json["titles"]
+                    .as_str()
+                    .unwrap_or("strict")
+                    .to_owned(),
+            };
+
+            assert_eq!(known_standard("primary", &stored.titles), expected_titles);
+            assert_eq!(
+                status(&slot(), Some(&stored), CONTRACT, SET, expected_titles),
+                SlotStatus::Stale,
+                "legacy host-based check must become stale for {titles_code}"
+            );
+        }
     }
 
     #[test]

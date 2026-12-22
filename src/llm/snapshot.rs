@@ -153,8 +153,10 @@ fn previous_slot<'a>(
 
 /// Отпечаток слота для переноса предохранителя между цепочками.
 ///
-/// Части те же, что у проверки слота: модель, хост, таймаут, контракт и набор;
-/// токен и квота не входят. Стандарт сравнения названий не хранится в
+/// Части те же, что у проверки слота: вид, модель, `scheme://host[:port]/path`,
+/// хеши `query` и `extra_json`, таймаут, контракт и набор; токен и квота
+/// по-прежнему не входят, а смена схемы, пути, `query` или `extra_json`
+/// сбрасывает предохранитель. Стандарт сравнения названий не хранится в
 /// конфигурации слота, поэтому здесь он постоянен и одинаков для старой и новой
 /// цепочки — на равенство отпечатков он не влияет.
 fn slot_fingerprint(config: &SlotConfig) -> String {
@@ -476,6 +478,94 @@ mod tests {
                 .retry_after(now)
                 .is_none(),
             "a changed fallback must start with a closed breaker"
+        );
+    }
+
+    #[test]
+    fn scheme_path_query_or_extra_json_change_resets_an_open_breaker() {
+        let base_slot = slot();
+        let first = LlmSnapshot::from_effective(effective(true, Some(base_slot.clone())));
+        let now = chrono::Utc::now();
+        let chain = first.chain().expect("chain");
+        for _ in 0..crate::capture::breaker::DEFAULT_THRESHOLD {
+            chain.primary().breaker().record_failure(now);
+        }
+
+        let mut scheme_changed = base_slot.clone();
+        scheme_changed.url = "https://127.0.0.1:8080/v1".parse().expect("url");
+
+        let mut path_changed = base_slot.clone();
+        path_changed.url = "http://127.0.0.1:8080/v2".parse().expect("url");
+
+        let mut query_changed = base_slot.clone();
+        query_changed.url = "http://127.0.0.1:8080/v1?api-version=2"
+            .parse()
+            .expect("url");
+
+        let mut extra_changed = base_slot;
+        extra_changed
+            .extra
+            .insert("temperature".to_owned(), serde_json::json!(0.1));
+
+        for (label, changed_slot) in [
+            ("scheme", scheme_changed),
+            ("path", path_changed),
+            ("query", query_changed),
+            ("extra_json", extra_changed),
+        ] {
+            let rebuilt =
+                LlmSnapshot::rebuild(effective(true, Some(changed_slot)), &first).expect("rebuild");
+            assert!(
+                rebuilt
+                    .chain()
+                    .expect("chain")
+                    .primary()
+                    .breaker()
+                    .retry_after(now)
+                    .is_none(),
+                "{label} change must reset the open breaker"
+            );
+        }
+    }
+
+    #[test]
+    fn token_or_trailing_slash_change_keeps_an_open_breaker() {
+        let base_slot = slot();
+        let first = LlmSnapshot::from_effective(effective(true, Some(base_slot.clone())));
+        let now = chrono::Utc::now();
+        let chain = first.chain().expect("chain");
+        for _ in 0..crate::capture::breaker::DEFAULT_THRESHOLD {
+            chain.primary().breaker().record_failure(now);
+        }
+
+        let mut token_changed = base_slot.clone();
+        token_changed.token = Some(SecretString::new("new-token"));
+        let rebuilt_token =
+            LlmSnapshot::rebuild(effective(true, Some(token_changed)), &first).expect("rebuild");
+        assert!(
+            rebuilt_token
+                .chain()
+                .expect("chain")
+                .primary()
+                .breaker()
+                .retry_after(now)
+                .is_some(),
+            "token change must keep the open breaker"
+        );
+
+        let mut slash_changed = base_slot;
+        slash_changed.url = "http://127.0.0.1:8080/v1/".parse().expect("url");
+        let rebuilt_slash =
+            LlmSnapshot::rebuild(effective(true, Some(slash_changed)), &first).expect("rebuild");
+        assert!(
+            rebuilt_slash
+                .chain()
+                .expect("chain")
+                .primary()
+                .breaker()
+                .retry_after(now)
+                .is_some(),
+            "trailing slash normalization must keep the open breaker"
         );
     }
 
