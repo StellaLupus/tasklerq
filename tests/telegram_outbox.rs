@@ -2572,3 +2572,65 @@ async fn cancel_scheduled_deletes_prefix_does_not_match_longer_ids() {
         }]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn has_pending_keyboard_detects_only_pending_keyboard_for_the_chat() {
+    let db = db().await;
+    let mut rig = Rig::new(&db.pool);
+    let other = Rig::new(&db.pool);
+
+    // Пустой outbox -> false.
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        !outbox::has_pending_keyboard(&mut conn, rig.chat)
+            .await
+            .expect("empty outbox")
+    );
+    drop(conn);
+
+    // Ожидающие не-keyboard строки этого чата -> false.
+    rig.screen("<p>экран</p>").await;
+    rig.message("<p>сообщение</p>", None).await;
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        !outbox::has_pending_keyboard(&mut conn, rig.chat)
+            .await
+            .expect("non-keyboard pending")
+    );
+    drop(conn);
+
+    // Ожидающий keyboard другого чата -> false для rig, true для other.
+    other.keyboard("носитель другого чата").await;
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        !outbox::has_pending_keyboard(&mut conn, rig.chat)
+            .await
+            .expect("other chat pending keyboard")
+    );
+    assert!(
+        outbox::has_pending_keyboard(&mut conn, other.chat)
+            .await
+            .expect("other chat sees its own pending keyboard")
+    );
+    drop(conn);
+
+    // Ожидающий keyboard этого чата -> true.
+    let seq = rig.keyboard("носитель").await;
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        outbox::has_pending_keyboard(&mut conn, rig.chat)
+            .await
+            .expect("own pending keyboard")
+    );
+    drop(conn);
+
+    // После доставки всех строк (status = 'sent') -> false.
+    while rig.pass_after(SECOND).await > 0 {}
+    assert_eq!(rig.row(seq).await.0, "sent");
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        !outbox::has_pending_keyboard(&mut conn, rig.chat)
+            .await
+            .expect("sent keyboard is no longer pending")
+    );
+}

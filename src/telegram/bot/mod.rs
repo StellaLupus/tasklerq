@@ -49,6 +49,13 @@ use model::{Action, Screen, Ui};
 /// Часовой пояс, если ни у пользователя, ни у household его нет.
 const FALLBACK_TIMEZONE: &str = "Europe/Moscow";
 
+/// Класс advisory-блокировки первичной выдачи носителя клавиатуры в
+/// двухкомпонентном пространстве ключей.
+///
+/// Не пересекается с `DRAFT_LOCK_CLASS` (`"DRAF"`) и
+/// `INSTALLATION_LOCK_CLASS` (`"TLRQ"`).
+const KEYBOARD_LOCK_CLASS: i32 = 0x4B45_5942; // "KEYB"
+
 /// Ответ на устаревшую версию элемента: показывается актуальное состояние.
 pub(super) const CHANGED_STATE_MESSAGE: &str =
     "Данные уже изменились. Показываю актуальное состояние.";
@@ -284,31 +291,61 @@ impl Ctx<'_> {
 
     /// Показать экран: собрать, выпустить токены и поставить в outbox.
     ///
-    /// Если стоит [`Ctx::carrier_pending`], экран — первый экран участника
-    /// (меню или приветствие), а отправитель — участник, раньше экрана в
-    /// очередь встаёт носитель клавиатуры, а размещение становится
-    /// [`Placement::Fresh`]: экран должен прийти новым сообщением ниже
-    /// носителя. Экраны онбординга флаг не сбрасывают.
+    /// Экран строится раньше постановки носителя, чтобы ошибка `Fail::User`
+    /// (в том числе в [`Bot::present_to`] без savepoint) не оставляла
+    /// осиротевший носитель в `outbox`.
+    ///
+    /// Если отправитель — участник household, носитель встаёт перед экраном с
+    /// [`Placement::Fresh`] в двух случаях:
+    /// - явно выставлен [`Ctx::carrier_pending`] и экран — `Menu` или `Welcome`;
+    /// - у чата ещё нет записанного `keyboard_message_id` и нет ожидающего
+    ///   носителя в `outbox` (под транзакционной advisory-блокировкой чата).
+    ///
+    /// Экраны онбординга без участника флаг не сбрасывают и носитель не ставят.
     pub async fn present(&mut self, screen: Screen) -> Result<(), Fail> {
-        if self.carrier_pending
-            && self.user.is_some()
-            && matches!(screen, Screen::Menu | Screen::Welcome)
-        {
-            outbox::enqueue(
-                &mut *self.conn,
-                self.chat_id,
-                &Outgoing::Keyboard {
-                    html: rich::escape(ru::KEYBOARD_CARRIER_TEXT),
-                    rows: keyboard_rows(),
-                },
-                None,
-                self.now,
-            )
-            .await?;
-            self.placement = Placement::Fresh;
-            self.carrier_pending = false;
-        }
         let ui = screens::build(self, &screen).await?;
+        if self.user.is_some() {
+            let enqueue_carrier =
+                if self.carrier_pending && matches!(screen, Screen::Menu | Screen::Welcome) {
+                    true
+                } else if views::keyboard_message_id(&mut *self.conn, self.chat_id)
+                    .await?
+                    .is_none()
+                {
+                    let chat_hash = (self.chat_id ^ (self.chat_id >> 32)) as i32;
+                    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+                        .bind(KEYBOARD_LOCK_CLASS)
+                        .bind(chat_hash)
+                        .execute(&mut *self.conn)
+                        .await?;
+                    // Порядок проверок важен под `READ COMMITTED`: `deliver_one`
+                    // атомарно переводит носитель в `sent` и записывает
+                    // `keyboard_message_id`. Если сначала проверить отсутствие
+                    // `pending` (снимок S1), то уже доставленный носитель
+                    // гарантированно виден во втором запросе (S2 >= S1).
+                    !outbox::has_pending_keyboard(&mut *self.conn, self.chat_id).await?
+                        && views::keyboard_message_id(&mut *self.conn, self.chat_id)
+                            .await?
+                            .is_none()
+                } else {
+                    false
+                };
+            if enqueue_carrier {
+                outbox::enqueue(
+                    &mut *self.conn,
+                    self.chat_id,
+                    &Outgoing::Keyboard {
+                        html: rich::escape(ru::KEYBOARD_CARRIER_TEXT),
+                        rows: keyboard_rows(),
+                    },
+                    None,
+                    self.now,
+                )
+                .await?;
+                self.placement = Placement::Fresh;
+                self.carrier_pending = false;
+            }
+        }
         self.show(&screen, ui).await
     }
 
