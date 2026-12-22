@@ -5,11 +5,14 @@
 //! tools (`mnemosyne_shared_*`, `mnemosyne_sync_*`) reach outside the project
 //! bank altogether. This proxy removes both escape hatches:
 //!
-//! * every `tools/call` gets `arguments.bank` forced to the configured bank;
+//! * every `tools/call` gets `arguments.bank` forced to the configured bank
+//!   (`--bank <name>`), or defaulted when missing/blank (`--default-bank <name>`,
+//!   for clients where a trusted host hook sets `arguments.bank` per call);
 //! * the shared/sync tools are hidden from `tools/list` and refused on call.
 //!
-//! Usage: `mnemosyne-guard --bank <name>`. The Mnemosyne binary is taken from
-//! `MNEMOSYNE_BIN`, falling back to `~/.local/bin/mnemosyne`.
+//! Usage: `mnemosyne-guard (--bank <name> | --default-bank <name>)`. The
+//! Mnemosyne binary is taken from `MNEMOSYNE_BIN`, falling back to
+//! `~/.local/bin/mnemosyne`.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Command, ExitCode, Stdio};
@@ -37,8 +40,22 @@ fn error_reply(id: Value, code: i64, message: String) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BankMode {
+    Forced(String),
+    Default(String),
+}
+
+impl BankMode {
+    fn startup_bank(&self) -> &str {
+        match self {
+            Self::Forced(bank) | Self::Default(bank) => bank,
+        }
+    }
+}
+
 /// Client -> server.
-fn guard_request(mut msg: Value, bank: &str) -> Verdict {
+fn guard_request(mut msg: Value, mode: &BankMode) -> Verdict {
     if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return Verdict::Forward(msg);
     }
@@ -71,13 +88,26 @@ fn guard_request(mut msg: Value, bank: &str) -> Verdict {
     if !args.is_object() {
         *args = json!({});
     }
-    args["bank"] = json!(bank);
+    match mode {
+        BankMode::Forced(bank) => {
+            args["bank"] = json!(bank);
+        }
+        BankMode::Default(default_bank) => {
+            let has_bank = args
+                .get("bank")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_bank {
+                args["bank"] = json!(default_bank);
+            }
+        }
+    }
 
     Verdict::Forward(msg)
 }
 
 /// Разобрать одну строку от клиента и решить, что с ней делать.
-fn guard_line(line: &str, bank: &str) -> Verdict {
+fn guard_line(line: &str, mode: &BankMode) -> Verdict {
     match serde_json::from_str::<Value>(line) {
         // A batch could smuggle calls past the per-message checks.
         Ok(Value::Array(_)) => Verdict::Reply(error_reply(
@@ -85,7 +115,7 @@ fn guard_line(line: &str, bank: &str) -> Verdict {
             -32600,
             "batch requests are not supported by mnemosyne-guard".into(),
         )),
-        Ok(msg) => guard_request(msg, bank),
+        Ok(msg) => guard_request(msg, mode),
         // Do not forward unparseable data: a softer server parser could
         // otherwise accept a message the guard never inspected.
         Err(_) => Verdict::Reply(error_reply(Value::Null, -32700, "parse error".into())),
@@ -113,10 +143,19 @@ fn send(out: &Out, line: &str) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-fn bank_from_args() -> Option<String> {
-    let mut args = std::env::args().skip(1);
+fn parse_bank_mode<I, S>(args: I) -> Option<BankMode>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut args = args.into_iter().map(Into::into);
     match (args.next().as_deref(), args.next(), args.next()) {
-        (Some("--bank"), Some(bank), None) if !bank.is_empty() => Some(bank),
+        (Some("--bank"), Some(bank), None) if !bank.trim().is_empty() => {
+            Some(BankMode::Forced(bank))
+        }
+        (Some("--default-bank"), Some(bank), None) if !bank.trim().is_empty() => {
+            Some(BankMode::Default(bank))
+        }
         _ => None,
     }
 }
@@ -129,15 +168,16 @@ fn mnemosyne_bin() -> String {
 }
 
 fn main() -> ExitCode {
-    let Some(bank) = bank_from_args() else {
-        eprintln!("usage: mnemosyne-guard --bank <name>");
+    let Some(mode) = parse_bank_mode(std::env::args().skip(1)) else {
+        eprintln!("usage: mnemosyne-guard (--bank <name> | --default-bank <name>)");
         return ExitCode::from(2);
     };
+    let startup_bank = mode.startup_bank();
 
     let mut child = match Command::new(mnemosyne_bin())
-        .args(["mcp", "--bank", &bank])
-        .env("MNEMOSYNE_BANK", &bank)
-        .env("MNEMOSYNE_MCP_BANK", &bank)
+        .args(["mcp", "--bank", startup_bank])
+        .env("MNEMOSYNE_BANK", startup_bank)
+        .env("MNEMOSYNE_MCP_BANK", startup_bank)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -161,7 +201,7 @@ fn main() -> ExitCode {
             if line.trim().is_empty() {
                 continue;
             }
-            let forward = match guard_line(&line, &bank) {
+            let forward = match guard_line(&line, &mode) {
                 Verdict::Forward(msg) => msg.to_string(),
                 Verdict::Reply(reply) => {
                     send(&client_out, &reply.to_string());
@@ -207,11 +247,19 @@ mod tests {
         }
     }
 
+    fn forced(bank: &str) -> BankMode {
+        BankMode::Forced(bank.into())
+    }
+
+    fn default_bank(bank: &str) -> BankMode {
+        BankMode::Default(bank.into())
+    }
+
     #[test]
     fn overrides_a_foreign_bank() {
         let msg = forwarded(guard_request(
             call("mnemosyne_recall", json!({ "bank": "ds", "query": "x" })),
-            "tasklerq",
+            &forced("tasklerq"),
         ));
         assert_eq!(msg["params"]["arguments"]["bank"], "tasklerq");
         assert_eq!(msg["params"]["arguments"]["query"], "x");
@@ -221,20 +269,92 @@ mod tests {
     fn adds_bank_when_arguments_missing_or_not_an_object() {
         let missing = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                               "params": { "name": "mnemosyne_stats" } });
-        let msg = forwarded(guard_request(missing, "tasklerq"));
+        let msg = forwarded(guard_request(missing, &forced("tasklerq")));
         assert_eq!(msg["params"]["arguments"]["bank"], "tasklerq");
 
         let msg = forwarded(guard_request(
             call("mnemosyne_stats", json!("oops")),
-            "tasklerq",
+            &forced("tasklerq"),
         ));
         assert_eq!(msg["params"]["arguments"]["bank"], "tasklerq");
     }
 
     #[test]
+    fn default_mode_preserves_explicit_non_empty_bank() {
+        let msg = forwarded(guard_request(
+            call(
+                "mnemosyne_recall",
+                json!({ "bank": "tasklerq", "query": "x" }),
+            ),
+            &default_bank("misc"),
+        ));
+        assert_eq!(msg["params"]["arguments"]["bank"], "tasklerq");
+        assert_eq!(msg["params"]["arguments"]["query"], "x");
+    }
+
+    #[test]
+    fn default_mode_fills_missing_blank_or_non_string_bank() {
+        for payload in [
+            json!({ "query": "x" }),
+            json!({ "bank": "", "query": "x" }),
+            json!({ "bank": "   ", "query": "x" }),
+            json!({ "bank": null, "query": "x" }),
+            json!({ "bank": 42, "query": "x" }),
+        ] {
+            let msg = forwarded(guard_request(
+                call("mnemosyne_recall", payload),
+                &default_bank("misc"),
+            ));
+            assert_eq!(msg["params"]["arguments"]["bank"], "misc");
+            assert_eq!(msg["params"]["arguments"]["query"], "x");
+        }
+    }
+
+    #[test]
+    fn default_mode_still_refuses_shared_and_sync_tools() {
+        for name in ["mnemosyne_shared_remember", "mnemosyne_sync_push"] {
+            match guard_request(
+                call(name, json!({ "bank": "tasklerq" })),
+                &default_bank("misc"),
+            ) {
+                Verdict::Reply(reply) => {
+                    assert_eq!(reply["id"], 7);
+                    assert_eq!(reply["error"]["code"], -32601);
+                }
+                Verdict::Forward(_) => panic!("{name} must be refused"),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_forced_and_default_bank_flags() {
+        assert_eq!(
+            parse_bank_mode(["--bank", "tasklerq"]),
+            Some(BankMode::Forced("tasklerq".into()))
+        );
+        assert_eq!(
+            parse_bank_mode(["--default-bank", "misc"]),
+            Some(BankMode::Default("misc".into()))
+        );
+        for invalid in [
+            vec![],
+            vec!["--bank"],
+            vec!["--default-bank"],
+            vec!["--bank", ""],
+            vec!["--default-bank", ""],
+            vec!["--default-bank", "   "],
+            vec!["--bank", "   "],
+            vec!["--bank", "a", "extra"],
+            vec!["--unknown", "a"],
+        ] {
+            assert_eq!(parse_bank_mode(invalid), None);
+        }
+    }
+
+    #[test]
     fn refuses_shared_and_sync_tools() {
         for name in ["mnemosyne_shared_remember", "mnemosyne_sync_push"] {
-            match guard_request(call(name, json!({})), "tasklerq") {
+            match guard_request(call(name, json!({})), &forced("tasklerq")) {
                 Verdict::Reply(reply) => {
                     assert_eq!(reply["id"], 7);
                     assert_eq!(reply["error"]["code"], -32601);
@@ -247,13 +367,16 @@ mod tests {
     #[test]
     fn leaves_other_methods_untouched() {
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
-        assert_eq!(forwarded(guard_request(init.clone(), "tasklerq")), init);
+        assert_eq!(
+            forwarded(guard_request(init.clone(), &forced("tasklerq"))),
+            init
+        );
     }
 
     #[test]
     fn rejects_batch_requests() {
         let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call"}]"#;
-        match guard_line(batch, "tasklerq") {
+        match guard_line(batch, &forced("tasklerq")) {
             Verdict::Reply(reply) => {
                 assert_eq!(reply["id"], Value::Null);
                 assert_eq!(reply["error"]["code"], -32600);
@@ -264,7 +387,7 @@ mod tests {
 
     #[test]
     fn rejects_non_json_without_forwarding() {
-        match guard_line("this is not json", "tasklerq") {
+        match guard_line("this is not json", &forced("tasklerq")) {
             Verdict::Reply(reply) => {
                 assert_eq!(reply["id"], Value::Null);
                 assert_eq!(reply["error"]["code"], -32700);
@@ -289,7 +412,7 @@ mod tests {
         ];
 
         for (msg, expected_id) in cases {
-            match guard_request(msg, "tasklerq") {
+            match guard_request(msg, &forced("tasklerq")) {
                 Verdict::Reply(reply) => {
                     assert_eq!(reply["id"], expected_id);
                     assert_eq!(reply["error"]["code"], -32600);

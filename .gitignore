@@ -2,6 +2,7 @@
 opencode.json
 
 # Локальные настройки и сгенерированные файлы AI-инструментов
+.agents/
 .claude/
 .opencode/
 
