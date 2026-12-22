@@ -16,7 +16,7 @@
 
 ## 4. Аудит выпуска одноразовых ссылок консоли
 
-- [ ] 4.1 Добавить `AuditEventType::OwnerClaimIssued` (`owner_claim_issued`) и `AuditEventType::AdminTelegramLinkIssued` (`admin_telegram_link_issued`) в `src/domain/identity.rs` (не добавляя их в `AuditEventType::MEMBERSHIP`) и маппинг в `"Служебное событие"` в `src/telegram/bot/settings.rs`. Записывать события в транзакции выпуска и обновить doc-комментарии в `src/admin_console/owner.rs` и `src/admin_console/telegram_link.rs`. Покрыть в `tests/integration/admin_console.rs` запись событий аудита и отсутствие секретного кода в payload; отметить новые значения в `docs/deployment.md` и `docs/domain-model.md` (§4). Проверить: `cargo test --lib domain::identity` и `cargo test --test integration admin_console` проходят.
+- [x] 4.1 Добавить `AuditEventType::OwnerClaimIssued` (`owner_claim_issued`) и `AuditEventType::AdminTelegramLinkIssued` (`admin_telegram_link_issued`) в `src/domain/identity.rs` (не добавляя их в `AuditEventType::MEMBERSHIP`) и маппинг в `"Служебное событие"` в `src/telegram/bot/settings.rs`. Записывать события в транзакции выпуска и обновить doc-комментарии в `src/admin_console/owner.rs` и `src/admin_console/telegram_link.rs`. Покрыть в `tests/integration/admin_console.rs` запись событий аудита и отсутствие секретного кода в payload; отметить новые значения в `docs/deployment.md` и `docs/domain-model.md` (§4). Проверить: `cargo test --lib domain::identity` и `cargo test --test integration admin_console` проходят.
 
 ## 5. Гигиена репозиториев, консоли и тесты онбординга
 

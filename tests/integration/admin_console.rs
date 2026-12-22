@@ -9083,6 +9083,162 @@ async fn an_unknown_or_missing_household_target_is_rejected() {
     assert_eq!(active_claim_count(&db.pool, None).await, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issuing_an_owner_claim_link_for_a_household_records_an_audit_event_without_the_code() {
+    let db = support::isolated_db().await;
+    let config = telegram_config(&db.pool, None, &[]).await;
+    let cipher = SecretCipher::from_config(&config);
+    seed_bot(
+        &db.pool,
+        &cipher,
+        "polling",
+        "123:SECRET-audit-own-hh",
+        "audit-own-hh-secret",
+        901_009,
+        "tasklerq_audit_own_hh_bot",
+    )
+    .await;
+    let household = household_without_owner(&db.pool, "Дом аудита").await;
+    let (app, cookie) = owner_console_with_login(&db.pool, &config, TenancyMode::Multi).await;
+
+    let target = household.to_string();
+    let (status, _, body) = send_form_from(
+        &app,
+        "/admin/owner",
+        test_peer(),
+        headers_with(&[("cookie", &cookie)]),
+        &[("target", target.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let html = String::from_utf8_lossy(&body);
+    let code = owner_code_from(&html);
+
+    let actors = audit_actor(&db.pool, "owner_claim_issued").await;
+    assert_eq!(actors, vec![("system".to_owned(), Some(household))]);
+
+    let payloads = audit_payloads(&db.pool, "owner_claim_issued").await;
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["target"], json!("household"));
+    let expires_at = payloads[0]["expires_at"]
+        .as_str()
+        .expect("owner_claim_issued payload must include expires_at");
+    assert!(
+        DateTime::parse_from_rfc3339(expires_at).is_ok(),
+        "expires_at must be an RFC3339 timestamp: {expires_at}"
+    );
+    let payload_text = payloads[0].to_string();
+    assert!(
+        !payload_text.contains(&code),
+        "audit payload must not contain the claim code: {payload_text}"
+    );
+    assert!(
+        !payload_text.contains("own_"),
+        "audit payload must not contain the claim link: {payload_text}"
+    );
+    assert!(
+        !payload_text.contains(&hash_token(&code)),
+        "audit payload must not contain the code hash: {payload_text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issuing_an_owner_claim_link_for_empty_installation_records_an_audit_event() {
+    let db = support::isolated_db().await;
+    let config = telegram_config(&db.pool, None, &[]).await;
+    let cipher = SecretCipher::from_config(&config);
+    seed_bot(
+        &db.pool,
+        &cipher,
+        "polling",
+        "123:SECRET-audit-own-empty",
+        "audit-own-empty-secret",
+        901_010,
+        "tasklerq_audit_own_empty_bot",
+    )
+    .await;
+    let (app, cookie) = owner_console_with_login(&db.pool, &config, TenancyMode::Single).await;
+
+    let (status, _, body) = send_form_from(
+        &app,
+        "/admin/owner",
+        test_peer(),
+        headers_with(&[("cookie", &cookie)]),
+        &[("target", "empty")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let html = String::from_utf8_lossy(&body);
+    let code = owner_code_from(&html);
+
+    let actors = audit_actor(&db.pool, "owner_claim_issued").await;
+    assert_eq!(actors, vec![("system".to_owned(), None)]);
+
+    let payloads = audit_payloads(&db.pool, "owner_claim_issued").await;
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["target"], json!("empty"));
+    let expires_at = payloads[0]["expires_at"]
+        .as_str()
+        .expect("owner_claim_issued payload must include expires_at");
+    assert!(
+        DateTime::parse_from_rfc3339(expires_at).is_ok(),
+        "expires_at must be an RFC3339 timestamp: {expires_at}"
+    );
+    let payload_text = payloads[0].to_string();
+    assert!(
+        !payload_text.contains(&code),
+        "audit payload must not contain the claim code: {payload_text}"
+    );
+    assert!(
+        !payload_text.contains("own_"),
+        "audit payload must not contain the claim link: {payload_text}"
+    );
+    assert!(
+        !payload_text.contains(&hash_token(&code)),
+        "audit payload must not contain the code hash: {payload_text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_owner_claim_issue_records_no_audit_event() {
+    let db = support::isolated_db().await;
+    let config = telegram_config(&db.pool, None, &[]).await;
+    let cipher = SecretCipher::from_config(&config);
+    seed_bot(
+        &db.pool,
+        &cipher,
+        "polling",
+        "123:SECRET-audit-own-reject",
+        "audit-own-reject-secret",
+        901_011,
+        "tasklerq_audit_own_reject_bot",
+    )
+    .await;
+    let household = household_without_owner(&db.pool, "Дом с владельцем для аудита").await;
+    add_owner(&db.pool, household, support::next_telegram_id()).await;
+    let (app, cookie) = owner_console_with_login(&db.pool, &config, TenancyMode::Multi).await;
+
+    let owned = household.to_string();
+    for target in [owned.as_str(), "empty", "not-a-uuid"] {
+        let (status, _, _) = send_form_from(
+            &app,
+            "/admin/owner",
+            test_peer(),
+            headers_with(&[("cookie", &cookie)]),
+            &[("target", target)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    assert!(
+        audit_payloads(&db.pool, "owner_claim_issued")
+            .await
+            .is_empty(),
+        "rejected owner claim issuance must not write audit events"
+    );
+}
+
 /// Выпустить ссылку привязки Telegram и вернуть открытый код.
 async fn issue_telegram_link(app: &Router, cookie: &str) -> String {
     let (status, _, body) = send_form_from(
@@ -9259,6 +9415,93 @@ async fn a_telegram_link_without_a_bot_shows_the_hint_and_issues_no_code() {
     .await
     .expect("telegram links");
     assert_eq!(links, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issuing_an_admin_telegram_link_records_an_audit_event_without_the_code() {
+    let db = support::isolated_db().await;
+    let config = telegram_config(&db.pool, None, &[]).await;
+    let cipher = SecretCipher::from_config(&config);
+    seed_bot(
+        &db.pool,
+        &cipher,
+        "polling",
+        "123:SECRET-audit-adm-link",
+        "audit-adm-link-secret",
+        902_010,
+        "tasklerq_audit_adm_link_bot",
+    )
+    .await;
+    let (app, cookie) = owner_console_with_login(&db.pool, &config, TenancyMode::Single).await;
+
+    let code = issue_telegram_link(&app, &cookie).await;
+
+    let actors = audit_actor(&db.pool, "admin_telegram_link_issued").await;
+    assert_eq!(actors, vec![("system".to_owned(), None)]);
+
+    let payloads = audit_payloads(&db.pool, "admin_telegram_link_issued").await;
+    assert_eq!(payloads.len(), 1);
+    let expires_at = payloads[0]["expires_at"]
+        .as_str()
+        .expect("admin_telegram_link_issued payload must include expires_at");
+    assert!(
+        DateTime::parse_from_rfc3339(expires_at).is_ok(),
+        "expires_at must be an RFC3339 timestamp: {expires_at}"
+    );
+    let payload_text = payloads[0].to_string();
+    assert!(
+        !payload_text.contains(&code),
+        "audit payload must not contain the telegram link code: {payload_text}"
+    );
+    assert!(
+        !payload_text.contains("adm_"),
+        "audit payload must not contain the telegram link: {payload_text}"
+    );
+    assert!(
+        !payload_text.contains(&hash_token(&code)),
+        "audit payload must not contain the code hash: {payload_text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_admin_telegram_link_issue_records_no_audit_event() {
+    let db = support::isolated_db().await;
+    let config = telegram_config(&db.pool, None, &[]).await;
+    let cipher = SecretCipher::from_config(&config);
+    seed_bot(
+        &db.pool,
+        &cipher,
+        "polling",
+        "123:SECRET-audit-adm-reject",
+        "audit-adm-reject-secret",
+        902_011,
+        "tasklerq_audit_adm_reject_bot",
+    )
+    .await;
+    let (app, cookie) = owner_console_with_login(&db.pool, &config, TenancyMode::Single).await;
+
+    sqlx::query("UPDATE admin_accounts SET telegram_user_id = $1, telegram_name = 'Admin'")
+        .bind(support::next_telegram_id())
+        .execute(&db.pool)
+        .await
+        .expect("bind admin account");
+
+    let (status, _, _) = send_form_from(
+        &app,
+        "/admin/telegram-link",
+        test_peer(),
+        headers_with(&[("cookie", &cookie)]),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    assert!(
+        audit_payloads(&db.pool, "admin_telegram_link_issued")
+            .await
+            .is_empty(),
+        "rejected telegram link issuance must not write audit events"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

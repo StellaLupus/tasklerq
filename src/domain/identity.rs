@@ -62,6 +62,10 @@ pub enum AuditEventType {
     AdminTelegramLinked,
     /// Привязка Telegram к учётной записи администратора снята.
     AdminTelegramUnlinked,
+    /// Выпущена ссылка-claim владельца.
+    OwnerClaimIssued,
+    /// Выпущена ссылка привязки Telegram к администратору.
+    AdminTelegramLinkIssued,
 }
 
 impl AuditEventType {
@@ -93,6 +97,8 @@ impl AuditEventType {
             Self::AdminSettingChanged => "admin_setting_changed",
             Self::AdminTelegramLinked => "admin_telegram_linked",
             Self::AdminTelegramUnlinked => "admin_telegram_unlinked",
+            Self::OwnerClaimIssued => "owner_claim_issued",
+            Self::AdminTelegramLinkIssued => "admin_telegram_link_issued",
         }
     }
 
@@ -274,10 +280,21 @@ mod tests {
                 AuditEventType::AdminTelegramUnlinked,
                 "admin_telegram_unlinked",
             ),
+            (AuditEventType::OwnerClaimIssued, "owner_claim_issued"),
+            (
+                AuditEventType::AdminTelegramLinkIssued,
+                "admin_telegram_link_issued",
+            ),
         ];
 
         for (event_type, name) in expected {
             assert_eq!(event_type.as_str(), name);
         }
+    }
+
+    #[test]
+    fn link_issuance_events_are_excluded_from_membership_journal() {
+        assert!(!AuditEventType::MEMBERSHIP.contains(&AuditEventType::OwnerClaimIssued));
+        assert!(!AuditEventType::MEMBERSHIP.contains(&AuditEventType::AdminTelegramLinkIssued));
     }
 }

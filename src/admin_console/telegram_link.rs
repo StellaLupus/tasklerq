@@ -5,8 +5,8 @@
 //! в консоли. Подтверждение переносит кандидата в `telegram_user_id`, пишет
 //! аудит и ставит в outbox сообщение боту этого аккаунта — одной транзакцией.
 //!
-//! Выпуск ссылки в аудит не пишется: отдельного события для него нет, как и у
-//! ссылки-claim владельца.
+//! Выпуск ссылки записывает событие аудита `admin_telegram_link_issued` в той
+//! же транзакции без открытого кода и ссылки.
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -55,8 +55,9 @@ pub(crate) enum IssueOutcome {
 ///
 /// Прежний код назначения гасится, ожидающий кандидат сбрасывается: новая
 /// ссылка — новая попытка. Уже привязанная учётная запись ссылку не получает:
-/// кандидата нельзя было бы подтвердить, и он остался бы скрытым. Подходящего
-/// события аудита для выпуска нет, поэтому журнал не пишется.
+/// кандидата нельзя было бы подтвердить, и он остался бы скрытым. В той же
+/// транзакции записывается событие аудита `admin_telegram_link_issued` (без
+/// кода и полной ссылки).
 pub(crate) async fn issue(
     state: &AdminState,
     now: DateTime<Utc>,
@@ -80,12 +81,21 @@ pub(crate) async fn issue(
     }
     let issued = codes::issue_locked(&mut tx, Purpose::TelegramLink, None, now).await?;
     admin_accounts::reset_pending_telegram(&mut tx).await?;
-    tx.commit().await?;
-
     let expires_at = issued
         .record
         .expires_at
         .expect("a telegram_link code always has an expiry");
+    audit::record(
+        &mut tx,
+        None,
+        &Actor::system(ActorType::System),
+        AuditEventType::AdminTelegramLinkIssued,
+        json!({ "expires_at": expires_at }),
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+
     let link = format!(
         "https://t.me/{}?start=adm_{}",
         username.unwrap_or_default(),

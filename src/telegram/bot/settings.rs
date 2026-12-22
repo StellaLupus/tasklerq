@@ -612,6 +612,8 @@ pub fn journal_line(event: &AuditEvent, tz: chrono_tz::Tz) -> String {
         | AuditEventType::AdminSettingChanged
         | AuditEventType::AdminTelegramLinked
         | AuditEventType::AdminTelegramUnlinked
+        | AuditEventType::OwnerClaimIssued
+        | AuditEventType::AdminTelegramLinkIssued
         | AuditEventType::HouseholdExported => "Служебное событие".to_owned(),
     };
     match source_label(event.actor_type) {

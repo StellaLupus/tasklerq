@@ -472,7 +472,8 @@ jsonb`, `created_at`. Типы: `household_created`, `member_joined`,
 `auth_failed`, `rate_limited`, `llm_validation_failed`,
 `auth_failure_threshold_exceeded`, `household_deleted`, `admin_login`,
 `admin_login_failed`, `admin_setup_code_failed`, `admin_account_created`,
-`admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed`.
+`admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed`,
+`owner_claim_issued`, `admin_telegram_link_issued`.
 
 Раздел «Журнал» владельца показывает события членства
 (`household_created`, `member_*`, `role_changed`, `invite_*`,
@@ -629,7 +630,7 @@ expires_at > now()) RETURNING ...` в одной транзакции с дей�
 | `notification_kind` | `reminder`, `digest`, `assignment`, `snooze` |
 | `notification_status` | `pending`, `sent`, `cancelled` |
 | `capture_job_status` | `pending`, `running`, `done`, `dead` |
-| `audit_event_type` | `household_created`, `member_joined`, `member_left`, `member_removed`, `role_changed`, `invite_created`, `invite_used`, `invite_revoked`, `token_created`, `token_revoked`, `auth_failed`, `rate_limited`, `llm_validation_failed`, `auth_failure_threshold_exceeded`, `household_deleted`, `admin_login`, `admin_login_failed`, `admin_setup_code_failed`, `admin_account_created`, `admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed` |
+| `audit_event_type` | `household_created`, `member_joined`, `member_left`, `member_removed`, `role_changed`, `invite_created`, `invite_used`, `invite_revoked`, `token_created`, `token_revoked`, `auth_failed`, `rate_limited`, `llm_validation_failed`, `auth_failure_threshold_exceeded`, `household_deleted`, `admin_login`, `admin_login_failed`, `admin_setup_code_failed`, `admin_account_created`, `admin_password_changed`, `admin_recovery_issued`, `admin_setting_changed`, `owner_claim_issued`, `admin_telegram_link_issued` |
 
 ## 5. Инварианты
 
