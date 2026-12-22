@@ -8800,6 +8800,97 @@ async fn an_empty_single_installation_gets_a_claim_code_without_a_household() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_installation_claim_onboarding_keeps_code_unused_if_sender_already_joined() {
+    let db = support::isolated_db().await;
+    let config = telegram_config(&db.pool, None, &[]).await;
+    let cipher = SecretCipher::from_config(&config);
+    seed_bot(
+        &db.pool,
+        &cipher,
+        "polling",
+        "123:SECRET-empty-claim-member",
+        "empty-claim-member-secret",
+        901_009,
+        "tasklerq_empty_member_bot",
+    )
+    .await;
+    let (app, cookie) = owner_console_with_login(&db.pool, &config, TenancyMode::Single).await;
+
+    let (status, _, body) = send_form_from(
+        &app,
+        "/admin/owner",
+        test_peer(),
+        headers_with(&[("cookie", &cookie)]),
+        &[("target", "empty")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let html = String::from_utf8_lossy(&body);
+    let code = owner_code_from(&html);
+
+    // Отправитель открыл форму онбординга пустой инсталляции и ввёл название,
+    // но ещё не отправил финальный шаг (часовой пояс). Код `own_` не погашен.
+    let mut bot = owner_claim_harness(&db.pool, support::next_telegram_id(), TenancyMode::Single);
+    bot.text(&format!("/start own_{code}")).await;
+    bot.text("Второй дом").await;
+    assert!(
+        claim_is_active(&db.pool, &code).await,
+        "own_ code must stay unused until onboarding completes"
+    );
+    let open_forms: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_states WHERE chat_id = $1")
+            .bind(bot.chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("open onboarding form");
+    assert_eq!(
+        open_forms, 1,
+        "onboarding form must be open before final step"
+    );
+
+    // До завершения формы этот же отправитель стал активным участником household.
+    let existing = household_without_owner(&db.pool, "Существующий дом").await;
+    add_owner(&db.pool, existing, bot.chat).await;
+
+    // Отправитель отправляет финальный шаг формы (часовой пояс) в Bot::handle.
+    bot.text("Europe/Moscow").await;
+
+    // Код `own_` не погашен (`used_at IS NULL`), второй household не создан.
+    assert_eq!(
+        active_claim_count(&db.pool, None).await,
+        1,
+        "own_ code must remain unused (used_at IS NULL)"
+    );
+    assert!(
+        claim_is_active(&db.pool, &code).await,
+        "own_ code must still be active"
+    );
+    let households_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM households WHERE deleted_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .expect("active households count");
+    assert_eq!(households_count, 1, "no second household may be created");
+    let remaining_forms: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_states WHERE chat_id = $1")
+            .bind(bot.chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("remaining onboarding forms");
+    assert_eq!(remaining_forms, 0, "onboarding form must be closed");
+
+    let screen = bot.screen();
+    assert!(
+        screen.contains("Существующий дом") || screen.contains("Задачи"),
+        "member must see their current menu screen:\n{screen}"
+    );
+    assert!(
+        !screen.contains("Второй дом"),
+        "onboarding form must not complete for an existing member:\n{screen}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_household_with_an_owner_gets_no_claim_link_and_rejects_the_post() {
     let db = support::isolated_db().await;
     let config = telegram_config(&db.pool, None, &[]).await;
@@ -12433,6 +12524,117 @@ async fn households_token_revoke_of_another_household_is_not_found() {
     let bad_path = format!("/admin/households/{}/tokens/not-a-uuid/revoke", flat.id);
     let (status, _, _) = send_with_cookie(&app, Method::GET, &bad_path, &cookie).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "an invalid token id");
+}
+
+/// Точечное чтение токена и страница подтверждения отзыва: свой токен открывает
+/// страницу с именем и префиксом, чужой, несуществующий и мягко удалённый
+/// household возвращают `NotFound` / `404`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn households_token_revoke_page_and_lookup_enforce_household_boundaries() {
+    let db = support::isolated_db().await;
+    insert_account(&db.pool, "admin").await;
+    let app = console_with(&db.pool, TenancyMode::Multi, false, LlmConfig::empty());
+    let now = Utc::now();
+    let flat = tasklerq::admin::create_household(
+        &db.pool,
+        TenancyMode::Multi,
+        "Квартира",
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("the flat");
+    let dacha = tasklerq::admin::create_household(
+        &db.pool,
+        TenancyMode::Multi,
+        "Дача",
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("the dacha");
+    let issued = tasklerq::admin::create_token(
+        &db.pool,
+        TenancyMode::Multi,
+        Some(flat.id),
+        "Home Assistant",
+        &["ha:read".to_owned()],
+        None,
+        now,
+    )
+    .await
+    .expect("the token of the flat");
+    let (token_id, prefix): (Uuid, String) =
+        sqlx::query_as("SELECT id, prefix FROM api_tokens WHERE token_hash = $1")
+            .bind(hash_token(&issued.token))
+            .fetch_one(&db.pool)
+            .await
+            .expect("the token row");
+    let cookie = login_cookie(&app, "admin", TEST_PASSWORD).await;
+
+    // 1. Свой токен household: находится и открывает страницу подтверждения.
+    let found =
+        tasklerq::admin::get_household_token(&db.pool, TenancyMode::Multi, Some(flat.id), token_id)
+            .await
+            .expect("own token must be found");
+    assert_eq!(found.id, token_id);
+    assert_eq!(found.household_id, flat.id);
+
+    let own_path = format!("/admin/households/{}/tokens/{token_id}/revoke", flat.id);
+    let (status, _, body) = send_with_cookie(&app, Method::GET, &own_path, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "own token revoke page");
+    let html = String::from_utf8_lossy(&body);
+    assert!(
+        html.contains("Home Assistant") && html.contains(&prefix),
+        "revoke page must show token name and prefix:\n{html}"
+    );
+
+    // 2. Чужой токен другого household: NotFound и 404.
+    assert!(matches!(
+        tasklerq::admin::get_household_token(
+            &db.pool,
+            TenancyMode::Multi,
+            Some(dacha.id),
+            token_id
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    let foreign_path = format!("/admin/households/{}/tokens/{token_id}/revoke", dacha.id);
+    let (status, _, _) = send_with_cookie(&app, Method::GET, &foreign_path, &cookie).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "foreign token revoke page");
+
+    // 3. Несуществующий токен: NotFound и 404.
+    let missing_id = Uuid::new_v4();
+    assert!(matches!(
+        tasklerq::admin::get_household_token(
+            &db.pool,
+            TenancyMode::Multi,
+            Some(flat.id),
+            missing_id
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    let missing_path = format!("/admin/households/{}/tokens/{missing_id}/revoke", flat.id);
+    let (status, _, _) = send_with_cookie(&app, Method::GET, &missing_path, &cookie).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing token revoke page");
+
+    // 4. Мягко удалённый household: NotFound и 404 (не 303 на карточку).
+    tasklerq::admin::delete_household(&db.pool, flat.id, now)
+        .await
+        .expect("soft-delete flat");
+    assert!(matches!(
+        tasklerq::admin::get_household_token(&db.pool, TenancyMode::Multi, Some(flat.id), token_id)
+            .await,
+        Err(DomainError::NotFound)
+    ));
+    let (status, _, _) = send_with_cookie(&app, Method::GET, &own_path, &cookie).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "soft-deleted household token revoke page"
+    );
 }
 
 /// Выгрузка из консоли: карточка предлагает скачать файл, скачивание отдаёт

@@ -143,6 +143,18 @@ pub async fn ready(State(state): State<AppState>) -> Result<Json<HealthResponse>
     }))
 }
 
+/// Действующий порог задержки очереди Telegram.
+///
+/// Без живого поколения Telegram очередь никто не разбирает, поэтому порог не
+/// применяется: выключение бота не делает сервис неготовым и не подсвечивает
+/// очередь в консоли.
+pub fn effective_queue_lag_limit(
+    limit: Option<Duration>,
+    telegram_active: bool,
+) -> Option<Duration> {
+    limit.filter(|_| telegram_active)
+}
+
 /// Собрать предупреждения readiness или причину отказа.
 ///
 /// Одна сборка для `/health/ready` и главной консоли: проверки базы, миграций,
@@ -192,19 +204,19 @@ pub async fn readiness(input: ReadinessInput<'_>) -> Result<Vec<String>, Readine
         warnings.push(problem.code().to_owned());
     }
 
+    let effective_limit = effective_queue_lag_limit(queue_lag_limit, telegram_active);
+
     // Очередь и счёт household делят одно соединение. Счёт идёт после проверки
     // очереди: при 503 из-за лага он уже не нужен.
-    if queue_lag_limit.is_some() || tenancy_mode == TenancyMode::Single {
+    if effective_limit.is_some() || tenancy_mode == TenancyMode::Single {
         let mut conn = pool.acquire().await.map_err(|error| {
             tracing::warn!(error = %error, "readiness check failed");
             ReadinessFailure::Database
         })?;
 
-        if let Some(limit) = queue_lag_limit.filter(|_| telegram_active) {
+        if let Some(limit) = effective_limit {
             // Упавший или остановленный воркер заметен по самому старому
-            // обновлению, которое давно могло быть обработано. Без живого
-            // поколения очередь никто не разбирает, поэтому порог не
-            // применяется: выключение бота не делает сервис неготовым.
+            // обновлению, которое давно могло быть обработано.
             let oldest = queue::oldest_ready(&mut conn, now).await.map_err(|error| {
                 tracing::warn!(error = %error, "readiness check failed");
                 ReadinessFailure::Database
@@ -248,4 +260,20 @@ pub async fn readiness(input: ReadinessInput<'_>) -> Result<Vec<String>, Readine
     }
 
     Ok(warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::effective_queue_lag_limit;
+
+    #[test]
+    fn effective_queue_lag_limit_applies_only_when_telegram_is_active() {
+        let limit = Duration::seconds(60);
+        assert_eq!(effective_queue_lag_limit(Some(limit), true), Some(limit));
+        assert_eq!(effective_queue_lag_limit(Some(limit), false), None);
+        assert_eq!(effective_queue_lag_limit(None, true), None);
+        assert_eq!(effective_queue_lag_limit(None, false), None);
+    }
 }

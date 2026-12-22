@@ -71,24 +71,7 @@ pub struct StoredSecret {
 ///
 /// Неизвестные ключи тоже возвращаются: при ротации их придётся перешифровать.
 pub async fn secrets(conn: &mut PgConnection) -> Result<Vec<StoredSecret>, sqlx::Error> {
-    let rows: Vec<(String, Option<Uuid>, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT scope, household_id, key, secret
-         FROM settings
-         WHERE secret IS NOT NULL
-         ORDER BY scope, household_id, key",
-    )
-    .fetch_all(conn)
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|(scope, household_id, key, secret)| StoredSecret {
-            scope,
-            household_id,
-            key,
-            secret,
-        })
-        .collect())
+    fetch_secrets(conn, false).await
 }
 
 /// Прочитать все зашифрованные строки всех уровней с блокировкой до конца
@@ -97,15 +80,24 @@ pub async fn secrets(conn: &mut PgConnection) -> Result<Vec<StoredSecret>, sqlx:
 /// Нужно ротации: пока ключ меняется, сервис не должен записать новую строку
 /// со старым ключом мимо перешифровки.
 pub async fn secrets_for_update(conn: &mut PgConnection) -> Result<Vec<StoredSecret>, sqlx::Error> {
-    let rows: Vec<(String, Option<Uuid>, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT scope, household_id, key, secret
+    fetch_secrets(conn, true).await
+}
+
+async fn fetch_secrets(
+    conn: &mut PgConnection,
+    for_update: bool,
+) -> Result<Vec<StoredSecret>, sqlx::Error> {
+    const BASE: &str = "SELECT scope, household_id, key, secret
          FROM settings
          WHERE secret IS NOT NULL
-         ORDER BY scope, household_id, key
-         FOR UPDATE",
-    )
-    .fetch_all(conn)
-    .await?;
+         ORDER BY scope, household_id, key";
+    let sql = if for_update {
+        format!("{BASE}\n         FOR UPDATE")
+    } else {
+        BASE.to_owned()
+    };
+    let rows: Vec<(String, Option<Uuid>, String, Vec<u8>)> =
+        sqlx::query_as(&sql).fetch_all(conn).await?;
 
     Ok(rows
         .into_iter()

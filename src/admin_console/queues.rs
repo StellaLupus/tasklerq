@@ -127,7 +127,10 @@ pub(crate) async fn fragment(State(state): State<AdminState>, _session: AdminSes
 /// выключенный бот давал бы на ней красное выделение, которого нет на главной.
 async fn load(state: &AdminState) -> Result<QueuesView, DomainError> {
     let stats = admin::queue_stats(&state.pool, Utc::now()).await?;
-    let limit = state.queue_lag_limit().filter(|_| state.telegram_active());
+    let limit = crate::http::health::effective_queue_lag_limit(
+        state.queue_lag_limit(),
+        state.telegram_active(),
+    );
     Ok(QueuesView::new(stats, limit))
 }
 

@@ -879,23 +879,25 @@ async fn token_refusal(
 /// Токен household из пути; чужой, удалённый household и неизвестный токен —
 /// `404`.
 ///
-/// Отдельного SQL консоль не пишет: [`admin::list_tokens`] проверяет household и
-/// отдаёт только его токены.
+/// Отдельного SQL консоль не пишет: [`admin::get_household_token`] проверяет
+/// household и точечно читает токен по `token_id`.
 async fn household_token(
     state: &AdminState,
     household_id: Uuid,
     token_id: Uuid,
 ) -> Result<ApiToken, Box<Response>> {
-    let tokens =
-        match admin::list_tokens(&state.pool, state.wizard().tenancy, Some(household_id)).await {
-            Ok(tokens) => tokens,
-            Err(DomainError::NotFound) => return Err(Box::new(not_found())),
-            Err(error) => return Err(Box::new(internal(error))),
-        };
-    tokens
-        .into_iter()
-        .find(|token| token.id == token_id)
-        .ok_or_else(|| Box::new(not_found()))
+    match admin::get_household_token(
+        &state.pool,
+        state.wizard().tenancy,
+        Some(household_id),
+        token_id,
+    )
+    .await
+    {
+        Ok(token) => Ok(token),
+        Err(DomainError::NotFound) => Err(Box::new(not_found())),
+        Err(error) => Err(Box::new(internal(error))),
+    }
 }
 
 /// `GET /admin/households/{id}/tokens/{token_id}/revoke`: подтверждение отзыва.

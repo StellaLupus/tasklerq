@@ -20,14 +20,14 @@
 
 ## 5. Гигиена репозиториев, консоли и тесты онбординга
 
-- [ ] 5.1 Объединить выборку и маппинг `secrets` и `secrets_for_update` в `src/storage/repositories/settings.rs` через приватную функцию с флагом `for_update: bool`. Проверить: `cargo test --lib settings` проходит.
-- [ ] 5.2 Вынести расчёт действующего порога задержки очереди `effective_queue_lag_limit(limit, telegram_active)` в `src/http/health.rs` и переиспользовать его в `http::health::readiness` и `src/admin_console/queues.rs`. Проверить: `cargo test --test integration health` и `cargo test --test integration admin_console` проходят.
-- [ ] 5.3 Добавить `admin::get_household_token(pool, mode, household_id: Option<Uuid>, token_id: Uuid)` в `src/admin/mod.rs` (`resolve_household` + `storage::repositories::tokens::find_by_id` с фильтром по `household.id`) и перевести на него страницу подтверждения отзыва в `src/admin_console/households.rs` вместо загрузки `admin::list_tokens`. Покрыть в `tests/integration/admin_console.rs` свой, чужой, несуществующий токен и `404` для мягко удалённого household. Проверить: `cargo test --test integration admin_console` проходит.
-- [ ] 5.4 Добавить интеграционный тест наблюдаемого поведения `Bot::handle` в `tests/integration/admin_console.rs`: отправитель открыл форму онбординга по ссылке-claim пустой инсталляции (`own_`), до финального шага стал активным участником household и отправил завершение формы — код `own_` не гасится впустую, показывается актуальный экран. Обновить комментарий `TODO(тест)` у `Ctx::in_step` (`src/telegram/bot/mod.rs:868`) ссылкой на `tests/integration/telegram_steps.rs`. Проверить: `cargo test --test integration admin_console` и `cargo test --test integration telegram_steps` проходят.
+- [x] 5.1 Объединить выборку и маппинг `secrets` и `secrets_for_update` в `src/storage/repositories/settings.rs` через приватную функцию с флагом `for_update: bool`. Проверить: `cargo test --lib settings` проходит.
+- [x] 5.2 Вынести расчёт действующего порога задержки очереди `effective_queue_lag_limit(limit, telegram_active)` в `src/http/health.rs` и переиспользовать его в `http::health::readiness` и `src/admin_console/queues.rs`. Проверить: `cargo test --test integration health` и `cargo test --test integration admin_console` проходят.
+- [x] 5.3 Добавить `admin::get_household_token(pool, mode, household_id: Option<Uuid>, token_id: Uuid)` в `src/admin/mod.rs` (`resolve_household` + `storage::repositories::tokens::find_by_id` с фильтром по `household.id`) и перевести на него страницу подтверждения отзыва в `src/admin_console/households.rs` вместо загрузки `admin::list_tokens`. Покрыть в `tests/integration/admin_console.rs` свой, чужой, несуществующий токен и `404` для мягко удалённого household. Проверить: `cargo test --test integration admin_console` проходит.
+- [x] 5.4 Добавить интеграционный тест наблюдаемого поведения `Bot::handle` в `tests/integration/admin_console.rs`: отправитель открыл форму онбординга по ссылке-claim пустой инсталляции (`own_`), до финального шага стал активным участником household и отправил завершение формы — код `own_` не гасится впустую, показывается актуальный экран. Обновить комментарий `TODO(тест)` у `Ctx::in_step` (`src/telegram/bot/mod.rs:868`) ссылкой на `tests/integration/telegram_steps.rs`. Проверить: `cargo test --test integration admin_console` и `cargo test --test integration telegram_steps` проходят.
 
 ## 6. Итоговая проверка
 
-- [ ] 6.1 Прогнать `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` и `openspec validate 0020-backend-debt --strict` — все проверки проходят без ошибок.
+- [x] 6.1 Прогнать `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` и `openspec validate 0020-backend-debt --strict` — все проверки проходят без ошибок.
 
 ## Workflow follow-up
 
