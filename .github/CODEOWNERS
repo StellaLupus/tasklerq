@@ -1,0 +1,13 @@
+# Контур проверок и агентов
+/.github/workflows/ @StellaLupus
+/.github/CODEOWNERS @StellaLupus
+/.agents/ @StellaLupus
+/scripts/check.sh @StellaLupus
+/REVIEW.md @StellaLupus
+
+# Критичные пути данных, деплоя и безопасности
+/migrations/ @StellaLupus
+/Dockerfile @StellaLupus
+/src/auth/ @StellaLupus
+/src/settings/crypto.rs @StellaLupus
+/src/redaction.rs @StellaLupus

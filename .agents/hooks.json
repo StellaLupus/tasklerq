@@ -1,0 +1,27 @@
+{
+  "tasklerq-readiness": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/hooks/protect_guarded_files.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/hooks/stop_check.py",
+            "timeout": 180
+          }
+        ]
+      }
+    ]
+  }
+}
