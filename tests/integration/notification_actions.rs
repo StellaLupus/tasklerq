@@ -1726,7 +1726,8 @@ async fn moving_an_event_from_the_reminder_keeps_the_duration_and_replans_the_re
     quiet_off(&db.pool, bot.chat).await;
     let household = household_for(&db.pool, bot.chat).await;
     let moscow = chrono_tz::Europe::Moscow;
-    let start = rounded_now() + Duration::hours(3);
+    let day = bot.now.with_timezone(&moscow).date_naive() + Duration::days(1);
+    let start = local_utc(moscow, day, 12, 0);
     let end = start + Duration::minutes(90);
     let event = create_event(&db.pool, &household, "Маникюр", start, end, None).await;
 
@@ -1777,7 +1778,8 @@ async fn moving_a_recurring_event_from_the_reminder_changes_only_the_nearest_occ
     quiet_off(&db.pool, bot.chat).await;
     let household = household_for(&db.pool, bot.chat).await;
     let moscow = chrono_tz::Europe::Moscow;
-    let start = rounded_now() + Duration::hours(3);
+    let day = bot.now.with_timezone(&moscow).date_naive() + Duration::days(1);
+    let start = local_utc(moscow, day, 12, 0);
     let end = start + Duration::hours(1);
     let weekday = start.with_timezone(&moscow).weekday().number_from_monday() as i16;
     let event = create_event(

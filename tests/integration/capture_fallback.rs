@@ -168,7 +168,10 @@ async fn llm_unavailability_in_auto_creates_one_fallback_item() {
     assert!(items[0]["date"].is_null());
     assert!(items[0]["due_at"].is_null());
     let speech = json["speech"].as_str().expect("speech");
-    assert!(speech.starts_with("Записал как есть:"), "{speech}");
+    assert!(
+        speech.starts_with("Записал как есть в «Задачи»: "),
+        "{speech}"
+    );
     assert!(speech.contains(text), "{speech}");
     assert!(speech.chars().count() <= 200, "{speech}");
 
@@ -222,6 +225,10 @@ async fn a_shopping_hint_puts_the_fallback_item_into_the_shopping_list() {
         json["items"][0]["list_id"],
         household.shopping_list_id.to_string()
     );
+    assert_eq!(
+        json["speech"],
+        "Записал как есть в «Покупки»: купить молоко"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -253,6 +260,71 @@ async fn an_explicit_list_receives_the_fallback_item() {
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["fallback"], true);
     assert_eq!(json["items"][0]["list_id"], second.to_string());
+    assert_eq!(
+        json["speech"],
+        "Записал как есть в «Работа»: позвонить маме"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_events_list_fallback_without_hint_goes_to_default_tasks_and_names_it_in_speech() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Err(LlmError::Transport)]);
+    let app = app(&db.pool, ai.clone(), config());
+
+    let (status, _, json) = call(
+        &app,
+        &token,
+        json!({"text": "собрание в школе", "source": "ha_voice", "mode": "auto",
+               "list_id": household.events_list_id}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["status"], "applied");
+    assert_eq!(json["fallback"], true);
+    assert_eq!(json["items"][0]["kind"], "tasks");
+    assert_eq!(
+        json["items"][0]["list_id"],
+        household.tasks_list_id.to_string()
+    );
+    let speech = json["speech"].as_str().expect("speech");
+    assert_eq!(speech, "Записал как есть в «Задачи»: собрание в школе");
+    assert!(!speech.contains("Календарь"), "{speech}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_events_list_fallback_with_shopping_hint_goes_to_shopping_and_names_it_in_speech() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Err(LlmError::Transport)]);
+    let app = app(&db.pool, ai.clone(), config());
+
+    let (status, _, json) = call(
+        &app,
+        &token,
+        json!({"text": "купить торт на праздник", "source": "ha_voice", "mode": "auto",
+               "list_id": household.events_list_id, "hint": "shopping"}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["status"], "applied");
+    assert_eq!(json["fallback"], true);
+    assert_eq!(json["items"][0]["kind"], "shopping");
+    assert_eq!(
+        json["items"][0]["list_id"],
+        household.shopping_list_id.to_string()
+    );
+    let speech = json["speech"].as_str().expect("speech");
+    assert_eq!(
+        speech,
+        "Записал как есть в «Покупки»: купить торт на праздник"
+    );
+    assert!(!speech.contains("Календарь"), "{speech}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -835,7 +907,10 @@ async fn a_disabled_llm_falls_back_in_auto_when_raw_fallback_is_enabled() {
     assert_eq!(json["items"].as_array().expect("items").len(), 1);
     assert_eq!(json["items"][0]["title"], text);
     let speech = json["speech"].as_str().expect("speech");
-    assert!(speech.starts_with("Записал как есть:"), "{speech}");
+    assert!(
+        speech.starts_with("Записал как есть в «Задачи»: "),
+        "{speech}"
+    );
 
     let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM llm_runs WHERE household_id = $1")
         .bind(household.household_id)

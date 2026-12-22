@@ -854,8 +854,11 @@ async fn apply_fallback(
     }
 
     let actor = integration_actor(item_source);
-    let responder: Responder<'_, Applied> =
-        Box::new(move |applied| serde_json::to_value(fallback_response(applied, kind)));
+    let lists = &input.context.lists;
+    let responder: Responder<'_, Applied> = Box::new(move |applied| {
+        let list_name = fallback_list_name(applied, lists);
+        serde_json::to_value(fallback_response(applied, kind, list_name.as_deref()))
+    });
     let applied = draft::apply_auto(
         conn,
         NewCapture {
@@ -896,7 +899,12 @@ async fn apply_fallback(
     );
     crate::metrics::capture_fallback(source_name(input.source));
     log_capture(input.source, "fallback", applied.capture_id);
-    Ok(Json(fallback_response(&applied, kind)))
+    let list_name = fallback_list_name(&applied, lists);
+    Ok(Json(fallback_response(
+        &applied,
+        kind,
+        list_name.as_deref(),
+    )))
 }
 
 /// Название fallback-позиции и заметка с полным текстом.
@@ -922,15 +930,30 @@ fn fallback_text(text: &str) -> (String, Option<String>) {
     (title.trim_end().to_owned(), Some(full))
 }
 
-fn fallback_response(applied: &Applied, kind: ListKind) -> CaptureResponse {
+fn fallback_list_name(
+    applied: &Applied,
+    lists: &[crate::capture::context::ListRef],
+) -> Option<String> {
+    let list_id = applied.items.first()?.list_id;
+    lists
+        .iter()
+        .find(|list| list.id == list_id)
+        .map(|list| list.name.clone())
+}
+
+fn fallback_response(
+    applied: &Applied,
+    kind: ListKind,
+    list_name: Option<&str>,
+) -> CaptureResponse {
     let items: Vec<CaptureItem> = applied
         .items
         .iter()
         .map(|item| item_response(item, kind))
         .collect();
-    let speech = match items.first() {
-        Some(item) => format!("Записал как есть: {}", item.title),
-        None => "Записал как есть.".to_owned(),
+    let speech = match (items.first(), list_name) {
+        (Some(item), Some(name)) => format!("Записал как есть в «{name}»: {}", item.title),
+        _ => "Записал как есть.".to_owned(),
     };
     CaptureResponse {
         capture_id: applied.capture_id,
@@ -1291,5 +1314,79 @@ mod tests {
         assert!(speech.chars().count() <= 200, "{}", speech.chars().count());
         assert!(speech.ends_with('…'));
         assert!(!speech.ends_with(" …"), "{speech}");
+    }
+
+    #[test]
+    fn fallback_response_formats_speech_and_handles_missing_list_or_items() {
+        use crate::domain::models::{ItemPriority, ItemSource, ItemStatus};
+
+        let sample_item = |title: &str| Item {
+            id: Uuid::now_v7(),
+            household_id: Uuid::now_v7(),
+            list_id: Uuid::now_v7(),
+            title: title.to_owned(),
+            notes: None,
+            status: ItemStatus::Open,
+            priority: ItemPriority::Normal,
+            due_at: None,
+            due_date: None,
+            end_at: None,
+            end_date: None,
+            assignee_user_id: None,
+            created_by_user_id: None,
+            source: ItemSource::HaVoice,
+            capture_id: None,
+            completed_at: None,
+            completed_by_user_id: None,
+            quantity: None,
+            unit: None,
+            position: 0,
+            version: 1,
+            recurrence: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+            tags: Vec::new(),
+            subtasks: Vec::new(),
+        };
+
+        let empty = Applied {
+            capture_id: Uuid::now_v7(),
+            items: Vec::new(),
+        };
+        assert_eq!(
+            fallback_response(&empty, ListKind::Tasks, Some("Задачи")).speech,
+            "Записал как есть."
+        );
+
+        let single = Applied {
+            capture_id: Uuid::now_v7(),
+            items: vec![sample_item("позвонить маме")],
+        };
+        assert_eq!(
+            fallback_response(&single, ListKind::Tasks, None).speech,
+            "Записал как есть."
+        );
+        let named = fallback_response(&single, ListKind::Tasks, Some("Задачи"));
+        assert!(named.fallback);
+        assert_eq!(named.status, Status::Applied);
+        assert_eq!(named.speech, "Записал как есть в «Задачи»: позвонить маме");
+
+        let long_title = format!("купить {}", "молоко ".repeat(40));
+        let long = Applied {
+            capture_id: Uuid::now_v7(),
+            items: vec![sample_item(&long_title)],
+        };
+        let truncated = fallback_response(&long, ListKind::Shopping, Some("Покупки")).speech;
+        assert!(
+            truncated.starts_with("Записал как есть в «Покупки»: "),
+            "{truncated}"
+        );
+        assert!(
+            truncated.chars().count() <= 200,
+            "{}",
+            truncated.chars().count()
+        );
+        assert!(truncated.ends_with('…'), "{truncated}");
     }
 }
