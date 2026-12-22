@@ -12,7 +12,7 @@
 //! Поэтому два экземпляра планировщика не отправят сводное дважды и не соберут
 //! его из части строк.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -24,7 +24,7 @@ use super::delivery::{
 use super::digest;
 use super::notice::{NOTICE_ROW_COLUMNS, NOTICE_ROW_FROM, NoticeRow};
 use crate::domain::models::ListKind;
-use crate::storage::repositories::notifications;
+use crate::storage::repositories::notifications::{self, NotificationKind};
 use crate::telegram::bot::notify;
 
 /// Режим выпуска отложенных доставок.
@@ -381,13 +381,29 @@ async fn commit_prepared_batch(
             )
             .await?;
             let dedupe_key = format!("notification:batch:{batch_id}");
-            // Замена (0017, решение 5): сводное сообщение удаляет прежние
-            // сообщения snooze-блоков после своей доставки; само сводное
-            // сообщение при этом не удаляется.
-            let replaces: Vec<i64> = candidates
-                .iter()
-                .filter_map(|candidate| candidate.replaces_message_id)
-                .collect();
+            // Замена (0017, решение 5; 0022, решение 1): сводное сообщение
+            // удаляет прежние сообщения snooze-блоков и прежние отдельные
+            // обычные напоминания по тем же элементам за 47 часов после своей
+            // доставки; прежние сводные сообщения при этом не удаляются.
+            let mut replaces: Vec<i64> = Vec::new();
+            for candidate in &candidates {
+                if let Some(old) = candidate.replaces_message_id {
+                    digest::inherit_replaces(&mut replaces, vec![old]);
+                }
+                if candidate.entry.kind == NotificationKind::Reminder {
+                    let previous = notifications::replace_previous_reminders(
+                        &mut *conn,
+                        user_id,
+                        candidate.entry.item_id,
+                        candidate.delivery_id,
+                        identity.chat_id,
+                        now - Duration::hours(super::REPLACE_WINDOW_HOURS),
+                        now,
+                    )
+                    .await?;
+                    digest::inherit_replaces(&mut replaces, previous);
+                }
+            }
             let seq = enqueue_message(
                 &mut *conn,
                 identity.chat_id,

@@ -531,6 +531,54 @@ pub async fn mark_dismissed(
     .rows_affected())
 }
 
+/// Отобрать и отметить убранными прежние отдельные напоминания получателя по
+/// элементу за окно замены (0022, решение 1).
+///
+/// Выбираются доставленные (`sent`), не входящие в сводное сообщение
+/// (`batch_id IS NULL`), ещё не убранные (`dismissed_at IS NULL`) и не
+/// закрытые (`closed_at IS NULL`) обычные напоминания (`kind = 'reminder'`)
+/// этого получателя по `item_id` (и задачи, и события) в `chat_id`,
+/// отправленные не раньше `sent_since`. Найденные сообщения отмечаются
+/// `dismissed_at = now` через [`mark_dismissed`], их `message_id` возвращаются
+/// для поля `replaces` нового сообщения.
+pub async fn replace_previous_reminders(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    item_id: Uuid,
+    exclude_delivery_id: Uuid,
+    chat_id: i64,
+    sent_since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT o.message_id
+         FROM notification_deliveries d
+         JOIN outbox o ON o.seq = d.outbox_seq
+         WHERE d.user_id = $1
+           AND d.item_id = $2
+           AND d.id <> $3
+           AND d.kind = 'reminder'
+           AND d.status = 'sent'
+           AND d.batch_id IS NULL
+           AND d.dismissed_at IS NULL
+           AND d.closed_at IS NULL
+           AND o.chat_id = $4
+           AND o.message_id IS NOT NULL
+           AND o.sent_at >= $5",
+    )
+    .bind(user_id)
+    .bind(item_id)
+    .bind(exclude_delivery_id)
+    .bind(chat_id)
+    .bind(sent_since)
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in &ids {
+        mark_dismissed(conn, chat_id, *id, now).await?;
+    }
+    Ok(ids)
+}
+
 /// Заблокировать доставки сообщения уведомления для изменения (`FOR UPDATE`).
 ///
 /// Выбираются записи, чья строка outbox доставила это сообщение

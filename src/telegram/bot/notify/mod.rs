@@ -624,6 +624,17 @@ pub(crate) fn assigned_ui(title: &str, assignee_name: Option<&str>) -> Ui {
         .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
 }
 
+/// Экран «👤 Исполнитель снят: <название>» — уведомление о назначении,
+/// закрытое снятием исполнителя задачи (0022, решение 2). Единственная
+/// кнопка — «🗑 Убрать». Название обрезается, как в [`assigned_ui`].
+/// Вызывается шагом синхронизации.
+pub(crate) fn unassigned_ui(title: &str) -> Ui {
+    let heading = format!("👤 Исполнитель снят: {}", clip(title, 100));
+    Ui::new()
+        .heading(heading)
+        .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
+}
+
 /// Собрать HTML уведомления для получателя: выпускает кнопки с областью
 /// `notice`. `issued_at` — момент доставки, от него отсчитывается срок
 /// действия кнопок.

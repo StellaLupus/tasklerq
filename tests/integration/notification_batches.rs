@@ -737,3 +737,133 @@ async fn snooze_from_a_batch_block_keeps_the_batch_message() {
     .expect("delete rows");
     assert_eq!(deletes, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_reminder_after_quiet_hours_replaces_previous_single_reminder_but_keeps_previous_batch()
+ {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "digest_enabled": false,
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00"
+        }),
+    )
+    .await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = bot.now.with_timezone(&moscow).date_naive() + Duration::days(1);
+
+    // 1. Вчерашнее сводное сообщение по задачам B и C в 08:00.
+    let morning_1 = local_utc(moscow, day, 8, 0);
+    let due_b_1 = local_utc(moscow, day, 9, 0);
+    let due_c_1 = local_utc(moscow, day, 9, 30);
+    let item_b = create_task(&db.pool, &household, "Из батча", due_b_1, None).await;
+    let item_c = create_task(&db.pool, &household, "Вторая в батче", due_c_1, None).await;
+    deferred_reminder(&db.pool, &household, item_b.id, due_b_1, morning_1).await;
+    deferred_reminder(&db.pool, &household, item_c.id, due_c_1, morning_1).await;
+    tick_and_deliver(&mut bot, &db.pool, morning_1).await;
+    let (prev_batch_id, prev_batch_html) = bot.latest();
+    assert!(
+        prev_batch_html.contains("Пока были тихие часы"),
+        "{prev_batch_html}"
+    );
+
+    // 2. Днём в 12:00 приходит отдельное напоминание по задаче A.
+    let due_a_1 = local_utc(moscow, day, 12, 15);
+    let item_a = create_task(&db.pool, &household, "Отдельное днём", due_a_1, None).await;
+    tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 12, 0)).await;
+    let (single_msg_id, single_html) = bot.latest();
+    assert!(single_html.contains("Отдельное днём"), "{single_html}");
+
+    // 3. Сроки A и B переносят на ночь, и утром следующего дня они выходят в новом сводном.
+    let next_morning = local_utc(moscow, day + Duration::days(1), 8, 0);
+    let due_a_2 = local_utc(moscow, day, 23, 30);
+    let due_b_2 = local_utc(moscow, day, 23, 45);
+    sqlx::query("UPDATE items SET due_at = $2 WHERE id = $1")
+        .bind(item_a.id)
+        .bind(due_a_2)
+        .execute(&db.pool)
+        .await
+        .expect("move a");
+    sqlx::query("UPDATE items SET due_at = $2 WHERE id = $1")
+        .bind(item_b.id)
+        .bind(due_b_2)
+        .execute(&db.pool)
+        .await
+        .expect("move b");
+    deferred_reminder(&db.pool, &household, item_a.id, due_a_2, next_morning).await;
+    deferred_reminder(&db.pool, &household, item_b.id, due_b_2, next_morning).await;
+
+    let stats = scheduler(&db.pool)
+        .tick(next_morning)
+        .await
+        .expect("next morning tick");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM outbox
+         WHERE chat_id = $1 AND kind = 'message' AND dedupe_key LIKE 'notification:batch:%'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(bot.chat)
+    .fetch_one(&db.pool)
+    .await
+    .expect("batch payload");
+    assert_eq!(payload["replaces"], json!([single_msg_id]), "{payload}");
+
+    // До доставки нового сводного прежнее отдельное сообщение ещё в чате.
+    assert!(
+        bot.fake
+            .messages(bot.chat)
+            .into_iter()
+            .any(|(id, _)| id == single_msg_id)
+    );
+
+    bot.advance(next_morning - bot.now);
+    bot.deliver().await;
+    let (new_batch_id, new_batch_html) = bot.latest();
+    assert!(
+        new_batch_html.contains("Пока были тихие часы"),
+        "{new_batch_html}"
+    );
+    assert_ne!(new_batch_id, prev_batch_id);
+
+    // Отдельное напоминание удалено, а прежнее сводное и новое сводное остались.
+    assert!(
+        bot.fake.calls().iter().any(|call| matches!(
+            call,
+            Call::Delete { chat, id } if *chat == bot.chat && *id == single_msg_id
+        )),
+        "previous single reminder must be deleted after batch delivery"
+    );
+    assert!(
+        !bot.fake
+            .messages(bot.chat)
+            .into_iter()
+            .any(|(id, _)| id == single_msg_id)
+    );
+    assert!(
+        bot.fake
+            .messages(bot.chat)
+            .into_iter()
+            .any(|(id, _)| id == prev_batch_id),
+        "previous batch message must not be deleted"
+    );
+    assert!(
+        !bot.fake.calls().iter().any(|call| matches!(
+            call,
+            Call::Delete { chat, id } if *chat == bot.chat && *id == prev_batch_id
+        )),
+        "previous batch message must not be deleted"
+    );
+    assert!(
+        bot.fake
+            .messages(bot.chat)
+            .into_iter()
+            .any(|(id, _)| id == new_batch_id)
+    );
+}
