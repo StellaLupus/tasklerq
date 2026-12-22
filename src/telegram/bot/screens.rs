@@ -658,21 +658,9 @@ async fn history(ctx: &mut Ctx<'_>, page: u32, back: &Screen) -> Result<Ui, Fail
 async fn mine(ctx: &mut Ctx<'_>, page: u32) -> Result<Ui, Fail> {
     let household_id = ctx.household()?.id;
     let user_id = ctx.user()?.id;
-    // Заголовок считает по тому же счётчику, что и кнопка меню: поиск ниже
-    // ограничен MAX_LIMIT и не должен уменьшать число в заголовке.
-    let total = items::open_mine_tasks(&mut *ctx.conn, household_id, user_id).await?;
-    let filters = SearchFilters {
-        mine_for: Some(user_id),
-        limit: crate::domain::search::MAX_LIMIT,
-        ..SearchFilters::default()
-    };
-    let (hits, _) = items::search(&mut *ctx.conn, household_id, ctx.tz.name(), &filters).await?;
-    let mut tasks: Vec<_> = hits
-        .into_iter()
-        .filter(|hit| hit.list_kind == ListKind::Tasks)
-        .map(|hit| hit.item)
-        .collect();
+    let mut tasks = items::list_open_mine_tasks(&mut *ctx.conn, household_id, user_id).await?;
     sort_tasks(&mut tasks, ctx.tz, ctx.now);
+    let total = tasks.len();
 
     let (start, end, page, pages) = page_bounds(tasks.len(), page);
     let here = |page: usize| Screen::Mine {

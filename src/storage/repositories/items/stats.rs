@@ -225,16 +225,9 @@ pub async fn overdue_tasks(
     hydrate_many(conn, rows).await
 }
 
-/// Открытые задачи участника в видимых списках задач: назначенные ему
-/// и общие (без исполнителя).
-pub async fn open_mine_tasks(
-    conn: &mut PgConnection,
-    household_id: Uuid,
-    user_id: Uuid,
-) -> Result<i64, DomainError> {
-    let count = sqlx::query_scalar(&format!(
-        "SELECT count(*)
-         FROM items i
+fn open_mine_tasks_from_where() -> String {
+    format!(
+        "FROM items i
          JOIN lists l ON l.id = i.list_id
          WHERE i.household_id = $1
            AND {}
@@ -244,13 +237,46 @@ pub async fn open_mine_tasks(
            AND l.deleted_at IS NULL
            AND NOT l.is_archived",
         super::mine_predicate("$2"),
+    )
+}
+
+/// Открытые задачи участника в видимых списках задач: назначенные ему
+/// и общие (без исполнителя).
+pub async fn open_mine_tasks(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    user_id: Uuid,
+) -> Result<i64, DomainError> {
+    let count = sqlx::query_scalar(&format!("SELECT count(*) {}", open_mine_tasks_from_where()))
+        .bind(household_id)
+        .bind(user_id)
+        .fetch_one(conn)
+        .await?;
+
+    Ok(count)
+}
+
+/// Все открытые задачи участника в видимых списках задач: назначенные ему
+/// и общие (без исполнителя).
+///
+/// Использует те же фильтры, что и [`open_mine_tasks`], чтобы состав экрана
+/// «Мои задачи» строго совпадал со счётчиком в главном меню.
+pub async fn list_open_mine_tasks(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<Item>, DomainError> {
+    let rows = sqlx::query_as::<_, ItemRow>(&format!(
+        "SELECT {ITEM_COLUMNS}
+         {}
+         ORDER BY i.created_at, i.id",
+        open_mine_tasks_from_where(),
     ))
     .bind(household_id)
     .bind(user_id)
-    .fetch_one(conn)
+    .fetch_all(&mut *conn)
     .await?;
-
-    Ok(count)
+    hydrate_many(conn, rows).await
 }
 
 /// Начало и конец события для счётчика списка событий.
