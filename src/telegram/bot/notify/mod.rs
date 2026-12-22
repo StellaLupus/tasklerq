@@ -513,28 +513,34 @@ pub fn digest_ui(view: &DigestView) -> Ui {
         ));
     }
     if visible.len() > MAX_LINES {
-        // 0009-events 8.2: скрытые события открываются в повестке, а скрытые
-        // задачи — в списке задач. Если хвост смешанный, важнее события: в
-        // списке задач их не видно.
+        // Скрытые события открываются в повестке (в списке задач и «Моих
+        // задачах» их не видно); иначе в составе «только мои» ведём в «Мои
+        // задачи», а в составе «все в семье» — в список задач по умолчанию или
+        // повестку, если списка нет.
         let hidden_event = visible[MAX_LINES..]
             .iter()
             .any(|line| line.section == DigestSection::Event);
-        let more = if hidden_event || view.tasks_list.is_none() {
-            Some(Screen::Agenda {
+        let target = if hidden_event {
+            Screen::Agenda {
                 list: None,
                 page: 0,
-            })
-        } else {
-            view.tasks_list.map(|list_id| Screen::List {
+            }
+        } else if view.scope == DigestScope::Mine {
+            Screen::Mine { page: 0 }
+        } else if let Some(list_id) = view.tasks_list {
+            Screen::List {
                 list_id,
                 page: 0,
                 edit: false,
                 from_lists: false,
-            })
+            }
+        } else {
+            Screen::Agenda {
+                list: None,
+                page: 0,
+            }
         };
-        if let Some(target) = more {
-            row.push(back_button("Показать ещё", target));
-        }
+        row.push(back_button("Показать ещё", target));
     }
     ui.row(row)
         .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
@@ -619,6 +625,17 @@ pub(crate) fn assigned_ui(title: &str, assignee_name: Option<&str>) -> Ui {
     if let Some(name) = assignee_name {
         heading.push_str(&format!(" · {name}"));
     }
+    Ui::new()
+        .heading(heading)
+        .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
+}
+
+/// Экран «👤 Исполнитель снят: <название>» — уведомление о назначении,
+/// закрытое снятием исполнителя задачи (0022, решение 2). Единственная
+/// кнопка — «🗑 Убрать». Название обрезается, как в [`assigned_ui`].
+/// Вызывается шагом синхронизации.
+pub(crate) fn unassigned_ui(title: &str) -> Ui {
+    let heading = format!("👤 Исполнитель снят: {}", clip(title, 100));
     Ui::new()
         .heading(heading)
         .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
@@ -1410,8 +1427,81 @@ mod tests {
         assert!(matches!(
             more.action,
             Action::Go {
-                to: Screen::List { list_id: id, .. }
+                to: Screen::List {
+                    list_id: id,
+                    page: 0,
+                    edit: false,
+                    from_lists: false,
+                }
             } if id == list_id
+        ));
+    }
+
+    #[test]
+    fn digest_show_more_all_scope_without_tasks_list_opens_agenda() {
+        let mut view = digest_view((0..25).map(|n| open_task(&format!("Задача {n}"))).collect());
+        view.scope = DigestScope::All;
+        view.tasks_list = None;
+        let ui = digest_ui(&view);
+        let more = find_button(&ui, "Показать ещё");
+        assert!(matches!(
+            more.action,
+            Action::Go {
+                to: Screen::Agenda {
+                    list: None,
+                    page: 0
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn digest_show_more_mine_scope_opens_mine_even_with_tasks_list() {
+        let mut view = digest_view((0..25).map(|n| open_task(&format!("Задача {n}"))).collect());
+        view.scope = DigestScope::Mine;
+        assert!(view.tasks_list.is_some());
+        let ui = digest_ui(&view);
+        let more = find_button(&ui, "Показать ещё");
+        assert!(matches!(
+            more.action,
+            Action::Go {
+                to: Screen::Mine { page: 0 }
+            }
+        ));
+    }
+
+    #[test]
+    fn digest_show_more_mine_scope_without_tasks_list_opens_mine() {
+        let mut view = digest_view((0..25).map(|n| open_task(&format!("Задача {n}"))).collect());
+        view.scope = DigestScope::Mine;
+        view.tasks_list = None;
+        let ui = digest_ui(&view);
+        let more = find_button(&ui, "Показать ещё");
+        assert!(matches!(
+            more.action,
+            Action::Go {
+                to: Screen::Mine { page: 0 }
+            }
+        ));
+    }
+
+    #[test]
+    fn digest_show_more_mine_scope_with_hidden_event_opens_agenda() {
+        let mut lines: Vec<DigestViewLine> =
+            (0..15).map(|n| open_task(&format!("Задача {n}"))).collect();
+        lines.extend((0..10).map(|n| event_line(&format!("Событие {n}"), "14:00–15:00")));
+        let mut view = digest_view(lines);
+        view.scope = DigestScope::Mine;
+        let ui = digest_ui(&view);
+        let more = find_button(&ui, "Показать ещё");
+        assert!(matches!(
+            more.action,
+            Action::Go {
+                to: Screen::Agenda {
+                    list: None,
+                    page: 0
+                }
+            }
         ));
     }
 

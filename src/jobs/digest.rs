@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
+use super::REPLACE_WINDOW_HOURS;
 use super::delivery::{self, DeliveryScope};
 use super::domain_db;
 use super::keys::{digest_key_date, digest_key_manual, item_occurrence_key};
@@ -764,14 +765,6 @@ fn snapshot_event_when(key: &str, item: &ViewItem, timezone: Tz, day: NaiveDate)
         None => format!("{prefix}{}", start_local.format("%H:%M")),
     }
 }
-
-/// Окно поиска прежней сводки для замены: 47 часов.
-///
-/// Telegram даёт удалять сообщения только в течение 48 часов; час запаса
-/// учитывает очередь outbox и расхождение часов, чтобы удаление не уперлось
-/// в лимит уже после доставки новой сводки (design 0017, решение 6). Строки
-/// outbox при этом живут не меньше 48 часов (`jobs::retention`).
-pub(crate) const REPLACE_WINDOW_HOURS: i64 = 47;
 
 /// Отобрать прежние сводки получателя, которые уберёт новая.
 ///

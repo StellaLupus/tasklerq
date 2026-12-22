@@ -2824,8 +2824,18 @@ async fn snooze_from_another_live_message_replaces_the_pending_one() {
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (first_id, _) = bot.latest();
 
-    // Срок перенесён: тик выпускает B о новом сроке, A остаётся в чате
-    // (отправленные напоминания не отменяются).
+    // Состариваем отправку A за пределы 47-часового окна замены (0022):
+    // иначе B при доставке уберёт A, и в чате не останется двух живых
+    // напоминаний для проверки повторного snooze из другого сообщения.
+    sqlx::query("UPDATE outbox SET sent_at = $2 WHERE chat_id = $1 AND message_id = $3")
+        .bind(bot.chat)
+        .bind(at - Duration::hours(48))
+        .bind(first_id)
+        .execute(&db.pool)
+        .await
+        .expect("age first reminder");
+
+    // Срок перенесён: тик выпускает B о новом сроке, A остаётся в чате.
     sqlx::query("UPDATE items SET due_at = $2, version = version + 1 WHERE id = $1")
         .bind(item.id)
         .bind(at + Duration::minutes(10))

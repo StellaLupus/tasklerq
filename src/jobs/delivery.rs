@@ -217,7 +217,7 @@ async fn coalesce_sent_digests(pool: &PgPool, now: DateTime<Utc>) -> Result<u64,
          SELECT chat_id, message_id FROM alive WHERE rank > 1
          ORDER BY chat_id, message_id",
     )
-    .bind(now - Duration::hours(digest::REPLACE_WINDOW_HOURS))
+    .bind(now - Duration::hours(super::REPLACE_WINDOW_HOURS))
     .fetch_all(pool)
     .await?;
     if victims.is_empty() {
@@ -369,7 +369,23 @@ pub(crate) async fn deliver_one_in_conn(
             digest::inherit_replaces(&mut replaces, inherited);
             replaces
         }
-        _ => row.replaces_message_id.into_iter().collect(),
+        _ => {
+            let mut replaces: Vec<i64> = row.replaces_message_id.into_iter().collect();
+            if let (NotificationKind::Reminder, Some(item_id)) = (row.kind, row.item_id) {
+                let previous = notifications::replace_previous_reminders(
+                    &mut *conn,
+                    row.user_id,
+                    item_id,
+                    row.id,
+                    chat_id,
+                    now - Duration::hours(super::REPLACE_WINDOW_HOURS),
+                    now,
+                )
+                .await?;
+                digest::inherit_replaces(&mut replaces, previous);
+            }
+            replaces
+        }
     };
     let seq = enqueue_message(&mut *conn, chat_id, &dedupe_key, html, true, replaces, now).await?;
     if let Some(old) = row.replaces_message_id {

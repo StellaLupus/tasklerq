@@ -413,6 +413,22 @@ pub async fn enqueue_screen(
     Ok(seq)
 }
 
+/// Есть ли в очереди ещё не доставленный носитель reply-клавиатуры для чата.
+pub async fn has_pending_keyboard(
+    conn: &mut PgConnection,
+    chat_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM outbox
+             WHERE chat_id = $1 AND status = 'pending' AND kind = 'keyboard'
+         )",
+    )
+    .bind(chat_id)
+    .fetch_one(conn)
+    .await
+}
+
 /// Префикс ключа отложенного удаления «✅ Выполнено» без метки времени.
 ///
 /// Заканчивается на `:`, поэтому сообщение 12 не задевает ключи сообщения 123.

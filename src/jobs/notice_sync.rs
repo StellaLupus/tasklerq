@@ -20,6 +20,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
+use super::REPLACE_WINDOW_HOURS;
 use super::domain_db;
 use super::keys::snooze_origin;
 use super::notice::{NOTICE_ROW_COLUMNS, NOTICE_ROW_FROM, NoticeRow};
@@ -31,10 +32,6 @@ use crate::storage::repositories::{items, lists, users};
 use crate::telegram::bot::model::Ui;
 use crate::telegram::bot::notify;
 use crate::telegram::outbox::{self, Outgoing};
-
-/// Сообщение должно быть отправлено не старше этого срока: автоудаление должно
-/// успеть до лимита Telegram в 48 часов.
-const SENT_WINDOW_HOURS: i64 = 47;
 
 /// Условия кандидата, общие для выборки и повторной проверки под блокировкой.
 ///
@@ -100,7 +97,7 @@ fn from() -> String {
 /// сообщений. Ошибка одной записи логируется и не прерывает остальные, но
 /// возвращается наверх, чтобы тик сообщил её с названием шага.
 pub(crate) async fn sync(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    let sent_since = now - Duration::hours(SENT_WINDOW_HOURS);
+    let sent_since = now - Duration::hours(REPLACE_WINDOW_HOURS);
     let closed_since = now - Duration::minutes(items::UNDO_WINDOW_MINUTES);
     let sql = format!(
         "SELECT d.id {from} WHERE {CANDIDATE_WHERE} ORDER BY d.updated_at, d.id",
@@ -179,13 +176,19 @@ async fn process(
         if let Some(completion) = matching_completion(conn, row).await? {
             return close_completed(conn, row, &completion, now).await;
         }
-        // Закрыть по назначению: задача открыта, исполнитель есть и это не
-        // получатель. Если в одном тике есть и выполнение, и назначение,
-        // побеждает выполнение (проверено выше).
-        if notice.item_alive()
-            && matches!(notice.item_assignee_user_id, Some(assignee) if assignee != notice.user_id)
-        {
-            return close_assigned(conn, row, now).await;
+        // Закрыть по смене или снятию исполнителя: задача открыта. Если в одном
+        // тике есть и выполнение, и смена исполнителя, побеждает выполнение
+        // (проверено выше). Снятие исполнителя закрывает только уведомление о
+        // назначении, но не обычное или отложенное напоминание.
+        if notice.item_alive() {
+            if matches!(notice.item_assignee_user_id, Some(assignee) if assignee != notice.user_id)
+            {
+                return close_assigned(conn, row, now).await;
+            }
+            if notice.kind == NotificationKind::Assignment && notice.item_assignee_user_id.is_none()
+            {
+                return close_unassigned(conn, row, now).await;
+            }
         }
         return Ok(0);
     }
@@ -334,6 +337,104 @@ async fn close_assigned(
     Ok(1)
 }
 
+/// Закрыть уведомление о назначении при снятии исполнителя: «👤 Исполнитель
+/// снят», удаление на `now + 10 минут`, отметка `unassigned`.
+async fn close_unassigned(
+    conn: &mut PgConnection,
+    row: &SyncRow,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let notice = &row.notice;
+    let (chat_id, message_id, _) = target(row);
+    let title = notice
+        .item_title
+        .clone()
+        .unwrap_or_else(|| completions::UNTITLED.to_owned());
+    let ui = notify::unassigned_ui(&title);
+    edit_closed(conn, row, &ui, now).await?;
+    let key = format!(
+        "notice-expire:{chat_id}:{message_id}:unassigned:{}",
+        now.timestamp_millis()
+    );
+    outbox::enqueue_at(
+        conn,
+        chat_id,
+        &Outgoing::Delete {
+            message_id,
+            cleanup: true,
+        },
+        Some(&key),
+        now,
+        now + Duration::minutes(items::UNDO_WINDOW_MINUTES),
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE notification_deliveries
+         SET closed_at = $2, closed_reason = 'unassigned', closed_by_event = NULL, updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(notice.id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(1)
+}
+
+/// Перевести закрытое уведомление о назначении из `'assigned'` в `'unassigned'`
+/// без изменения `closed_at` и существующего таймера удаления.
+async fn switch_to_unassigned(
+    conn: &mut PgConnection,
+    row: &SyncRow,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let notice = &row.notice;
+    let title = notice
+        .item_title
+        .clone()
+        .unwrap_or_else(|| completions::UNTITLED.to_owned());
+    let ui = notify::unassigned_ui(&title);
+    edit_closed(conn, row, &ui, now).await?;
+    sqlx::query(
+        "UPDATE notification_deliveries
+         SET closed_reason = 'unassigned', updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(notice.id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(1)
+}
+
+/// Перевести закрытое уведомление о назначении из `'unassigned'` в `'assigned'`
+/// без изменения `closed_at` и существующего таймера удаления.
+async fn switch_to_assigned(
+    conn: &mut PgConnection,
+    row: &SyncRow,
+    assignee: Uuid,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let notice = &row.notice;
+    let title = notice
+        .item_title
+        .clone()
+        .unwrap_or_else(|| completions::UNTITLED.to_owned());
+    let member = member_option(conn, notice.household_id, Some(assignee), notice.user_id).await?;
+    let name = notify::member_name(Some(assignee), notice.user_id, member.as_ref());
+    let ui = notify::assigned_ui(&title, name.as_deref());
+    edit_closed(conn, row, &ui, now).await?;
+    sqlx::query(
+        "UPDATE notification_deliveries
+         SET closed_reason = 'assigned', updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(notice.id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(1)
+}
+
 /// Вернуть копию, если причина закрытия исчезла до отложенного удаления.
 async fn maybe_return(
     conn: &mut PgConnection,
@@ -371,12 +472,33 @@ async fn maybe_return(
             }
         }
         Some("assigned") => {
-            if now >= closed_at + window {
+            if !notice.item_alive() || now >= closed_at + window {
                 return Ok(0);
             }
-            notice
-                .item_assignee_user_id
-                .is_none_or(|assignee| assignee == notice.user_id)
+            if notice.kind == NotificationKind::Assignment {
+                match notice.item_assignee_user_id {
+                    Some(assignee) if assignee == notice.user_id => true,
+                    None => return switch_to_unassigned(conn, row, now).await,
+                    Some(_) => false,
+                }
+            } else {
+                notice
+                    .item_assignee_user_id
+                    .is_none_or(|assignee| assignee == notice.user_id)
+            }
+        }
+        Some("unassigned") => {
+            if !notice.item_alive()
+                || now >= closed_at + window
+                || notice.kind != NotificationKind::Assignment
+            {
+                return Ok(0);
+            }
+            match notice.item_assignee_user_id {
+                Some(assignee) if assignee == notice.user_id => true,
+                Some(other) => return switch_to_assigned(conn, row, other, now).await,
+                None => false,
+            }
         }
         _ => return Ok(0),
     };

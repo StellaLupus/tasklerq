@@ -10910,3 +10910,817 @@ async fn sync_digests_leaves_digest_alone_after_recipient_changed_chat() {
     assert_eq!(edit_count(&db.pool, new_chat).await, 0);
     assert!(message_html(&stand.petya, stand.petya_msg).contains("☐ Вынести мусор"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rescheduled_task_reminder_replaces_previous_single_reminder_after_delivery() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+
+    let due_a = at + Duration::minutes(15);
+    let item = create_task(
+        &db,
+        &household,
+        "Оплатить интернет",
+        Some(due_a),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (old_msg, old_html) = bot.latest();
+    assert!(old_html.contains("Оплатить интернет"), "{old_html}");
+
+    // Переносим срок на +5 часов и доходим до нового напоминания.
+    let due_b = due_a + Duration::hours(5);
+    move_due(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        due_b,
+        at + Duration::minutes(10),
+    )
+    .await;
+    let next_at = due_b - Duration::minutes(15);
+    let stats = scheduler(&db.pool).tick(next_at).await.expect("next tick");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+
+    // До фактической доставки нового сообщения прежнее остаётся в чате.
+    assert!(replace_delete_rows(&db.pool, bot.chat).await.is_empty());
+    assert!(!deleted(&bot, old_msg));
+
+    bot.advance(next_at - bot.now);
+    bot.deliver().await;
+    let (new_msg, new_html) = bot.latest();
+    assert_ne!(new_msg, old_msg);
+    assert!(new_html.contains("Оплатить интернет"), "{new_html}");
+    assert!(deleted(&bot, old_msg), "previous reminder must be deleted");
+    assert!(!deleted(&bot, new_msg), "new reminder must stay");
+    let deletes = replace_delete_rows(&db.pool, bot.chat).await;
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert_eq!(deletes[0].1, format!("replace:{}:{old_msg}", bot.chat));
+    let dismissed: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT d.dismissed_at FROM notification_deliveries d
+         JOIN outbox o ON o.seq = d.outbox_seq
+         WHERE o.chat_id = $1 AND o.message_id = $2",
+    )
+    .bind(bot.chat)
+    .bind(old_msg)
+    .fetch_one(&db.pool)
+    .await
+    .expect("dismissed_at");
+    assert!(dismissed.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rescheduled_event_reminder_replaces_previous_single_reminder_after_delivery() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+
+    let start_a = at + Duration::minutes(15);
+    let end_a = start_a + Duration::hours(1);
+    let event = create_event(&db, &household, "Маникюр", start_a, end_a).await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (old_msg, old_html) = bot.latest();
+    assert!(old_html.contains("Маникюр"), "{old_html}");
+
+    let start_b = start_a + Duration::hours(5);
+    let end_b = start_b + Duration::hours(1);
+    let mut conn = db.pool.acquire().await.expect("conn");
+    items::update(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        event.id,
+        event.version,
+        ItemPatch {
+            due_at: Field::Value(start_b),
+            end_at: Field::Value(end_b),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        at + Duration::minutes(10),
+    )
+    .await
+    .expect("move event");
+    drop(conn);
+
+    let next_at = start_b - Duration::minutes(15);
+    let stats = scheduler(&db.pool).tick(next_at).await.expect("event tick");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+    assert!(replace_delete_rows(&db.pool, bot.chat).await.is_empty());
+    assert!(!deleted(&bot, old_msg));
+
+    bot.advance(next_at - bot.now);
+    bot.deliver().await;
+    let (new_msg, new_html) = bot.latest();
+    assert_ne!(new_msg, old_msg);
+    assert!(new_html.contains("Маникюр"), "{new_html}");
+    assert!(
+        deleted(&bot, old_msg),
+        "previous event reminder must be deleted"
+    );
+    assert!(!deleted(&bot, new_msg));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_replacement_reminder_leaves_previous_reminder_in_chat() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+
+    let due_a = at + Duration::minutes(15);
+    let item = create_task(
+        &db,
+        &household,
+        "Купить молоко",
+        Some(due_a),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (old_msg, _) = bot.latest();
+
+    let due_b = due_a + Duration::hours(5);
+    move_due(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        due_b,
+        at + Duration::minutes(10),
+    )
+    .await;
+    let next_at = due_b - Duration::minutes(15);
+    let stats = scheduler(&db.pool).tick(next_at).await.expect("next tick");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+
+    bot.fake
+        .fail_next(TelegramError::Forbidden("blocked".into()));
+    bot.advance(next_at - bot.now);
+    bot.deliver().await;
+
+    let status: String = sqlx::query_scalar(
+        "SELECT status::text FROM outbox
+         WHERE chat_id = $1 AND kind = 'message' AND dedupe_key LIKE 'notification:reminder:%'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(bot.chat)
+    .fetch_one(&db.pool)
+    .await
+    .expect("reminder status");
+    assert_eq!(status, "dead");
+    assert!(replace_delete_rows(&db.pool, bot.chat).await.is_empty());
+    assert!(
+        !deleted(&bot, old_msg),
+        "previous reminder must stay when new reminder goes dead"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reminder_older_than_47_hours_is_not_replaced() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+
+    let due_a = at + Duration::minutes(15);
+    let item = create_task(
+        &db,
+        &household,
+        "Полить цветы",
+        Some(due_a),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (old_msg, _) = bot.latest();
+
+    let due_b = due_a + Duration::hours(72);
+    move_due(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        due_b,
+        at + Duration::hours(1),
+    )
+    .await;
+    let next_at = due_b - Duration::minutes(15);
+    // Состариваем отправку прежнего напоминания: старше 47 часов от next_at.
+    sqlx::query(
+        "UPDATE outbox SET sent_at = $2
+         WHERE chat_id = $1 AND message_id = $3",
+    )
+    .bind(bot.chat)
+    .bind(next_at - Duration::hours(48))
+    .bind(old_msg)
+    .execute(&db.pool)
+    .await
+    .expect("age old reminder");
+
+    tick_and_deliver(&mut bot, &db.pool, next_at).await;
+    let (new_msg, _) = bot.latest();
+    assert_ne!(new_msg, old_msg);
+    assert!(replace_delete_rows(&db.pool, bot.chat).await.is_empty());
+    assert!(!deleted(&bot, old_msg));
+    let dead_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND status = 'dead'")
+            .bind(bot.chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("dead count");
+    assert_eq!(dead_count, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_closes_assignment_notice_when_assignee_removed() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let masha_id = add_member(&db.pool, household.household_id, "Маша", false).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+    let due = at + Duration::hours(3);
+    let item = create_task(&db, &household, "Купить торт", Some(due), None, None).await;
+    let item = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (msg, html) = bot.latest();
+    assert!(html.contains("Вам назначили задачу"), "{html}");
+
+    // В 09:02 с задачи сняли исполнителя.
+    let unassigned_at = at + Duration::minutes(2);
+    update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        None,
+        unassigned_at,
+    )
+    .await;
+    scheduler(&db.pool)
+        .tick(unassigned_at)
+        .await
+        .expect("unassigned tick");
+    bot.advance(Duration::minutes(2));
+    bot.deliver().await;
+
+    let html = message_html(&bot, msg);
+    assert!(html.contains("👤 Исполнитель снят: Купить торт"), "{html}");
+    assert_only_dismiss_button(&html);
+    let rows = notice_closed_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(rows[0].0, Some(unassigned_at), "{rows:?}");
+    assert_eq!(rows[0].1.as_deref(), Some("unassigned"), "{rows:?}");
+    assert!(rows[0].2.is_none(), "{rows:?}");
+    let deletes = notice_expire_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert_eq!(deletes[0].0, "pending", "{deletes:?}");
+    assert_eq!(
+        deletes[0].1,
+        format!(
+            "notice-expire:{}:{msg}:unassigned:{}",
+            bot.chat,
+            unassigned_at.timestamp_millis()
+        ),
+        "{deletes:?}"
+    );
+    assert_eq!(deletes[0].2, unassigned_at + Duration::minutes(10));
+
+    // Через 10 минут сообщение удаляется.
+    bot.advance(Duration::minutes(10));
+    bot.deliver().await;
+    assert!(deleted(&bot, msg));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_returns_unassigned_assignment_notice_when_reassigned_to_recipient() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let masha_id = add_member(&db.pool, household.household_id, "Маша", false).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+    let due = at + Duration::hours(3);
+    let item = create_task(&db, &household, "Купить торт", Some(due), None, None).await;
+    let item = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (msg, _) = bot.latest();
+
+    let unassigned_at = at + Duration::minutes(2);
+    let item = update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        None,
+        unassigned_at,
+    )
+    .await;
+    scheduler(&db.pool)
+        .tick(unassigned_at)
+        .await
+        .expect("unassigned tick");
+    bot.advance(Duration::minutes(2));
+    bot.deliver().await;
+    assert!(message_html(&bot, msg).contains("👤 Исполнитель снят: Купить торт"));
+
+    // В пределах 10 минут задачу снова назначили получателю.
+    let return_at = at + Duration::minutes(5);
+    update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        Some(household.owner_id),
+        return_at,
+    )
+    .await;
+    scheduler(&db.pool)
+        .tick(return_at)
+        .await
+        .expect("return tick");
+    bot.advance(Duration::minutes(3));
+    bot.deliver().await;
+
+    let html = message_html(&bot, msg);
+    assert!(html.contains("Вам назначили задачу"), "{html}");
+    assert!(
+        buttons(&html)
+            .iter()
+            .any(|(label, _)| label.contains("Открыть")),
+        "open button must return: {html}"
+    );
+    let rows = notice_closed_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(rows[0], (None, None, None), "{rows:?}");
+    let deletes = notice_expire_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(deletes[0].0, "skipped", "{deletes:?}");
+
+    bot.advance(Duration::minutes(10));
+    bot.deliver().await;
+    assert!(!deleted(&bot, msg));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_switches_unassigned_assignment_notice_to_assigned_without_resetting_deadline() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let masha_id = add_member(&db.pool, household.household_id, "Маша", false).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+    let due = at + Duration::hours(3);
+    let item = create_task(&db, &household, "Купить торт", Some(due), None, None).await;
+    let item = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (msg, _) = bot.latest();
+
+    let unassigned_at = at + Duration::minutes(2);
+    let item = update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        None,
+        unassigned_at,
+    )
+    .await;
+    scheduler(&db.pool)
+        .tick(unassigned_at)
+        .await
+        .expect("unassigned tick");
+    bot.advance(Duration::minutes(2));
+    bot.deliver().await;
+    assert!(message_html(&bot, msg).contains("👤 Исполнитель снят: Купить торт"));
+
+    // Через 3 минуты задачу назначили Маше: перерисовка без сброса срока удаления.
+    let reassign_at = at + Duration::minutes(5);
+    update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        Some(masha_id),
+        reassign_at,
+    )
+    .await;
+    scheduler(&db.pool)
+        .tick(reassign_at)
+        .await
+        .expect("switch tick");
+    bot.advance(Duration::minutes(3));
+    bot.deliver().await;
+
+    let html = message_html(&bot, msg);
+    assert!(html.contains("👤 Назначено: Купить торт · Маша"), "{html}");
+    assert_only_dismiss_button(&html);
+    let rows = notice_closed_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(rows[0].0, Some(unassigned_at), "closed_at must not shift");
+    assert_eq!(rows[0].1.as_deref(), Some("assigned"), "{rows:?}");
+    let deletes = notice_expire_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(deletes.len(), 1, "must not create a second delete timer");
+    assert_eq!(deletes[0].0, "pending", "{deletes:?}");
+    assert_eq!(deletes[0].2, unassigned_at + Duration::minutes(10));
+
+    bot.advance(Duration::minutes(7));
+    bot.deliver().await;
+    assert!(deleted(&bot, msg));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_switches_assigned_assignment_notice_to_unassigned_without_resetting_deadline() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let masha_id = add_member(&db.pool, household.household_id, "Маша", false).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+    let due = at + Duration::hours(3);
+    let item = create_task(&db, &household, "Купить торт", Some(due), None, None).await;
+    let item = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (msg, _) = bot.latest();
+
+    let assigned_at = at + Duration::minutes(2);
+    let item = update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item,
+        Some(masha_id),
+        assigned_at,
+    )
+    .await;
+    scheduler(&db.pool)
+        .tick(assigned_at)
+        .await
+        .expect("assigned tick");
+    bot.advance(Duration::minutes(2));
+    bot.deliver().await;
+    assert!(message_html(&bot, msg).contains("👤 Назначено: Купить торт · Маша"));
+
+    // Через 3 минуты исполнителя сняли совсем: «Исполнитель снят», а не возврат.
+    let cleared_at = at + Duration::minutes(5);
+    update_assignee(&db, &household, &household.owner(), &item, None, cleared_at).await;
+    scheduler(&db.pool)
+        .tick(cleared_at)
+        .await
+        .expect("switch to unassigned tick");
+    bot.advance(Duration::minutes(3));
+    bot.deliver().await;
+
+    let html = message_html(&bot, msg);
+    assert!(html.contains("👤 Исполнитель снят: Купить торт"), "{html}");
+    assert!(!html.contains("Вам назначили задачу"), "{html}");
+    assert_only_dismiss_button(&html);
+    let rows = notice_closed_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(rows[0].0, Some(assigned_at), "closed_at must not shift");
+    assert_eq!(rows[0].1.as_deref(), Some("unassigned"), "{rows:?}");
+    let deletes = notice_expire_rows(&db.pool, bot.chat, msg).await;
+    assert_eq!(deletes.len(), 1, "must not create a second delete timer");
+    assert_eq!(deletes[0].0, "pending", "{deletes:?}");
+    assert_eq!(deletes[0].2, assigned_at + Duration::minutes(10));
+
+    bot.advance(Duration::minutes(7));
+    bot.deliver().await;
+    assert!(deleted(&bot, msg));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_does_not_return_or_switch_assignment_notice_after_window() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let masha_id = add_member(&db.pool, household.household_id, "Маша", false).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+    let due = at + Duration::hours(3);
+
+    // 1. Закрыто как 'unassigned', после 10 минут назначено обратно получателю.
+    let item1 = create_task(&db, &household, "Торт 1", Some(due), None, None).await;
+    let item1 = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item1,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (msg1, _) = bot.latest();
+    let closed_at = at + Duration::minutes(1);
+    let item1 = update_assignee(&db, &household, &household.owner(), &item1, None, closed_at).await;
+    scheduler(&db.pool).tick(closed_at).await.expect("close 1");
+    bot.advance(Duration::minutes(1));
+    bot.deliver().await;
+    assert!(message_html(&bot, msg1).contains("👤 Исполнитель снят: Торт 1"));
+
+    // 2. Закрыто как 'assigned', после 10 минут исполнитель снят.
+    let item2 = create_task(&db, &household, "Торт 2", Some(due), None, None).await;
+    let item2 = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item2,
+        Some(household.owner_id),
+        closed_at,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, closed_at).await;
+    let (msg2, _) = bot.latest();
+    let item2 = update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item2,
+        Some(masha_id),
+        closed_at,
+    )
+    .await;
+    scheduler(&db.pool).tick(closed_at).await.expect("close 2");
+    bot.deliver().await;
+    assert!(message_html(&bot, msg2).contains("👤 Назначено: Торт 2 · Маша"));
+
+    let edits_before = edit_count(&db.pool, bot.chat).await;
+    let late = closed_at + Duration::minutes(10);
+    update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item1,
+        Some(household.owner_id),
+        late,
+    )
+    .await;
+    update_assignee(&db, &household, &household.owner(), &item2, None, late).await;
+    scheduler(&db.pool).tick(late).await.expect("late tick");
+
+    assert_eq!(edit_count(&db.pool, bot.chat).await, edits_before);
+    let rows1 = notice_closed_rows(&db.pool, bot.chat, msg1).await;
+    assert_eq!(rows1[0].1.as_deref(), Some("unassigned"), "{rows1:?}");
+    let rows2 = notice_closed_rows(&db.pool, bot.chat, msg2).await;
+    assert_eq!(rows2[0].1.as_deref(), Some("assigned"), "{rows2:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_does_not_close_reminder_or_snooze_when_assignee_removed() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+    let due = at + Duration::minutes(15);
+
+    // Обычное напоминание.
+    let item1 = create_task(
+        &db,
+        &household,
+        "Напоминание Пети",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    // Отложенное напоминание (snooze).
+    let item2 = create_task(
+        &db,
+        &household,
+        "Snooze Пети",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let msgs = bot.fake.messages(bot.chat);
+    let (rem_msg, _) = msgs
+        .iter()
+        .find(|(_, html)| html.contains("Напоминание Пети"))
+        .cloned()
+        .expect("reminder message");
+    let (snooze_src_msg, snooze_src_html) = msgs
+        .iter()
+        .find(|(_, html)| html.contains("Snooze Пети"))
+        .cloned()
+        .expect("snooze source message");
+    bot.press_data(&button_of(&snooze_src_html, "на час"), snooze_src_msg)
+        .await;
+    let snooze_at = at + Duration::hours(1);
+    tick_and_deliver(&mut bot, &db.pool, snooze_at).await;
+    let (snooze_msg, snooze_html) = bot.latest();
+    assert!(snooze_html.contains("Snooze Пети"), "{snooze_html}");
+
+    let edits_before = edit_count(&db.pool, bot.chat).await;
+    let clear_at = snooze_at + Duration::minutes(1);
+    update_assignee(&db, &household, &household.owner(), &item1, None, clear_at).await;
+    update_assignee(&db, &household, &household.owner(), &item2, None, clear_at).await;
+    scheduler(&db.pool)
+        .tick(clear_at)
+        .await
+        .expect("clear tick");
+    bot.advance(Duration::minutes(1));
+    bot.deliver().await;
+
+    assert_eq!(edit_count(&db.pool, bot.chat).await, edits_before);
+    assert_eq!(
+        notice_closed_rows(&db.pool, bot.chat, rem_msg).await[0],
+        (None, None, None)
+    );
+    assert_eq!(
+        notice_closed_rows(&db.pool, bot.chat, snooze_msg).await[0],
+        (None, None, None)
+    );
+    assert!(message_html(&bot, rem_msg).contains("✓ Выполнено"));
+    assert!(message_html(&bot, snooze_msg).contains("✓ Выполнено"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_completed_or_deleted_task_with_cleared_assignee_not_marked_unassigned() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let masha_id = add_member(&db.pool, household.household_id, "Маша", false).await;
+    let at = sync_now();
+    bot.freeze_at(at);
+    let due = at + Duration::hours(3);
+
+    // A: открытое уведомление о назначении — сняли исполнителя и выполнили задачу.
+    let item_a = create_task(&db, &household, "Выполненная", Some(due), None, None).await;
+    let item_a = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item_a,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    // B: открытое уведомление о назначении — сняли исполнителя и удалили задачу.
+    let item_b = create_task(&db, &household, "Удалённая", Some(due), None, None).await;
+    let item_b = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item_b,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    // C: закрытое как 'assigned', затем задачу удалили и сняли исполнителя.
+    let item_c = create_task(&db, &household, "Удалённая закрытая", Some(due), None, None).await;
+    let item_c = update_assignee(
+        &db,
+        &household,
+        &Actor::user(masha_id, UserRole::Member),
+        &item_c,
+        Some(household.owner_id),
+        at,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let msgs = bot.fake.messages(bot.chat);
+    let msg_a = msgs
+        .iter()
+        .find(|(_, h)| h.contains("Выполненная"))
+        .expect("msg a")
+        .0;
+    let msg_b = msgs
+        .iter()
+        .find(|(_, h)| h.contains("Удалённая") && !h.contains("закрытая"))
+        .expect("msg b")
+        .0;
+    let msg_c = msgs
+        .iter()
+        .find(|(_, h)| h.contains("Удалённая закрытая"))
+        .expect("msg c")
+        .0;
+
+    // Закрываем C как 'assigned'.
+    let t1 = at + Duration::minutes(1);
+    let item_c = update_assignee(
+        &db,
+        &household,
+        &household.owner(),
+        &item_c,
+        Some(masha_id),
+        t1,
+    )
+    .await;
+    scheduler(&db.pool).tick(t1).await.expect("close c");
+    bot.advance(Duration::minutes(1));
+    bot.deliver().await;
+    assert!(message_html(&bot, msg_c).contains("👤 Назначено: Удалённая закрытая · Маша"));
+
+    let t2 = at + Duration::minutes(2);
+    // A: сняли исполнителя и выполнили.
+    update_assignee(&db, &household, &household.owner(), &item_a, None, t2).await;
+    complete_as(&db, &household, item_a.id, &household.owner(), t2).await;
+    // B: сняли исполнителя и удалили.
+    update_assignee(&db, &household, &household.owner(), &item_b, None, t2).await;
+    let mut conn = db.pool.acquire().await.expect("conn");
+    items::soft_delete(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        item_b.id,
+        t2,
+    )
+    .await
+    .expect("delete b");
+    // C: сняли исполнителя и удалили.
+    drop(conn);
+    update_assignee(&db, &household, &household.owner(), &item_c, None, t2).await;
+    let mut conn = db.pool.acquire().await.expect("conn");
+    items::soft_delete(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        item_c.id,
+        t2,
+    )
+    .await
+    .expect("delete c");
+    drop(conn);
+
+    scheduler(&db.pool).tick(t2).await.expect("t2 tick");
+    bot.advance(Duration::minutes(1));
+    bot.deliver().await;
+
+    // A закрыто как completed.
+    assert!(message_html(&bot, msg_a).contains("✅ Выполнено: Выполненная"));
+    assert_eq!(
+        notice_closed_rows(&db.pool, bot.chat, msg_a).await[0]
+            .1
+            .as_deref(),
+        Some("completed")
+    );
+    // B не закрыто как unassigned.
+    assert!(message_html(&bot, msg_b).contains("Вам назначили задачу"));
+    assert_eq!(
+        notice_closed_rows(&db.pool, bot.chat, msg_b).await[0],
+        (None, None, None)
+    );
+    // C осталось 'assigned' и не перерисовалось в 'unassigned'.
+    assert!(message_html(&bot, msg_c).contains("👤 Назначено: Удалённая закрытая · Маша"));
+    assert_eq!(
+        notice_closed_rows(&db.pool, bot.chat, msg_c).await[0]
+            .1
+            .as_deref(),
+        Some("assigned")
+    );
+}

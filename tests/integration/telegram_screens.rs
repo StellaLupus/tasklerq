@@ -7048,3 +7048,236 @@ async fn event_quick_due_text_rejects_a_time_for_an_all_day_event() {
         "the refused input must not move the end"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mine_screen_paginates_all_tasks_beyond_fifty() {
+    let db = db().await;
+    let mut bot = onboarded_named(&db.pool, "Alice").await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+
+    for i in 1..=35 {
+        let mut task = new_item(household.tasks_list_id, &format!("Своя задача {i:02}"));
+        task.assignee_user_id = Some(household.owner_id);
+        create_item(&db.pool, &household, household.tasks_list_id, &actor, task).await;
+    }
+    for i in 1..=30 {
+        let task = new_item(household.tasks_list_id, &format!("Общая задача {i:02}"));
+        create_item(&db.pool, &household, household.tasks_list_id, &actor, task).await;
+    }
+
+    bot.text("/menu").await;
+    bot.assert_has_button("👤 Мои задачи · 65");
+
+    bot.press("Мои задачи").await;
+    bot.assert_screen_contains("Мои задачи · 65");
+
+    let mut seen = std::collections::HashSet::new();
+    let mut pages_visited = 0usize;
+    loop {
+        pages_visited += 1;
+        let screen = bot.screen();
+        let buttons = support::telegram::buttons(&screen);
+        for (label, _) in &buttons {
+            if let Some(title) = label.split(" · ").next()
+                && (title.starts_with("Своя задача ") || title.starts_with("Общая задача "))
+            {
+                assert!(
+                    seen.insert(title.to_owned()),
+                    "duplicate task on page {pages_visited}: {title}"
+                );
+            }
+        }
+        if buttons.iter().any(|(label, _)| label == "→") {
+            bot.press("→").await;
+        } else {
+            break;
+        }
+    }
+
+    assert_eq!(pages_visited, 65usize.div_ceil(PAGE_SIZE));
+    assert_eq!(seen.len(), 65, "all 65 mine/shared tasks must be reachable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mine_screen_excludes_archived_deleted_lists_and_foreign_or_non_task_items() {
+    let db = db().await;
+    let mut alice = onboarded_named(&db.pool, "Alice").await;
+    let bob = invite(&mut alice, &db.pool, "Bob").await;
+    let household = household_for(&db.pool, alice.chat).await;
+    let bob_household = household_for(&db.pool, bob.chat).await;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+
+    // Входят: своя открытая и общая открытая из активного списка задач.
+    let mut own = new_item(household.tasks_list_id, "Моя открытая");
+    own.assignee_user_id = Some(household.owner_id);
+    create_item(&db.pool, &household, household.tasks_list_id, &actor, own).await;
+
+    let shared = new_item(household.tasks_list_id, "Общая открытая");
+    create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        shared,
+    )
+    .await;
+
+    // Не входят: чужая, выполненная, удалённая, покупка, событие.
+    let mut foreign = new_item(household.tasks_list_id, "Чужая задача");
+    foreign.assignee_user_id = Some(bob_household.owner_id);
+    create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        foreign,
+    )
+    .await;
+
+    let mut done_task = new_item(household.tasks_list_id, "Выполненная задача");
+    done_task.assignee_user_id = Some(household.owner_id);
+    let done_task = create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        done_task,
+    )
+    .await;
+    sqlx::query("UPDATE items SET status = 'done', completed_at = now() WHERE id = $1")
+        .bind(done_task.id)
+        .execute(&db.pool)
+        .await
+        .expect("mark done");
+
+    let mut deleted_task = new_item(household.tasks_list_id, "Удалённая задача");
+    deleted_task.assignee_user_id = Some(household.owner_id);
+    let deleted_task = create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        deleted_task,
+    )
+    .await;
+    sqlx::query("UPDATE items SET deleted_at = now() WHERE id = $1")
+        .bind(deleted_task.id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete item");
+
+    create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        new_item(household.shopping_list_id, "Покупка из списка"),
+    )
+    .await;
+    let mut event = new_item(household.events_list_id, "Событие из списка");
+    event.due_date = Some(alice.now.date_naive());
+    create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &actor,
+        event,
+    )
+    .await;
+
+    // Архивный и мягко удалённый списки задач.
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let archived_list = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Tasks,
+        "Архивные задачи",
+        alice.now,
+    )
+    .await
+    .expect("archived list");
+    let deleted_list = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Tasks,
+        "Удалённые задачи",
+        alice.now,
+    )
+    .await
+    .expect("deleted list");
+    drop(conn);
+
+    let mut in_archived = new_item(archived_list.id, "Задача из архива");
+    in_archived.assignee_user_id = Some(household.owner_id);
+    create_item(&db.pool, &household, archived_list.id, &actor, in_archived).await;
+    create_item(
+        &db.pool,
+        &household,
+        archived_list.id,
+        &actor,
+        new_item(archived_list.id, "Общая из архива"),
+    )
+    .await;
+
+    let mut in_deleted_list = new_item(deleted_list.id, "Задача из удалённого списка");
+    in_deleted_list.assignee_user_id = Some(household.owner_id);
+    create_item(
+        &db.pool,
+        &household,
+        deleted_list.id,
+        &actor,
+        in_deleted_list,
+    )
+    .await;
+
+    sqlx::query("UPDATE lists SET is_archived = true WHERE id = $1")
+        .bind(archived_list.id)
+        .execute(&db.pool)
+        .await
+        .expect("archive list");
+    sqlx::query("UPDATE lists SET deleted_at = now() WHERE id = $1")
+        .bind(deleted_list.id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete list");
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let count = items::open_mine_tasks(&mut conn, household.household_id, household.owner_id)
+        .await
+        .expect("open_mine_tasks");
+    assert_eq!(count, 2);
+    let listed = items::list_open_mine_tasks(&mut conn, household.household_id, household.owner_id)
+        .await
+        .expect("list_open_mine_tasks");
+    let listed_titles: std::collections::HashSet<&str> =
+        listed.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        listed_titles,
+        std::collections::HashSet::from(["Моя открытая", "Общая открытая"])
+    );
+    drop(conn);
+
+    alice.text("/menu").await;
+    alice.assert_has_button("👤 Мои задачи · 2");
+    alice.press("Мои задачи").await;
+    let screen = alice.screen();
+    assert!(screen.contains("Мои задачи · 2"), "{screen}");
+    assert!(screen.contains("Моя открытая"), "{screen}");
+    assert!(screen.contains("Общая открытая"), "{screen}");
+    for excluded in [
+        "Чужая задача",
+        "Выполненная задача",
+        "Удалённая задача",
+        "Покупка из списка",
+        "Событие из списка",
+        "Задача из архива",
+        "Общая из архива",
+        "Задача из удалённого списка",
+    ] {
+        assert!(
+            !screen.contains(excluded),
+            "{excluded:?} must not appear in «Мои задачи»:\n{screen}"
+        );
+    }
+}

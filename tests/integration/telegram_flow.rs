@@ -3999,7 +3999,8 @@ async fn present_keeps_the_carrier_flag_without_a_member() {
     assert_eq!(keyboards, 0, "no carrier without a member");
 }
 
-/// Контракт `present`: экраны кроме `Menu`/`Welcome` не тратят флаг.
+/// Контракт `present`: экраны кроме `Menu`/`Welcome` не тратят флаг,
+/// когда у чата уже записан носитель клавиатуры.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn present_keeps_the_carrier_flag_on_other_screens() {
     let db = db().await;
@@ -4012,6 +4013,9 @@ async fn present_keeps_the_carrier_flag_on_other_screens() {
         .await
         .expect("household");
     let chat = next_telegram_id();
+    views::set_keyboard_message(&mut conn, chat, 9001, Utc::now())
+        .await
+        .expect("existing carrier");
     let mut ctx = present_ctx(&mut conn, chat, Some(user), Some(household));
 
     ctx.present(Screen::Settings)
@@ -4034,6 +4038,315 @@ async fn present_keeps_the_carrier_flag_on_other_screens() {
             .await
             .expect("keyboard rows");
     assert_eq!(keyboards, 0, "the carrier belongs to Menu and Welcome only");
+}
+
+/// Старый чат активного участника без `keyboard_message_id`: inline-клик один
+/// раз присылает первичный носитель и ниже него запрошенный экран, а
+/// последующие переходы по экранам новый носитель не присылают.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_chat_without_carrier_gets_it_once_on_inline_click() {
+    let db = db().await;
+    let mut bot = onboarded(&db.pool).await;
+    let (old_anchor, _) = bot.active();
+    sqlx::query("UPDATE telegram_views SET keyboard_message_id = NULL WHERE chat_id = $1")
+        .bind(bot.chat)
+        .execute(&db.pool)
+        .await
+        .expect("clear keyboard_message_id");
+    bot.fake.clear_calls();
+
+    bot.press("Задачи").await;
+
+    let calls = bot.fake.calls();
+    let keyboard_pos = calls
+        .iter()
+        .position(|call| matches!(call, Call::SendKeyboard { .. }))
+        .unwrap_or_else(|| panic!("expected primary keyboard carrier: {calls:?}"));
+    let screen_pos = calls
+        .iter()
+        .position(|call| matches!(call, Call::SendRich { id, .. } if *id != old_anchor))
+        .unwrap_or_else(|| panic!("expected fresh screen below carrier: {calls:?}"));
+    assert!(
+        keyboard_pos < screen_pos,
+        "carrier must be sent before the fresh screen: {calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::SendKeyboard { .. }))
+            .count(),
+        1,
+        "exactly one carrier must be sent: {calls:?}"
+    );
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        views::keyboard_message_id(&mut conn, bot.chat)
+            .await
+            .expect("keyboard_message_id")
+            .is_some(),
+        "keyboard_message_id must be recorded after delivery"
+    );
+    drop(conn);
+
+    // Последующие переходы по экранам новый носитель не присылают.
+    bot.fake.clear_calls();
+    bot.press("Назад").await;
+    bot.press("Настройки").await;
+    let next_calls = bot.fake.calls();
+    assert!(
+        !next_calls
+            .iter()
+            .any(|call| matches!(call, Call::SendKeyboard { .. })),
+        "subsequent screen transitions must not send another carrier: {next_calls:?}"
+    );
+}
+
+/// Старый чат без `keyboard_message_id`: текст «🏠 Меню» один раз присылает
+/// первичный носитель и ниже него главное меню.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_chat_without_carrier_gets_it_once_on_menu_button_text() {
+    let db = db().await;
+    let mut bot = onboarded(&db.pool).await;
+    sqlx::query("UPDATE telegram_views SET keyboard_message_id = NULL WHERE chat_id = $1")
+        .bind(bot.chat)
+        .execute(&db.pool)
+        .await
+        .expect("clear keyboard_message_id");
+    bot.fake.clear_calls();
+
+    bot.text(ru::MENU_BUTTON).await;
+
+    let calls = bot.fake.calls();
+    let keyboard_pos = calls
+        .iter()
+        .position(|call| matches!(call, Call::SendKeyboard { .. }))
+        .unwrap_or_else(|| panic!("expected primary keyboard carrier on menu text: {calls:?}"));
+    let screen_pos = calls
+        .iter()
+        .position(|call| matches!(call, Call::SendRich { .. }))
+        .unwrap_or_else(|| panic!("expected fresh menu below carrier: {calls:?}"));
+    assert!(
+        keyboard_pos < screen_pos,
+        "carrier must be sent before the main menu: {calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::SendKeyboard { .. }))
+            .count(),
+        1,
+        "exactly one carrier must be sent: {calls:?}"
+    );
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        views::keyboard_message_id(&mut conn, bot.chat)
+            .await
+            .expect("keyboard_message_id")
+            .is_some()
+    );
+    drop(conn);
+
+    // Повторное нажатие «🏠 Меню» новый носитель не шлёт.
+    bot.fake.clear_calls();
+    bot.text(ru::MENU_BUTTON).await;
+    assert!(
+        !bot.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::SendKeyboard { .. })),
+        "menu button with recorded carrier must not send another carrier"
+    );
+}
+
+/// Два экранных действия подряд в чате без носителя до доставки `outbox`
+/// ставят в очередь не более одной строки `kind = 'keyboard'`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_screen_actions_before_outbox_delivery_enqueue_at_most_one_carrier() {
+    let db = db().await;
+    let mut bot = onboarded(&db.pool).await;
+    let (anchor, _) = bot.active();
+    sqlx::query("UPDATE telegram_views SET keyboard_message_id = NULL WHERE chat_id = $1")
+        .bind(bot.chat)
+        .execute(&db.pool)
+        .await
+        .expect("clear keyboard_message_id");
+
+    let first_data = action_callback(
+        &bot,
+        Action::Go {
+            to: Screen::Settings,
+        },
+    )
+    .await;
+    let second_data = action_callback(&bot, Action::Go { to: Screen::Menu }).await;
+    let u1 = bot.callback_update("Alice", &first_data, anchor);
+    let u2 = bot.callback_update("Alice", &second_data, anchor);
+    bot.fake.clear_calls();
+
+    bot.enqueue(u1).await;
+    bot.enqueue(u2).await;
+    bot.process_updates().await;
+
+    let pending_keyboards: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox WHERE chat_id = $1 AND status = 'pending' AND kind = 'keyboard'",
+    )
+    .bind(bot.chat)
+    .fetch_one(&db.pool)
+    .await
+    .expect("pending keyboard count");
+    assert_eq!(
+        pending_keyboards, 1,
+        "two rapid screen actions before delivery must enqueue at most one carrier"
+    );
+
+    bot.deliver().await;
+    assert_eq!(
+        bot.fake
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::SendKeyboard { .. }))
+            .count(),
+        1,
+        "only one carrier must be delivered"
+    );
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert!(
+        views::keyboard_message_id(&mut conn, bot.chat)
+            .await
+            .expect("keyboard_message_id")
+            .is_some()
+    );
+}
+
+/// Параллельные транзакции `Ctx::present` в чате без носителя сериализуются
+/// `pg_advisory_xact_lock(KEYBOARD_LOCK_CLASS, chat_hash)` и ставят в `outbox`
+/// ровно одну строку `kind = 'keyboard'`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_present_without_carrier_enqueues_single_keyboard() {
+    let db = db().await;
+    let home = create_household(&db.pool).await;
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let user = users::get(&mut conn, home.household_id, home.owner_id)
+        .await
+        .expect("user");
+    let household = households::get(&mut conn, home.household_id)
+        .await
+        .expect("household");
+    drop(conn);
+
+    let chat = next_telegram_id();
+    let workers = 4;
+    let barrier = Arc::new(tokio::sync::Barrier::new(workers));
+    let mut tasks = Vec::with_capacity(workers);
+
+    for _ in 0..workers {
+        let pool = db.pool.clone();
+        let user = user.clone();
+        let household = household.clone();
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            let mut tx = pool.begin().await.expect("begin tx");
+            barrier.wait().await;
+            let mut ctx = present_ctx(&mut tx, chat, Some(user), Some(household));
+            ctx.carrier_pending = false;
+            ctx.present(Screen::Settings)
+                .await
+                .expect("present settings");
+            tx.commit().await.expect("commit tx");
+        }));
+    }
+
+    for task in tasks {
+        task.await.expect("worker task");
+    }
+
+    let keyboards: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox WHERE chat_id = $1 AND status = 'pending' AND kind = 'keyboard'",
+    )
+    .bind(chat)
+    .fetch_one(&db.pool)
+    .await
+    .expect("keyboard count");
+    assert_eq!(
+        keyboards, 1,
+        "concurrent Ctx::present calls must serialize on advisory lock and enqueue one carrier"
+    );
+}
+
+/// Чат с уже записанным `keyboard_message_id IS NOT NULL`: inline-клик и текст
+/// «🏠 Меню» не ставят новый носитель.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_with_recorded_carrier_does_not_enqueue_new_carrier_on_click_or_menu_button() {
+    let db = db().await;
+    let mut bot = onboarded(&db.pool).await;
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let initial_carrier = views::keyboard_message_id(&mut conn, bot.chat)
+        .await
+        .expect("keyboard_message_id")
+        .expect("onboarded chat must have recorded carrier");
+    drop(conn);
+    bot.fake.clear_calls();
+
+    bot.press("Задачи").await;
+    bot.text(ru::MENU_BUTTON).await;
+
+    let calls = bot.fake.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::SendKeyboard { .. })),
+        "no new carrier must be sent when keyboard_message_id is set: {calls:?}"
+    );
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert_eq!(
+        views::keyboard_message_id(&mut conn, bot.chat)
+            .await
+            .expect("keyboard_message_id"),
+        Some(initial_carrier),
+        "recorded carrier id must remain unchanged"
+    );
+}
+
+/// Ошибка `Fail::User` в `screens::build` в чате без `keyboard_message_id` не
+/// оставляет осиротевший `Outgoing::Keyboard` в `outbox`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn present_build_user_error_does_not_leave_orphaned_carrier_in_outbox() {
+    let db = db().await;
+    let home = create_household(&db.pool).await;
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let user = users::get(&mut conn, home.household_id, home.owner_id)
+        .await
+        .expect("user");
+    let household = households::get(&mut conn, home.household_id)
+        .await
+        .expect("household");
+    let chat = next_telegram_id();
+    let mut ctx = present_ctx(&mut conn, chat, Some(user), Some(household));
+    ctx.carrier_pending = false;
+
+    let err = ctx
+        .present(Screen::Item {
+            item_id: uuid::Uuid::new_v4(),
+            back: Box::new(Screen::Menu),
+            completion_id: None,
+        })
+        .await
+        .expect_err("missing item must fail to build");
+    assert!(
+        matches!(err, tasklerq::telegram::bot::Fail::User(_)),
+        "expected Fail::User, got {err:?}"
+    );
+
+    let keyboards: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE chat_id = $1 AND kind = 'keyboard'")
+            .bind(chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("keyboard rows");
+    assert_eq!(
+        keyboards, 0,
+        "build failure must not leave an orphaned keyboard carrier in outbox"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
