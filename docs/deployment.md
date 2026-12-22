@@ -781,8 +781,10 @@ household, настройки LLM и токен для Home Assistant без п�
 
     Ожидаемо: `status=applied`, две покупки и `speech` в ответе.
 11. Настройте Assist (пользовательские предложения + `intent_script`, пример в
-    [`home-assistant.md`](home-assistant.md#71-голосовой-capture-через-assist)) и
-    произнесите «купи молоко и хлеб». Убедитесь, что позиции появились в
+    [`home-assistant.md`](home-assistant.md#71-голосовой-capture-через-assist)):
+    при использовании LLM-агента в Assist подключите LLM API `Tasklerq` и
+    отключите экспонирование встроенного `todo.shopping_list` для Assist.
+    Произнесите «купи молоко и хлеб» и убедитесь, что позиции появились в
     `todo.pokupki`, а Assist озвучил ответ.
 
 #### Владелец по ссылке-claim
