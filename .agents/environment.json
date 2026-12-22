@@ -1,0 +1,3 @@
+{
+  "install": "cargo fetch --locked && cargo fetch --locked --manifest-path tools/mnemosyne-guard/Cargo.toml"
+}

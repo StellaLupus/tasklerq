@@ -2,7 +2,17 @@
 opencode.json
 
 # Локальные настройки и сгенерированные файлы AI-инструментов
-.agents/
+# В git коммитятся только общие хуки, verify-скилл и environment.json;
+# .agents/mcp_config.json (секреты MCP) и локальные openspec-артефакты остаются вне git.
+.agents/*
+!.agents/environment.json
+!.agents/hooks.json
+!.agents/hooks/
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/verify/
+__pycache__/
+*.py[cod]
 .claude/
 .opencode/
 

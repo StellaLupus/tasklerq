@@ -31,3 +31,29 @@ Prefer the `token-savior` MCP tools over reading whole files and grepping:
 
 Use plain `Read` / `Grep` for non-code files (Markdown, TOML, YAML, SQL
 migrations).
+
+# Verification
+
+- Full check (matches CI, requires Docker for `testcontainers`):
+  `bash scripts/check.sh`
+- Sandbox-only check without Docker (`fmt`, `clippy`, `mnemosyne-guard`, unit tests):
+  `bash scripts/check.sh --unit-only`
+- Targeted integration test module (shared DB/HTTP suite):
+  `cargo test --all-features --locked --test integration <mod>::`
+- End-to-end runtime verification from a fresh clone:
+  `.agents/skills/verify/SKILL.md`
+- Code review checklist: always read from the protected base branch
+  (`git show main:REVIEW.md`).
+
+# Orchestration
+
+- **Single thread**: focused fixes, debugging, or small scoped edits.
+- **`/goal`**: autonomous work on a single branch until `bash scripts/check.sh`
+  and `.agents/skills/verify/SKILL.md` pass.
+- **`/swarm`**: parallel independent tracks (e.g., separate modules or review angles).
+- **`llm-loop` / `llm-loop-epic`**: multi-task autonomous backlog with
+  cross-model review (local config in gitignored `.llm-loop.toml`).
+- **Hosted Remote Agents**: cloud PRs on GitHub using `.agents/environment.json`.
+  Remote Agents default to `Turbo` permissions, so GitHub CI (`check`, `audit`,
+  `build`), `.github/CODEOWNERS`, and `main` branch protection remain the hard
+  merge gate.
