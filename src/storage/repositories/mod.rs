@@ -20,6 +20,7 @@ pub mod llm_slot_checks;
 pub mod llm_slot_settings;
 pub mod members;
 pub mod notifications;
+pub mod saved_views;
 pub mod settings;
 pub mod subtasks;
 pub mod tags;

@@ -1375,3 +1375,840 @@ async fn mark_dismissed_leaves_other_chats_and_messages_untouched() {
         assert_eq!(dismissed_at, None, "чужие записи не задеты");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_views_crud_isolation_limits_and_stale_refs() {
+    use tasklerq::domain::search::{AssigneeFilter, FilterSpec, SavedViewScope};
+    use tasklerq::storage::repositories::saved_views;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let other_household = support::create_household(&db.pool).await;
+    let now = support::utc(2026, 11, 20, 10, 0);
+    let later = now + Duration::minutes(5);
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    // Валидация пары (scope, owner_user_id) и неактивного владельца.
+    let err = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        Some(household.owner_id),
+        "Неверный",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("household view with owner_user_id must fail");
+    assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+
+    let err = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        None,
+        "Без владельца",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("personal view without owner_user_id must fail");
+    assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+
+    let err = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(Uuid::now_v7()),
+        "Пропавший владелец",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("missing owner must return Validation, not NotFound");
+    assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+
+    let err = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(other_household.owner_id),
+        "Владелец из другого household",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("foreign owner must return Validation");
+    assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+
+    // Валидация ссылок в filter при записи.
+    let err = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Несовпадение типа",
+        FilterSpec {
+            list_id: Some(household.shopping_list_id),
+            list_kind: Some(ListKind::Tasks),
+            ..FilterSpec::default()
+        },
+        now,
+    )
+    .await
+    .expect_err("list_kind mismatch must fail");
+    assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+
+    let err = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Чужой исполнитель",
+        FilterSpec {
+            assignee: AssigneeFilter::User(other_household.owner_id),
+            ..FilterSpec::default()
+        },
+        now,
+    )
+    .await
+    .expect_err("foreign assignee must fail");
+    assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+
+    // Создание семейного и личных видов + нормализация имени и дубликаты.
+    let hh_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "  Дача  ",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("create household view");
+    assert_eq!(hh_view.name, "Дача");
+    assert_eq!(hh_view.scope, SavedViewScope::Household);
+    assert_eq!(hh_view.owner_user_id, None);
+
+    let dup_hh = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "дача",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("duplicate household view name must conflict");
+    assert!(matches!(dup_hh, DomainError::Conflict { .. }), "{dup_hh:?}");
+
+    // То же имя в personal-области допускается, но дубликат в personal — Conflict.
+    let owner_personal = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.owner_id),
+        "Дача",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("create owner personal view");
+
+    let dup_personal = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.owner_id),
+        "ДАЧА",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("duplicate personal view name must conflict");
+    assert!(
+        matches!(dup_personal, DomainError::Conflict { .. }),
+        "{dup_personal:?}"
+    );
+
+    let member_personal = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.member_id),
+        "Работа",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("create member personal view");
+
+    // Порядок list_for_user: household раньше personal.
+    let for_owner =
+        saved_views::list_for_user(&mut conn, household.household_id, household.owner_id)
+            .await
+            .expect("list for owner");
+    assert_eq!(
+        for_owner.iter().map(|v| v.id).collect::<Vec<_>>(),
+        vec![hh_view.id, owner_personal.id]
+    );
+
+    let only_hh = saved_views::list_household(&mut conn, household.household_id)
+        .await
+        .expect("list household");
+    assert_eq!(
+        only_hh.iter().map(|v| v.id).collect::<Vec<_>>(),
+        vec![hh_view.id]
+    );
+
+    // Изоляция personal и другого household -> NotFound.
+    assert!(matches!(
+        saved_views::get_visible(&mut conn, household.household_id, owner_personal.id, None).await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        saved_views::get_visible(
+            &mut conn,
+            household.household_id,
+            owner_personal.id,
+            Some(household.member_id),
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        saved_views::get_visible(
+            &mut conn,
+            other_household.household_id,
+            hh_view.id,
+            Some(other_household.owner_id),
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        saved_views::update(
+            &mut conn,
+            household.household_id,
+            owner_personal.id,
+            Some(household.member_id),
+            Some("Взлом"),
+            None,
+            later,
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        saved_views::delete(
+            &mut conn,
+            household.household_id,
+            owner_personal.id,
+            Some(household.member_id),
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        saved_views::update(
+            &mut conn,
+            other_household.household_id,
+            hh_view.id,
+            Some(other_household.owner_id),
+            Some("Чужой update"),
+            None,
+            later,
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        saved_views::delete(
+            &mut conn,
+            other_household.household_id,
+            hh_view.id,
+            Some(other_household.owner_id),
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+
+    // Мягкое чтение, переименование при архивном списке и describe_stale_refs.
+    let custom_list = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Tasks,
+        "Ремонт",
+        now,
+    )
+    .await
+    .expect("create custom list");
+    let tracked_filter = FilterSpec {
+        list_id: Some(custom_list.id),
+        list_kind: Some(ListKind::Tasks),
+        assignee: AssigneeFilter::User(household.member_id),
+        ..FilterSpec::default()
+    };
+    let tracked = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Ремонт Пети",
+        tracked_filter.clone(),
+        now,
+    )
+    .await
+    .expect("create tracked view");
+
+    let refs = saved_views::describe_stale_refs(&mut conn, household.household_id, &tracked.filter)
+        .await
+        .expect("describe refs");
+    assert!(refs.is_empty());
+
+    lists::update(
+        &mut conn,
+        household.household_id,
+        custom_list.id,
+        None,
+        Some(true),
+        true,
+        later,
+    )
+    .await
+    .expect("archive list");
+
+    let loaded = saved_views::get_visible(&mut conn, household.household_id, tracked.id, None)
+        .await
+        .expect("stale view remains readable");
+    assert_eq!(loaded.filter.list_id, Some(custom_list.id));
+
+    let stale = saved_views::describe_stale_refs(&mut conn, household.household_id, &loaded.filter)
+        .await
+        .expect("describe stale refs");
+    assert!(stale.list_unavailable);
+    assert!(!stale.assignee_unavailable);
+    assert!(!stale.is_empty());
+
+    // Переименование в уже занятое имя в той же области -> Conflict.
+    let rename_conflict = saved_views::update(
+        &mut conn,
+        household.household_id,
+        tracked.id,
+        None,
+        Some("дача"),
+        None,
+        later,
+    )
+    .await
+    .expect_err("rename to duplicate name must conflict");
+    assert!(
+        matches!(rename_conflict, DomainError::Conflict { .. }),
+        "{rename_conflict:?}"
+    );
+
+    // Переименование без filter не перезаписывает filter_json (сохраняет будущие поля JSONB).
+    sqlx::query(
+        "UPDATE saved_views
+         SET filter_json = filter_json || '{\"future_flag\": true}'::jsonb
+         WHERE id = $1",
+    )
+    .bind(tracked.id)
+    .execute(&mut *conn)
+    .await
+    .expect("inject future jsonb field");
+
+    // Переименование без filter проходит, а обновление с тем же устаревшим filter — нет.
+    let renamed = saved_views::update(
+        &mut conn,
+        household.household_id,
+        tracked.id,
+        None,
+        Some("Архивный ремонт"),
+        None,
+        later,
+    )
+    .await
+    .expect("rename with stale filter must succeed");
+    assert_eq!(renamed.name, "Архивный ремонт");
+    assert_eq!(renamed.updated_at, later);
+
+    let future_flag: Option<bool> = sqlx::query_scalar(
+        "SELECT (filter_json->>'future_flag')::boolean FROM saved_views WHERE id = $1",
+    )
+    .bind(tracked.id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("check future jsonb field");
+    assert_eq!(
+        future_flag,
+        Some(true),
+        "rename without filter must preserve unknown JSONB fields"
+    );
+
+    // Пустой update (name: None, filter: None) возвращает текущий вид без лишнего UPDATE.
+    let noop = saved_views::update(
+        &mut conn,
+        household.household_id,
+        tracked.id,
+        None,
+        None,
+        None,
+        later + Duration::minutes(10),
+    )
+    .await
+    .expect("noop update");
+    assert_eq!(noop.updated_at, later);
+
+    let bad_filter_update = saved_views::update(
+        &mut conn,
+        household.household_id,
+        tracked.id,
+        None,
+        None,
+        Some(tracked_filter),
+        later,
+    )
+    .await
+    .expect_err("updating filter with archived list must fail");
+    assert!(
+        matches!(bad_filter_update, DomainError::Validation(_)),
+        "{bad_filter_update:?}"
+    );
+
+    // Лимит 20 видов в области (уже есть 2 household-вида: hh_view и tracked).
+    for idx in 2..saved_views::MAX_SAVED_VIEWS_PER_SCOPE {
+        saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Household,
+            None,
+            &format!("Вид {idx}"),
+            FilterSpec::default(),
+            now,
+        )
+        .await
+        .expect("within limit");
+    }
+    let over_limit = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Двадцать первый",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("21st view in scope must conflict");
+    assert!(
+        matches!(over_limit, DomainError::Conflict { .. }),
+        "{over_limit:?}"
+    );
+
+    // Лимит 20 видов в области personal (у владельца уже есть 1 личный вид).
+    for idx in 1..saved_views::MAX_SAVED_VIEWS_PER_SCOPE {
+        saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Personal,
+            Some(household.owner_id),
+            &format!("Личный {idx}"),
+            FilterSpec::default(),
+            now,
+        )
+        .await
+        .expect("personal within limit");
+    }
+    let over_personal_limit = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.owner_id),
+        "Двадцать первый личный",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("21st personal view must conflict");
+    assert!(
+        matches!(over_personal_limit, DomainError::Conflict { .. }),
+        "{over_personal_limit:?}"
+    );
+
+    // Удаление вида.
+    saved_views::delete(
+        &mut conn,
+        household.household_id,
+        member_personal.id,
+        Some(household.member_id),
+    )
+    .await
+    .expect("delete personal view");
+    assert!(matches!(
+        saved_views::delete(
+            &mut conn,
+            household.household_id,
+            member_personal.id,
+            Some(household.member_id),
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_detach_deletes_personal_views_and_keeps_household_views() {
+    use tasklerq::domain::models::{Actor, UserRole};
+    use tasklerq::domain::search::{AssigneeFilter, FilterSpec, SavedViewScope};
+    use tasklerq::storage::repositories::{members, saved_views};
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = support::utc(2026, 11, 20, 12, 0);
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    let hh_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Семейный",
+        FilterSpec {
+            assignee: AssigneeFilter::User(household.member_id),
+            ..FilterSpec::default()
+        },
+        now,
+    )
+    .await
+    .expect("household view");
+    let owner_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.owner_id),
+        "Личный владельца",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("owner view");
+    let member_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.member_id),
+        "Личный участника",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("member view");
+
+    // Удаление участника владельцем чистит только его личные виды.
+    members::remove(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        household.member_id,
+        now,
+    )
+    .await
+    .expect("remove member");
+
+    assert!(matches!(
+        saved_views::get_visible(
+            &mut conn,
+            household.household_id,
+            member_view.id,
+            Some(household.member_id),
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(
+        saved_views::get_visible(&mut conn, household.household_id, hh_view.id, None)
+            .await
+            .is_ok()
+    );
+    assert!(
+        saved_views::get_visible(
+            &mut conn,
+            household.household_id,
+            owner_view.id,
+            Some(household.owner_id),
+        )
+        .await
+        .is_ok()
+    );
+
+    // Создание personal-вида для мягко удалённого участника возвращает Validation.
+    let deleted_owner_err = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.member_id),
+        "Для удалённого",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect_err("soft-deleted owner must return Validation");
+    assert!(
+        matches!(deleted_owner_err, DomainError::Validation(_)),
+        "{deleted_owner_err:?}"
+    );
+
+    // Ссылка на удалённого участника в семейном виде отмечается как устаревшая.
+    let stale =
+        saved_views::describe_stale_refs(&mut conn, household.household_id, &hh_view.filter)
+            .await
+            .expect("describe stale refs");
+    assert!(!stale.list_unavailable);
+    assert!(stale.assignee_unavailable);
+
+    // Самостоятельный выход участника (members::leave) тоже чистит его личные виды.
+    let leaving = users::add(
+        &mut conn,
+        household.household_id,
+        UserRole::Member,
+        NewMember {
+            telegram_user_id: 9_100_000_001,
+            telegram_chat_id: 9_100_000_001,
+            display_name: "Уходящий".into(),
+            username: None,
+        },
+        &tasklerq::admin::admin_actor(),
+        now,
+    )
+    .await
+    .expect("add leaving member");
+    let leaving_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(leaving.id),
+        "Моё",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("leaving personal view");
+
+    let leaving_actor = Actor::user(leaving.id, UserRole::Member);
+    members::leave(&mut conn, household.household_id, &leaving_actor, now)
+        .await
+        .expect("member leave");
+
+    assert!(matches!(
+        saved_views::get_visible(
+            &mut conn,
+            household.household_id,
+            leaving_view.id,
+            Some(leaving.id),
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(
+        saved_views::get_visible(&mut conn, household.household_id, hh_view.id, None)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_export_includes_saved_views_and_filters_deleted_owners() {
+    use tasklerq::domain::search::{DuePreset, FilterSpec, SavedViewScope, SearchSort};
+    use tasklerq::storage::repositories::saved_views;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let other_household = support::create_household(&db.pool).await;
+    let now = support::utc(2026, 11, 20, 14, 0);
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    saved_views::create(
+        &mut conn,
+        other_household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Чужой вид",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("other household view");
+
+    let hh_filter = FilterSpec {
+        due: Some(DuePreset::Today),
+        sort: SearchSort::DueAsc,
+        ..FilterSpec::default()
+    };
+    let hh_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "На сегодня",
+        hh_filter.clone(),
+        now,
+    )
+    .await
+    .expect("household view");
+    let owner_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.owner_id),
+        "Личный",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("owner view");
+    let _orphan_view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Personal,
+        Some(household.member_id),
+        "Сиротский",
+        FilterSpec::default(),
+        now,
+    )
+    .await
+    .expect("member view");
+
+    // Имитация мягкого удаления участника во время отката на v0.3.2 (без очистки saved_views).
+    sqlx::query("UPDATE users SET deleted_at = $2 WHERE id = $1")
+        .bind(household.member_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .expect("soft-delete member");
+    drop(conn);
+
+    let exported = tasklerq::admin::export(
+        &db.pool,
+        TenancyMode::Multi,
+        Some(household.household_id),
+        now,
+    )
+    .await
+    .expect("admin export");
+
+    assert_eq!(exported.saved_views.len(), 2);
+    assert_eq!(exported.saved_views[0].id, hh_view.id);
+    assert_eq!(exported.saved_views[0].scope, SavedViewScope::Household);
+    assert_eq!(exported.saved_views[0].owner_user_id, None);
+    assert_eq!(exported.saved_views[0].name, "На сегодня");
+    assert_eq!(exported.saved_views[0].filter, hh_filter);
+    assert_eq!(exported.saved_views[0].created_at, now);
+    assert_eq!(exported.saved_views[0].updated_at, now);
+
+    assert_eq!(exported.saved_views[1].id, owner_view.id);
+    assert_eq!(exported.saved_views[1].scope, SavedViewScope::Personal);
+    assert_eq!(
+        exported.saved_views[1].owner_user_id,
+        Some(household.owner_id)
+    );
+    assert_eq!(exported.saved_views[1].name, "Личный");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_saved_view_creates_respect_the_limit() {
+    use tasklerq::domain::search::{FilterSpec, SavedViewScope};
+    use tasklerq::storage::repositories::saved_views;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = support::utc(2026, 11, 20, 15, 0);
+
+    // Заполняем по 19 видов в каждой области (остаётся ровно 1 слот до лимита 20).
+    let mut conn = db.pool.acquire().await.expect("connection");
+    for idx in 0..(saved_views::MAX_SAVED_VIEWS_PER_SCOPE - 1) {
+        saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Household,
+            None,
+            &format!("Семейный {idx}"),
+            FilterSpec::default(),
+            now,
+        )
+        .await
+        .expect("fill household views");
+        saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Personal,
+            Some(household.owner_id),
+            &format!("Личный {idx}"),
+            FilterSpec::default(),
+            now,
+        )
+        .await
+        .expect("fill personal views");
+    }
+    drop(conn);
+
+    for (scope, owner) in [
+        (SavedViewScope::Household, None),
+        (SavedViewScope::Personal, Some(household.owner_id)),
+    ] {
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let pool = db.pool.clone();
+            let household_id = household.household_id;
+            handles.push(tokio::spawn(async move {
+                let mut tx = pool.begin().await.expect("transaction");
+                let result = saved_views::create(
+                    &mut tx,
+                    household_id,
+                    scope,
+                    owner,
+                    &format!("Гонка {idx}"),
+                    FilterSpec::default(),
+                    now,
+                )
+                .await;
+                match result {
+                    Ok(view) => {
+                        tx.commit().await.expect("commit");
+                        Ok(view)
+                    }
+                    Err(error) => {
+                        tx.rollback().await.expect("rollback");
+                        Err(error)
+                    }
+                }
+            }));
+        }
+
+        let mut created = 0;
+        let mut conflicts = 0;
+        for handle in handles {
+            match handle.await.expect("join") {
+                Ok(_) => created += 1,
+                Err(DomainError::Conflict { .. }) => conflicts += 1,
+                Err(other) => panic!("unexpected error for {scope:?}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            created, 1,
+            "only one create must fit the last slot ({scope:?})"
+        );
+        assert_eq!(conflicts, 7);
+    }
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let all = saved_views::list_for_user(&mut conn, household.household_id, household.owner_id)
+        .await
+        .expect("list for owner");
+    assert_eq!(
+        all.len(),
+        usize::try_from(saved_views::MAX_SAVED_VIEWS_PER_SCOPE * 2).expect("usize")
+    );
+}
