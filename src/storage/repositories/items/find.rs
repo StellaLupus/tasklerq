@@ -8,6 +8,7 @@ use sqlx::{FromRow, PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::row::{ITEM_COLUMNS, ItemRow, hydrate_many};
+use crate::domain::bulk::MAX_BULK_ITEMS;
 use crate::domain::error::DomainError;
 use crate::domain::models::{Item, ItemPriority, ItemStatus, ListKind};
 use crate::domain::recurrence::parse_timezone;
@@ -698,6 +699,53 @@ pub async fn list_filtered_page(
         total,
         page: clamped_page,
     })
+}
+
+/// Идентификаторы элементов, подходящих под фильтр, в порядке `i.id ASC`.
+///
+/// Отклоняет выборку ошибкой [`DomainError::Validation`], если подходящих
+/// элементов больше `limit` (или `limit` вне `1..=MAX_BULK_ITEMS`).
+#[allow(clippy::too_many_arguments)]
+pub async fn matching_ids(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    viewer_timezone: &str,
+    household_timezone: &str,
+    now: DateTime<Utc>,
+    spec: &FilterSpec,
+    viewer_user_id: Option<Uuid>,
+    limit: usize,
+) -> Result<Vec<Uuid>, DomainError> {
+    if limit == 0 || limit > MAX_BULK_ITEMS {
+        return Err(DomainError::Validation(format!(
+            "limit must be between 1 and {MAX_BULK_ITEMS}"
+        )));
+    }
+
+    let ctx = FilterContext::new(
+        household_id,
+        viewer_timezone,
+        household_timezone,
+        now,
+        spec,
+        viewer_user_id,
+    )?;
+
+    let fetch_limit = i64::try_from(limit + 1).expect("limit + 1 fits in i64");
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new("");
+    push_candidates_cte(&mut qb, &ctx);
+    qb.push("SELECT i.id");
+    push_from_and_where(&mut qb, &ctx);
+    qb.push(" ORDER BY i.id ASC LIMIT ").push_bind(fetch_limit);
+
+    let ids: Vec<Uuid> = qb.build_query_scalar().fetch_all(&mut *conn).await?;
+    if ids.len() > limit {
+        return Err(DomainError::Validation(format!(
+            "too many matching items; narrow the filter to at most {limit} items"
+        )));
+    }
+
+    Ok(ids)
 }
 
 #[cfg(test)]

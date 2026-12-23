@@ -2,8 +2,8 @@
 
 ## 1. Доменная модель и проекция `matching_ids`
 
-- [ ] 1.1 Создать `src/domain/bulk.rs` (подключить в `src/domain/mod.rs`): определить `MAX_BULK_ITEMS = 100`, `BulkTarget`, `BulkOperation`, `BulkReschedule`, `BulkDuePreset`, `BulkSkipReason` (`snake_case`, включая `AlreadyUndone`), `BulkSkipped`, `BulkEntry`, `BulkResult`, `BulkUndoResult` и unit-тесты валидации/сериализации.
-- [ ] 1.2 Добавить `items::matching_ids` в `src/storage/repositories/items/find.rs` (и re-export в `src/storage/repositories/items/mod.rs`) поверх существующих `FilterContext`, `push_candidates_cte` и `push_from_and_where`: `ORDER BY i.id ASC LIMIT (limit + 1)` с отклонением переполнения `> MAX_BULK_ITEMS` ошибкой `DomainError::Validation`.
+- [x] 1.1 Создать `src/domain/bulk.rs` (подключить в `src/domain/mod.rs`): определить `MAX_BULK_ITEMS = 100`, `BulkTarget`, `BulkOperation`, `BulkReschedule`, `BulkDuePreset`, `BulkSkipReason` (`snake_case`, включая `AlreadyUndone`), `BulkSkipped`, `BulkEntry`, `BulkResult`, `BulkUndoResult` и unit-тесты валидации/сериализации.
+- [x] 1.2 Добавить `items::matching_ids` в `src/storage/repositories/items/find.rs` (и re-export в `src/storage/repositories/items/mod.rs`) поверх существующих `FilterContext`, `push_candidates_cte` и `push_from_and_where`: `ORDER BY i.id ASC LIMIT (limit + 1)` с отклонением переполнения `> MAX_BULK_ITEMS` ошибкой `DomainError::Validation`.
 
 ## 2. Миграция, движок массовых операций, Undo, уведомления и Retention
 

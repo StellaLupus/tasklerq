@@ -2887,3 +2887,358 @@ async fn http_search_mine_for_uses_member_timezone() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(response_ids(&body), vec![nov3_all_day.id]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_ids_returns_sorted_ids_with_filters_and_exclusions() {
+    use tasklerq::domain::bulk::MAX_BULK_ITEMS;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let now = Utc::now();
+
+    let mut mine_tagged = support::new_item(household.tasks_list_id, "Купить молоко");
+    mine_tagged.assignee_user_id = Some(household.member_id);
+    mine_tagged.tags = vec!["Дом".into()];
+    let mine_tagged = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        mine_tagged,
+    )
+    .await;
+
+    let mut shared_tagged = support::new_item(household.tasks_list_id, "Проверить молоко");
+    shared_tagged.tags = vec!["дом".into()];
+    let shared_tagged = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        shared_tagged,
+    )
+    .await;
+
+    // Чужая задача не должна попадать в `AssigneeFilter::Mine`.
+    let mut foreign_task = support::new_item(household.tasks_list_id, "Чужое молоко");
+    foreign_task.assignee_user_id = Some(household.owner_id);
+    foreign_task.tags = vec!["дом".into()];
+    let foreign_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        foreign_task,
+    )
+    .await;
+
+    // Покупка с тем же текстом и тегом не попадает в `Mine`, но попадает в общий фильтр.
+    let mut shopping_milk = support::new_item(household.shopping_list_id, "Молоко в магазине");
+    shopping_milk.tags = vec!["дом".into()];
+    let shopping_milk = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &owner,
+        shopping_milk,
+    )
+    .await;
+
+    // Удалённый элемент должен исключаться.
+    let mut deleted_item = support::new_item(household.tasks_list_id, "Удалённое молоко");
+    deleted_item.tags = vec!["дом".into()];
+    let deleted_item = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        deleted_item,
+    )
+    .await;
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    items::soft_delete(
+        &mut conn,
+        household.household_id,
+        &owner,
+        deleted_item.id,
+        now,
+    )
+    .await
+    .expect("soft delete");
+
+    // Элемент в архивном списке должен исключаться.
+    let archived_list = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Tasks,
+        "Архив задач",
+        now,
+    )
+    .await
+    .expect("create archived list");
+    let mut archived_item = support::new_item(archived_list.id, "Архивное молоко");
+    archived_item.tags = vec!["дом".into()];
+    support::create_item(
+        &db.pool,
+        &household,
+        archived_list.id,
+        &owner,
+        archived_item,
+    )
+    .await;
+    sqlx::query("UPDATE lists SET is_archived = true WHERE id = $1")
+        .bind(archived_list.id)
+        .execute(&mut *conn)
+        .await
+        .expect("archive list");
+
+    // Элемент в удалённом списке должен исключаться.
+    let deleted_list = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Tasks,
+        "Удалённый список",
+        now,
+    )
+    .await
+    .expect("create deleted list");
+    let mut deleted_list_item = support::new_item(deleted_list.id, "Молоко из удалённого списка");
+    deleted_list_item.tags = vec!["дом".into()];
+    support::create_item(
+        &db.pool,
+        &household,
+        deleted_list.id,
+        &owner,
+        deleted_list_item,
+    )
+    .await;
+    lists::delete(
+        &mut conn,
+        household.household_id,
+        deleted_list.id,
+        true,
+        now,
+    )
+    .await
+    .expect("delete list");
+
+    // Фильтр с `q` (через candidates CTE), `tags` и `AssigneeFilter::Mine`.
+    let mine_spec = FilterSpec {
+        q: Some("молоко".into()),
+        tags: vec!["дом".into()],
+        assignee: AssigneeFilter::Mine,
+        ..FilterSpec::default()
+    };
+    let mine_ids = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &mine_spec,
+        Some(household.member_id),
+        MAX_BULK_ITEMS,
+    )
+    .await
+    .expect("matching_ids with mine filter");
+    let mut expected_mine = vec![mine_tagged.id, shared_tagged.id];
+    expected_mine.sort_unstable();
+    assert_eq!(mine_ids, expected_mine);
+
+    // Общий фильтр по `q` и тегу: включает чужую задачу и покупку, но исключает удалённые/архивные.
+    let all_milk_spec = FilterSpec {
+        q: Some("молоко".into()),
+        tags: vec!["дом".into()],
+        ..FilterSpec::default()
+    };
+    let all_ids = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &all_milk_spec,
+        None,
+        MAX_BULK_ITEMS,
+    )
+    .await
+    .expect("matching_ids with q and tags");
+    let mut expected_all = vec![
+        mine_tagged.id,
+        shared_tagged.id,
+        foreign_task.id,
+        shopping_milk.id,
+    ];
+    expected_all.sort_unstable();
+    assert_eq!(all_ids, expected_all);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_ids_enforces_limit_boundaries_and_validation() {
+    use tasklerq::domain::bulk::MAX_BULK_ITEMS;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let now = Utc::now();
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    // Невалидные границы limit: 0 и > MAX_BULK_ITEMS.
+    let err = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &FilterSpec::default(),
+        None,
+        0,
+    )
+    .await
+    .expect_err("limit 0 must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    let err = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &FilterSpec::default(),
+        None,
+        MAX_BULK_ITEMS + 1,
+    )
+    .await
+    .expect_err("limit > MAX_BULK_ITEMS must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // AssigneeFilter::Mine без viewer_user_id -> Validation.
+    let mine_spec = FilterSpec {
+        assignee: AssigneeFilter::Mine,
+        ..FilterSpec::default()
+    };
+    let err = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &mine_spec,
+        None,
+        MAX_BULK_ITEMS,
+    )
+    .await
+    .expect_err("mine without viewer_user_id must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // Создаём 3 задачи: ровно limit = 3 проходит.
+    let mut created_ids = Vec::with_capacity(MAX_BULK_ITEMS + 1);
+    for i in 0..3 {
+        let item = support::create_item(
+            &db.pool,
+            &household,
+            household.tasks_list_id,
+            &owner,
+            support::new_item(household.tasks_list_id, &format!("Задача {i}")),
+        )
+        .await;
+        created_ids.push(item.id);
+    }
+
+    let got_3 = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &FilterSpec::default(),
+        None,
+        3,
+    )
+    .await
+    .expect("exact limit=3 must succeed");
+    let mut expected_3 = created_ids.clone();
+    expected_3.sort_unstable();
+    assert_eq!(got_3, expected_3);
+
+    // 4-я задача -> при limit = 3 ошибка Validation.
+    let fourth = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        support::new_item(household.tasks_list_id, "Задача 3"),
+    )
+    .await;
+    created_ids.push(fourth.id);
+
+    let err = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &FilterSpec::default(),
+        None,
+        3,
+    )
+    .await
+    .expect_err("limit + 1 must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // Доводим до ровно MAX_BULK_ITEMS (100) элементов: должно пройти.
+    for i in 4..MAX_BULK_ITEMS {
+        let item = support::create_item(
+            &db.pool,
+            &household,
+            household.tasks_list_id,
+            &owner,
+            support::new_item(household.tasks_list_id, &format!("Задача {i}")),
+        )
+        .await;
+        created_ids.push(item.id);
+    }
+
+    let got_max = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &FilterSpec::default(),
+        None,
+        MAX_BULK_ITEMS,
+    )
+    .await
+    .expect("exact MAX_BULK_ITEMS must succeed");
+    created_ids.sort_unstable();
+    assert_eq!(got_max, created_ids);
+    assert_eq!(got_max.len(), MAX_BULK_ITEMS);
+
+    // 101-й элемент -> при MAX_BULK_ITEMS возвращается Validation.
+    support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        support::new_item(household.tasks_list_id, "Задача 100"),
+    )
+    .await;
+
+    let err = items::matching_ids(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &FilterSpec::default(),
+        None,
+        MAX_BULK_ITEMS,
+    )
+    .await
+    .expect_err("101 items with MAX_BULK_ITEMS must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+}

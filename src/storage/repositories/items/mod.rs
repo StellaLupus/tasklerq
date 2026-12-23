@@ -8,7 +8,7 @@ mod row;
 mod stats;
 mod write;
 
-pub use find::{FilteredPage, SearchHit, list_filtered_page, search};
+pub use find::{FilteredPage, SearchHit, list_filtered_page, matching_ids, search};
 pub use lifecycle::{can_undo, complete, reopen, revert_completion, soft_delete, undo_last};
 pub use read::{all_for_export, calendar_items, get, is_deleted, list_by_list, snapshot};
 pub use stats::{

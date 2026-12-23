@@ -1,5 +1,6 @@
 //! Домен: household, списки, задачи, покупки, повторения, события и поиск.
 
+pub mod bulk;
 pub mod calendar;
 pub mod error;
 pub mod events;
