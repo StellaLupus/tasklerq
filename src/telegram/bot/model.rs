@@ -20,6 +20,9 @@ use crate::domain::models::{
     RecurrenceFreq, RecurrenceInput, SubtaskInput,
 };
 use crate::domain::recurrence::resolve_local;
+use crate::domain::search::{
+    AssigneeFilter, BuiltInPreset, DuePreset, FilterSpec, SavedViewScope, SearchSort, StatusQuery,
+};
 use crate::domain::validation::MAX_INPUT_QUANTITY;
 use crate::telegram::rich::{Button, View, button};
 use crate::telegram::ru;
@@ -86,6 +89,40 @@ pub enum StatusFilter {
     Done,
     /// Любые.
     All,
+}
+
+impl StatusFilter {
+    /// Преобразовать в доменный `StatusQuery`.
+    pub const fn to_query(self) -> StatusQuery {
+        match self {
+            Self::Open => StatusQuery::Open,
+            Self::Done => StatusQuery::Done,
+            Self::All => StatusQuery::All,
+        }
+    }
+
+    /// Преобразовать из доменного `StatusQuery`.
+    pub const fn from_query(query: StatusQuery) -> Self {
+        match query {
+            StatusQuery::Open => Self::Open,
+            StatusQuery::Done => Self::Done,
+            StatusQuery::All => Self::All,
+        }
+    }
+}
+
+/// Собрать эффективный `FilterSpec` из полей `Screen::Results`, сохраняя
+/// синхронизацию `query`/`status` и остальных фильтров.
+pub fn results_filter(
+    query: &str,
+    status: StatusFilter,
+    filter: Option<&FilterSpec>,
+) -> FilterSpec {
+    let mut spec = filter.cloned().unwrap_or_default();
+    let trimmed = query.trim();
+    spec.q = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    spec.status = status.to_query();
+    spec
 }
 
 /// Экран навигации.
@@ -228,6 +265,36 @@ pub enum Screen {
         status: StatusFilter,
         /// Страница.
         page: u32,
+        /// Расширенная спецификация фильтров (обратная совместимость и откат на v0.3.2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<Box<FilterSpec>>,
+    },
+    /// Экран «📌 Виды»: встроенные пресеты и пользовательские виды.
+    Views {
+        /// Страница пользовательских видов с нуля.
+        #[serde(default)]
+        page: u32,
+    },
+    /// Выдача встроенного пресета видов.
+    BuiltInView {
+        /// Встроенный пресет.
+        preset: BuiltInPreset,
+        /// Страница с нуля.
+        #[serde(default)]
+        page: u32,
+    },
+    /// Выдача сохранённого вида.
+    SavedView {
+        /// Идентификатор сохранённого вида.
+        view_id: Uuid,
+        /// Страница с нуля.
+        #[serde(default)]
+        page: u32,
+    },
+    /// Подтверждение удаления сохранённого вида.
+    ConfirmDeleteView {
+        /// Идентификатор сохранённого вида.
+        view_id: Uuid,
     },
     /// Настройки.
     Settings,
@@ -293,10 +360,13 @@ impl Screen {
             | Self::Agenda { .. }
             | Self::Mine { .. }
             | Self::Results { .. }
+            | Self::Views { .. }
             | Self::Settings
             | Self::Form
             | Self::Processing { .. }
             | Self::Draft { .. } => 2,
+            Self::BuiltInView { .. } | Self::SavedView { .. } => 3,
+            Self::ConfirmDeleteView { .. } => 4,
             Self::List {
                 from_lists: true, ..
             } => 3,
@@ -352,6 +422,15 @@ impl Screen {
             Self::Mine { .. } => "Мои задачи",
             Self::History { .. } => "История",
             Self::Results { .. } => "Поиск",
+            Self::Views { .. } => "Виды",
+            Self::BuiltInView { preset, .. } => match preset {
+                BuiltInPreset::Overdue => "Просроченные",
+                BuiltInPreset::UrgentHigh => "Срочные и важные",
+                BuiltInPreset::Unassigned => "Общие",
+                BuiltInPreset::NoDue => "Без срока",
+            },
+            Self::SavedView { .. } => "Вид",
+            Self::ConfirmDeleteView { .. } => "Удаление",
             Self::Settings => "Настройки",
             Self::Profile => "Профиль",
             Self::Danger => "Опасное",
@@ -377,10 +456,13 @@ impl Screen {
             | Self::Agenda { .. }
             | Self::Mine { .. }
             | Self::Results { .. }
+            | Self::Views { .. }
             | Self::Settings
             | Self::Form
             | Self::Processing { .. }
             | Self::Draft { .. } => Vec::new(),
+            Self::BuiltInView { .. } | Self::SavedView { .. } => vec!["Виды"],
+            Self::ConfirmDeleteView { .. } => vec!["Виды", "Вид"],
             Self::List {
                 from_lists: true, ..
             } => vec!["Все списки"],
@@ -437,13 +519,13 @@ impl Screen {
     }
 
     /// Крошки по фактической цепочке `back` с настоящими именами: вместо
-    /// служебного «Список» подставляется имя списка, вместо «Карточка» —
-    /// название элемента, а `extra` добавляет служебный экран между последним
-    /// родителем и заголовком (например, «Редактор»).
+    /// служебного «Список» или «Вид» подставляется имя родителя, вместо
+    /// «Карточка» — название элемента, а `extra` добавляет служебный экран
+    /// между последним родителем и заголовком (например, «Редактор»).
     pub fn trail_with_names(
         &self,
         title: &str,
-        list_name: Option<&str>,
+        parent_name: Option<&str>,
         card_title: Option<&str>,
         extra: Option<&str>,
     ) -> String {
@@ -455,7 +537,7 @@ impl Screen {
         };
         for part in &mut parts {
             let replacement = match part.as_str() {
-                "Список" => list_name,
+                "Список" | "Вид" => parent_name,
                 "Карточка" => card_title,
                 _ => None,
             };
@@ -811,6 +893,109 @@ pub enum FormAct {
     Cancel,
 }
 
+/// Шаг конструктора фильтров и сохранённых видов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterStep {
+    /// Хаб конструктора со сводкой выбранных фильтров.
+    Hub,
+    /// Ввод текстового запроса `q`.
+    Query,
+    /// Выбор статуса.
+    Status,
+    /// Выбор типа списка.
+    ListKind,
+    /// Выбор конкретного списка.
+    List,
+    /// Выбор исполнителя.
+    Assignee,
+    /// Мультивыбор приоритетов.
+    Priority,
+    /// Мультивыбор тегов.
+    Tags,
+    /// Выбор относительного пресета срока.
+    Due,
+    /// Выбор сортировки.
+    Sort,
+    /// Выбор области видимости при сохранении вида.
+    SaveScope,
+    /// Ввод названия сохранённого вида.
+    SaveName,
+}
+
+impl FilterStep {
+    /// Шаг ждёт ввод текста от пользователя.
+    pub const fn expects_text(self) -> bool {
+        matches!(self, Self::Query | Self::SaveName)
+    }
+}
+
+/// Состояние конструктора фильтров и сохранённых видов.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilterBuilder {
+    /// Собираемая спецификация фильтра.
+    pub spec: FilterSpec,
+    /// Текущий шаг конструктора.
+    pub step: FilterStep,
+    /// Экран возврата при отмене.
+    pub back: Screen,
+    /// Идентификатор редактируемого сохранённого вида (`None` для нового).
+    pub editing_view_id: Option<Uuid>,
+    /// Область видимости для сохранения нового вида.
+    pub save_scope: Option<SavedViewScope>,
+    /// Страница списка тегов.
+    #[serde(default)]
+    pub tags_page: u32,
+    /// Страница выбора списка.
+    #[serde(default)]
+    pub lists_page: u32,
+    /// Последняя ошибка ввода или сохранения.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Действие кнопки внутри конструктора фильтров.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "fa", content = "v", rename_all = "snake_case")]
+pub enum FilterAct {
+    /// Перейти на шаг конструктора.
+    Go(FilterStep),
+    /// Задать статус.
+    SetStatus(StatusQuery),
+    /// Задать тип списка.
+    SetListKind(Option<ListKind>),
+    /// Задать конкретный список.
+    SetList(Option<Uuid>),
+    /// Задать фильтр по исполнителю.
+    SetAssignee(AssigneeFilter),
+    /// Переключить приоритет.
+    TogglePriority(ItemPriority),
+    /// Переключить тег.
+    ToggleTag(String),
+    /// Перелистнуть страницу тегов.
+    TagsPage(u32),
+    /// Перелистнуть страницу списков.
+    ListsPage(u32),
+    /// Задать пресет срока.
+    SetDue(Option<DuePreset>),
+    /// Задать сортировку.
+    SetSort(SearchSort),
+    /// Очистить текстовый запрос `q`.
+    ClearQuery,
+    /// Сбросить все фильтры.
+    Reset,
+    /// Применить фильтр и перейти к выдаче.
+    Apply,
+    /// Перейти к сохранению вида.
+    StartSave,
+    /// Выбрать область видимости вида.
+    SetSaveScope(SavedViewScope),
+    /// Вернуться в хаб конструктора.
+    Back,
+    /// Отменить конструктор.
+    Cancel,
+}
+
 /// Быстрый срок на экране карточки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1013,6 +1198,28 @@ pub enum Action {
     },
     /// Начать ввод поискового запроса.
     SearchStart,
+    /// Открыть конструктор фильтров или сохранение вида.
+    FilterOpen {
+        /// Начальная спецификация фильтра.
+        filter: Box<FilterSpec>,
+        /// Экран возврата при отмене.
+        back: Screen,
+        /// Редактируемый сохранённый вид (`None` для нового).
+        editing_view_id: Option<Uuid>,
+        /// Сразу открыть сохранение вида.
+        #[serde(default)]
+        start_save: bool,
+    },
+    /// Действие внутри конструктора фильтров.
+    Filter {
+        /// Что сделать.
+        act: FilterAct,
+    },
+    /// Удалить сохранённый вид после подтверждения.
+    ViewDeleteDo {
+        /// Идентификатор вида.
+        view_id: Uuid,
+    },
     /// Открыть форму переименования профиля.
     RenameStart,
     /// Открыть форму ввода времени напоминания.
@@ -1632,6 +1839,8 @@ pub enum Form {
     },
     /// Ожидание поискового запроса.
     Search,
+    /// Конструктор расширенных фильтров и сохранённых видов.
+    FilterBuilder(Box<FilterBuilder>),
     /// Новое имя пользователя.
     Rename,
     /// Подтверждение удаления household названием.
@@ -1986,6 +2195,7 @@ impl Form {
             Self::LegacyEdit => "legacy_edit",
             Self::DueText { .. } => "due_text",
             Self::Search => "search",
+            Self::FilterBuilder(_) => "filter_builder",
             Self::Rename => "rename",
             Self::DeleteHousehold => "delete_household",
             Self::Lead => "lead",
@@ -2481,6 +2691,17 @@ mod tests {
                 invite_id: Uuid::nil(),
                 code: String::new(),
             },
+            Screen::BuiltInView {
+                preset: BuiltInPreset::Overdue,
+                page: 0,
+            },
+            Screen::SavedView {
+                view_id: Uuid::nil(),
+                page: 0,
+            },
+            Screen::ConfirmDeleteView {
+                view_id: Uuid::nil(),
+            },
         ];
 
         for screen in screens {
@@ -2490,6 +2711,178 @@ mod tests {
                 screen.parents().len() + 2,
                 "each deep level needs a parent: {screen:?}"
             );
+        }
+    }
+
+    #[test]
+    fn views_screens_depth_parents_and_trails() {
+        let views = Screen::Views { page: 0 };
+        assert_eq!(views.depth(), 2);
+        assert!(views.parents().is_empty());
+        assert_eq!(views.trail_with_names("Виды", None, None, None), "Виды");
+
+        for (preset, expected_crumb) in [
+            (BuiltInPreset::Overdue, "Просроченные"),
+            (BuiltInPreset::UrgentHigh, "Срочные и важные"),
+            (BuiltInPreset::Unassigned, "Общие"),
+            (BuiltInPreset::NoDue, "Без срока"),
+        ] {
+            let built_in = Screen::BuiltInView { preset, page: 0 };
+            assert_eq!(built_in.depth(), 3);
+            assert_eq!(built_in.parents(), vec!["Виды"]);
+            assert_eq!(
+                built_in.trail_with_names(expected_crumb, None, None, None),
+                format!("Виды › {expected_crumb}")
+            );
+
+            let card = Screen::Item {
+                item_id: Uuid::nil(),
+                back: Box::new(built_in),
+                completion_id: None,
+            };
+            assert_eq!(card.depth(), 4);
+            assert_eq!(card.parents(), vec!["Виды", expected_crumb]);
+            assert_eq!(
+                card.trail_with_names("Купить молоко", None, None, None),
+                format!("Виды › {expected_crumb} › Купить молоко")
+            );
+        }
+
+        let saved = Screen::SavedView {
+            view_id: Uuid::nil(),
+            page: 1,
+        };
+        assert_eq!(saved.depth(), 3);
+        assert_eq!(saved.parents(), vec!["Виды"]);
+        assert_eq!(
+            saved.trail_with_names("Горящее", None, None, None),
+            "Виды › Горящее"
+        );
+
+        let confirm_view = Screen::ConfirmDeleteView {
+            view_id: Uuid::nil(),
+        };
+        assert_eq!(confirm_view.depth(), 4);
+        assert_eq!(confirm_view.parents(), vec!["Виды", "Вид"]);
+        assert_eq!(
+            confirm_view.trail_with_names("Удалить?", Some("Горящее"), None, None),
+            "Виды › Горящее › Удалить?"
+        );
+
+        let item = Screen::Item {
+            item_id: Uuid::nil(),
+            back: Box::new(saved.clone()),
+            completion_id: None,
+        };
+        assert_eq!(item.depth(), 4);
+        assert_eq!(item.parents(), vec!["Виды", "Вид"]);
+        assert_eq!(
+            item.trail_with_names("Сдать отчёт", Some("Горящее"), None, None),
+            "Виды › Горящее › Сдать отчёт"
+        );
+
+        let due = Screen::Due {
+            item_id: Uuid::nil(),
+            back: Box::new(saved.clone()),
+        };
+        assert_eq!(due.depth(), 5);
+        assert_eq!(due.parents(), vec!["Виды", "Вид", "Карточка"]);
+        assert_eq!(
+            due.trail_with_names("Срок", Some("Горящее"), Some("Сдать отчёт"), None),
+            "Виды › Горящее › Сдать отчёт › Срок"
+        );
+
+        let editor = Screen::Editor {
+            item_id: Some(Uuid::nil()),
+            back: Box::new(item),
+        };
+        assert_eq!(editor.depth(), 5);
+        assert_eq!(editor.parents(), vec!["Виды", "Вид", "Карточка"]);
+        assert_eq!(
+            editor.trail_with_names("Сдать отчёт", Some("Горящее"), None, None),
+            "Виды › Горящее › Карточка › Сдать отчёт"
+        );
+
+        let confirm_delete = Screen::ConfirmDelete {
+            item_id: Uuid::nil(),
+            back: Box::new(saved.clone()),
+        };
+        assert_eq!(confirm_delete.depth(), 4);
+        assert_eq!(confirm_delete.parents(), vec!["Виды", "Вид"]);
+        assert_eq!(
+            confirm_delete.trail_with_names("Удалить?", Some("Горящее"), None, None),
+            "Виды › Горящее › Удалить?"
+        );
+
+        let deleted = Screen::Deleted {
+            item_id: Uuid::nil(),
+            title: "Сдать отчёт".to_owned(),
+            back: Box::new(saved),
+        };
+        assert_eq!(deleted.depth(), 4);
+        assert_eq!(deleted.parents(), vec!["Виды", "Вид"]);
+        assert_eq!(
+            deleted.trail_with_names("Удалено", Some("Горящее"), None, None),
+            "Виды › Горящее › Удалено"
+        );
+    }
+
+    #[test]
+    fn legacy_results_json_without_filter_deserializes_and_syncs() {
+        let screen: Screen = serde_json::from_value(json!({
+            "t": "results",
+            "query": "молоко",
+            "status": "done",
+            "page": 2,
+        }))
+        .expect("legacy results screen");
+        assert_eq!(
+            screen,
+            Screen::Results {
+                query: "молоко".to_owned(),
+                status: StatusFilter::Done,
+                page: 2,
+                filter: None,
+            }
+        );
+
+        let serialized = serde_json::to_value(&screen).expect("serialize results");
+        assert!(serialized.get("filter").is_none());
+
+        let base = FilterSpec {
+            tags: vec!["дом".to_owned()],
+            priorities: vec![ItemPriority::Urgent],
+            ..FilterSpec::default()
+        };
+        let synced = results_filter("  хлеб  ", StatusFilter::All, Some(&base));
+        assert_eq!(synced.q.as_deref(), Some("хлеб"));
+        assert_eq!(synced.status, StatusQuery::All);
+        assert_eq!(synced.tags, vec!["дом".to_owned()]);
+        assert_eq!(synced.priorities, vec![ItemPriority::Urgent]);
+
+        let cleared_q = results_filter("   ", StatusFilter::Open, Some(&synced));
+        assert_eq!(cleared_q.q, None);
+        assert_eq!(cleared_q.status, StatusQuery::Open);
+        assert_eq!(cleared_q.tags, vec!["дом".to_owned()]);
+    }
+
+    #[test]
+    fn filter_step_expects_text_only_for_query_and_save_name() {
+        assert!(FilterStep::Query.expects_text());
+        assert!(FilterStep::SaveName.expects_text());
+        for step in [
+            FilterStep::Hub,
+            FilterStep::Status,
+            FilterStep::ListKind,
+            FilterStep::List,
+            FilterStep::Assignee,
+            FilterStep::Priority,
+            FilterStep::Tags,
+            FilterStep::Due,
+            FilterStep::Sort,
+            FilterStep::SaveScope,
+        ] {
+            assert!(!step.expects_text(), "{step:?}");
         }
     }
 }

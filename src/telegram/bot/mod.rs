@@ -19,6 +19,7 @@ mod routing;
 mod screens;
 mod settings;
 mod shopping;
+mod views;
 
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ use super::outbox::{self, Outgoing, Placement};
 use super::rich::{self, Block, Button, Span};
 use super::ru;
 use super::update::{Incoming, Sender};
-use super::views::{self, Lookup};
+use super::views::{self as view_store, Lookup};
 use model::{Action, Screen, Ui};
 
 /// Часовой пояс, если ни у пользователя, ни у household его нет.
@@ -308,7 +309,7 @@ impl Ctx<'_> {
             let enqueue_carrier =
                 if self.carrier_pending && matches!(screen, Screen::Menu | Screen::Welcome) {
                     true
-                } else if views::keyboard_message_id(&mut *self.conn, self.chat_id)
+                } else if view_store::keyboard_message_id(&mut *self.conn, self.chat_id)
                     .await?
                     .is_none()
                 {
@@ -324,7 +325,7 @@ impl Ctx<'_> {
                     // `pending` (снимок S1), то уже доставленный носитель
                     // гарантированно виден во втором запросе (S2 >= S1).
                     !outbox::has_pending_keyboard(&mut *self.conn, self.chat_id).await?
-                        && views::keyboard_message_id(&mut *self.conn, self.chat_id)
+                        && view_store::keyboard_message_id(&mut *self.conn, self.chat_id)
                             .await?
                             .is_none()
                 } else {
@@ -416,7 +417,7 @@ impl Ctx<'_> {
 
     /// Перерисовать текущий экран чата (или меню).
     pub async fn refresh(&mut self) -> Result<(), Fail> {
-        let screen = match views::get(&mut *self.conn, self.chat_id).await? {
+        let screen = match view_store::get(&mut *self.conn, self.chat_id).await? {
             Some(view) => serde_json::from_value::<Screen>(view.state).unwrap_or(Screen::Menu),
             None => Screen::Menu,
         };
@@ -817,12 +818,12 @@ async fn on_text(ctx: &mut Ctx<'_>, text: &str) -> Result<(), Fail> {
         return on_command(ctx, &command, argument).await;
     }
 
-    match views::conversation(&mut *ctx.conn, ctx.chat_id, ctx.now).await? {
+    match view_store::conversation(&mut *ctx.conn, ctx.chat_id, ctx.now).await? {
         Lookup::Active(conversation) if conversation.telegram_user_id == ctx.sender.id => {
             match forms::parse(conversation.data) {
                 Some(form) => return forms::on_text(ctx, form, text).await,
                 None => {
-                    views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+                    view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
                     return ctx.present(Screen::Menu).await;
                 }
             }
@@ -857,7 +858,7 @@ async fn on_text(ctx: &mut Ctx<'_>, text: &str) -> Result<(), Fail> {
 
 /// Активный экран чата; без сохранённого состояния — меню.
 async fn active_screen(ctx: &mut Ctx<'_>) -> Result<Screen, Fail> {
-    Ok(views::get(&mut *ctx.conn, ctx.chat_id)
+    Ok(view_store::get(&mut *ctx.conn, ctx.chat_id)
         .await?
         .and_then(|view| serde_json::from_value::<Screen>(view.state).ok())
         .unwrap_or(Screen::Menu))
@@ -989,7 +990,7 @@ fn parse_command(text: &str) -> Option<(String, &str)> {
 /// нажатие кнопки — нет (носитель уже в чате).
 async fn open_menu(ctx: &mut Ctx<'_>, carrier: bool) -> Result<(), Fail> {
     ctx.placement = Placement::Fresh;
-    views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+    view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
     if carrier {
         ctx.carrier_pending = true;
     }
@@ -1006,7 +1007,7 @@ async fn open_menu(ctx: &mut Ctx<'_>, carrier: bool) -> Result<(), Fail> {
 /// повтор создаст новую запись, а спека не просит отдельного сообщения об
 /// ошибке. Текст кнопки уже удалён общим механизмом.
 async fn request_digest(ctx: &mut Ctx<'_>) -> Result<(), Fail> {
-    views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+    view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
     let user_id = ctx.user()?.id;
     let _ = digest::request_manual_in_conn(&mut *ctx.conn, user_id, ctx.now).await?;
     Ok(())
@@ -1025,13 +1026,13 @@ async fn on_command(ctx: &mut Ctx<'_>, command: &str, argument: &str) -> Result<
         }
         "menu" => open_menu(ctx, true).await,
         "cancel" => {
-            views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+            view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
             ctx.banner("Действие отменено.");
             ctx.menu_or_onboarding().await
         }
         "settings" => {
             ctx.user()?;
-            views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+            view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
             ctx.present(Screen::Settings).await
         }
         "help" => {
@@ -1064,7 +1065,7 @@ const HELP: &str = "Я помогаю вести задачи и покупки 
 /help — эта справка";
 
 async fn on_callback(ctx: &mut Ctx<'_>, message_id: i64, data: &str) -> Result<(), Fail> {
-    let active_id = views::get(&mut *ctx.conn, ctx.chat_id)
+    let active_id = view_store::get(&mut *ctx.conn, ctx.chat_id)
         .await?
         .and_then(|view| view.message_id);
     // Кнопка на самом якоре правит его на месте при любом исходе нажатия:
@@ -1168,7 +1169,7 @@ async fn run_action(
     match action {
         Action::Go { to } => {
             if !matches!(to, Screen::Form) {
-                views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+                view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
             }
             ctx.present(to).await
         }
@@ -1247,7 +1248,7 @@ async fn run_action(
             shopping::added_undo(ctx, &item_ids, draft_id).await
         }
         Action::ManualEntry { text } => {
-            views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+            view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
             forms::quick_add(ctx, &text).await
         }
         Action::DuplicateSeparate {
@@ -1273,6 +1274,14 @@ async fn run_action(
         }
 
         Action::SearchStart => forms::start_search(ctx).await,
+        Action::FilterOpen {
+            filter,
+            back,
+            editing_view_id,
+            start_save,
+        } => views::open_filter(ctx, *filter, back, editing_view_id, start_save).await,
+        Action::Filter { act } => views::on_filter_action(ctx, act).await,
+        Action::ViewDeleteDo { view_id } => views::delete_do(ctx, view_id).await,
         Action::RenameStart => forms::start_rename(ctx).await,
         Action::LeadStart => forms::start_lead(ctx).await,
         Action::TimeStart { field } => forms::start_time(ctx, field).await,

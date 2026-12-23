@@ -98,6 +98,10 @@ impl TextRoute {
             | Screen::InviteCreated { .. }
             | Screen::Mine { .. }
             | Screen::History { .. }
+            | Screen::Views { .. }
+            | Screen::BuiltInView { .. }
+            | Screen::SavedView { .. }
+            | Screen::ConfirmDeleteView { .. }
             | Screen::Settings
             | Screen::Profile
             | Screen::Danger
@@ -191,6 +195,7 @@ mod tests {
 
     use super::*;
     use crate::domain::models::{List, ListKind};
+    use crate::domain::search::BuiltInPreset;
     use crate::telegram::bot::model::{
         Editor, EditorTarget, FirstContactScreen, ItemDraft, StatusFilter, Step,
     };
@@ -421,6 +426,31 @@ mod tests {
                     query: String::new(),
                     status: StatusFilter::Open,
                     page: 0,
+                    filter: None,
+                },
+                None,
+                None,
+            ),
+            (Screen::Views { page: 0 }, None, None),
+            (
+                Screen::BuiltInView {
+                    preset: BuiltInPreset::Overdue,
+                    page: 0,
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::SavedView {
+                    view_id: Uuid::nil(),
+                    page: 0,
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ConfirmDeleteView {
+                    view_id: Uuid::nil(),
                 },
                 None,
                 None,
@@ -512,6 +542,10 @@ mod tests {
                 | Screen::InviteCreated { .. }
                 | Screen::Mine { .. }
                 | Screen::History { .. }
+                | Screen::Views { .. }
+                | Screen::BuiltInView { .. }
+                | Screen::SavedView { .. }
+                | Screen::ConfirmDeleteView { .. }
                 | Screen::Settings
                 | Screen::Profile
                 | Screen::Danger

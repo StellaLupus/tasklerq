@@ -78,6 +78,9 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
             .text(ru::DUE_HINT)
             .row(vec![cancel_button()])),
         Form::Search => Ok(Ui::new().heading("Что ищем?").row(vec![cancel_button()])),
+        Form::FilterBuilder(builder) => {
+            crate::telegram::bot::views::builder_view(ctx, &builder).await
+        }
         Form::Rename => Ok(Ui::new()
             .heading("Как вас называть?")
             .text("Отправьте новое имя (до 64 символов).")

@@ -248,6 +248,7 @@ pub async fn search(ctx: &mut Ctx<'_>, text: &str, on_error: Screen) -> Result<(
         query: text.to_owned(),
         status: super::model::StatusFilter::Open,
         page: 0,
+        filter: None,
     })
     .await
 }
