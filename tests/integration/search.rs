@@ -4,12 +4,14 @@ use crate::support;
 
 use std::collections::HashSet;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, NaiveDate, TimeZone, Utc};
 use support::TestHousehold;
 use support::telegram::{Harness, buttons};
 use tasklerq::domain::error::DomainError;
-use tasklerq::domain::models::{Actor, ItemStatus, ListKind, UserRole};
-use tasklerq::domain::search::{SearchFilters, decode_cursor};
+use tasklerq::domain::models::{Actor, ItemPriority, ListKind, UserRole};
+use tasklerq::domain::search::{
+    AssigneeFilter, DuePreset, FilterSpec, SearchFilters, SearchSort, StatusQuery, decode_cursor,
+};
 use tasklerq::storage::repositories::items;
 use uuid::Uuid;
 
@@ -63,12 +65,22 @@ async fn search_matches_title_notes_tags_and_subtasks() {
 
     let mut conn = db.pool.acquire().await.expect("connection");
     let filters = SearchFilters {
-        q: Some("молоко".into()),
+        spec: FilterSpec {
+            q: Some("молоко".into()),
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("search by text");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("search by text");
     let ids: HashSet<Uuid> = hits.iter().map(|hit| hit.item.id).collect();
     assert_eq!(ids, HashSet::from([milk.id, call.id, clean.id]));
     assert!(!ids.contains(&unrelated.id));
@@ -78,24 +90,44 @@ async fn search_matches_title_notes_tags_and_subtasks() {
     );
 
     let filters = SearchFilters {
-        q: Some("скидку".into()),
+        spec: FilterSpec {
+            q: Some("скидку".into()),
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("search by subtask");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("search by subtask");
     assert_eq!(
         hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
         vec![milk.id]
     );
 
     let filters = SearchFilters {
-        tag: Some("дом".into()),
+        spec: FilterSpec {
+            tags: vec!["дом".into()],
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("search by tag");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("search by tag");
     assert_eq!(
         hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
         vec![milk.id]
@@ -177,26 +209,41 @@ async fn search_filters_status_list_assignee_and_due_range() {
     .await;
 
     let by_list = SearchFilters {
-        list_id: Some(household.shopping_list_id),
-        all_status: true,
-        ..SearchFilters::default()
-    };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &by_list)
-        .await
-        .expect("filter by list");
-    assert_eq!(
-        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
-        vec![assigned.id]
-    );
-
-    let by_assignee = SearchFilters {
-        assignee_user_id: Some(household.member_id),
+        spec: FilterSpec {
+            list_id: Some(household.shopping_list_id),
+            status: StatusQuery::All,
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
     let (hits, _) = items::search(
         &mut conn,
         household.household_id,
         "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &by_list,
+    )
+    .await
+    .expect("filter by list");
+    assert_eq!(
+        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
+        vec![assigned.id]
+    );
+
+    let by_assignee = SearchFilters {
+        spec: FilterSpec {
+            assignee: AssigneeFilter::User(household.member_id),
+            ..FilterSpec::default()
+        },
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
         &by_assignee,
     )
     .await
@@ -213,6 +260,8 @@ async fn search_filters_status_list_assignee_and_due_range() {
         &mut conn,
         household.household_id,
         "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
         &open_only,
     )
     .await
@@ -220,13 +269,18 @@ async fn search_filters_status_list_assignee_and_due_range() {
     assert!(!hits.iter().any(|hit| hit.item.id == done.id));
 
     let all_status = SearchFilters {
-        all_status: true,
+        spec: FilterSpec {
+            status: StatusQuery::All,
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
     let (hits, _) = items::search(
         &mut conn,
         household.household_id,
         "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
         &all_status,
     )
     .await
@@ -238,13 +292,18 @@ async fn search_filters_status_list_assignee_and_due_range() {
     );
 
     let done_only = SearchFilters {
-        status: Some(ItemStatus::Done),
+        spec: FilterSpec {
+            status: StatusQuery::Done,
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
     let (hits, _) = items::search(
         &mut conn,
         household.household_id,
         "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
         &done_only,
     )
     .await
@@ -255,14 +314,19 @@ async fn search_filters_status_list_assignee_and_due_range() {
     );
 
     let due_range = SearchFilters {
-        due_from: Some(Utc::now() - Duration::days(1)),
-        due_to: Some(Utc::now() + Duration::days(3)),
+        spec: FilterSpec {
+            due_from: Some(Utc::now() - Duration::days(1)),
+            due_to: Some(Utc::now() + Duration::days(3)),
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
     let (hits, _) = items::search(
         &mut conn,
         household.household_id,
         "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
         &due_range,
     )
     .await
@@ -277,7 +341,15 @@ async fn search_filters_status_list_assignee_and_due_range() {
         ..SearchFilters::default()
     };
     assert!(matches!(
-        items::search(&mut conn, household.household_id, "Europe/Moscow", &invalid).await,
+        items::search(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            Utc::now(),
+            &invalid,
+        )
+        .await,
         Err(DomainError::Validation(_))
     ));
 }
@@ -347,12 +419,23 @@ async fn search_mine_for_returns_own_and_shared_tasks_only() {
 
     let mut conn = db.pool.acquire().await.expect("connection");
     let filters = SearchFilters {
-        mine_for: Some(household.member_id),
+        spec: FilterSpec {
+            assignee: AssigneeFilter::Mine,
+            ..FilterSpec::default()
+        },
+        viewer_user_id: Some(household.member_id),
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("mine_for search");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("mine_for search");
     let ids: HashSet<Uuid> = hits.iter().map(|hit| hit.item.id).collect();
     assert_eq!(
         ids,
@@ -362,19 +445,36 @@ async fn search_mine_for_returns_own_and_shared_tasks_only() {
 
     // Курсор с заданным mine_for: сдвинутые привязки не ломают пагинацию.
     let mut filters = SearchFilters {
-        mine_for: Some(household.member_id),
+        spec: FilterSpec {
+            assignee: AssigneeFilter::Mine,
+            ..FilterSpec::default()
+        },
+        viewer_user_id: Some(household.member_id),
         limit: 1,
         ..SearchFilters::default()
     };
-    let (first, next) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("first page");
+    let (first, next) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("first page");
     assert_eq!(first.len(), 1);
     filters.cursor = Some(decode_cursor(&next.expect("next cursor")).expect("cursor decodes"));
-    let (second, next) =
-        items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-            .await
-            .expect("second page");
+    let (second, next) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("second page");
     assert_eq!(second.len(), 1);
     assert_eq!(
         HashSet::from([first[0].item.id, second[0].item.id]),
@@ -383,9 +483,16 @@ async fn search_mine_for_returns_own_and_shared_tasks_only() {
     );
     // Полная страница всегда отдаёт курсор; следующая за ней — пустая.
     filters.cursor = Some(decode_cursor(&next.expect("next cursor")).expect("cursor decodes"));
-    let (third, next) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("third page");
+    let (third, next) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("third page");
     assert!(third.is_empty());
     assert!(next.is_none());
 
@@ -393,13 +500,24 @@ async fn search_mine_for_returns_own_and_shared_tasks_only() {
     // подходят своя, общая и чужая задачи, но выдача оставляет только свои и
     // общие.
     let with_q = SearchFilters {
-        q: Some("задача".into()),
-        mine_for: Some(household.member_id),
+        spec: FilterSpec {
+            q: Some("задача".into()),
+            assignee: AssigneeFilter::Mine,
+            ..FilterSpec::default()
+        },
+        viewer_user_id: Some(household.member_id),
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &with_q)
-        .await
-        .expect("mine_for search with a query");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &with_q,
+    )
+    .await
+    .expect("mine_for search with a query");
     let ids: HashSet<Uuid> = hits.iter().map(|hit| hit.item.id).collect();
     assert_eq!(
         ids,
@@ -409,19 +527,37 @@ async fn search_mine_for_returns_own_and_shared_tasks_only() {
 
     // Курсор в ветке с запросом: страницы не повторяют и не теряют задачи.
     let mut with_q = SearchFilters {
-        q: Some("задача".into()),
-        mine_for: Some(household.member_id),
+        spec: FilterSpec {
+            q: Some("задача".into()),
+            assignee: AssigneeFilter::Mine,
+            ..FilterSpec::default()
+        },
+        viewer_user_id: Some(household.member_id),
         limit: 1,
         ..SearchFilters::default()
     };
-    let (first, next) = items::search(&mut conn, household.household_id, "Europe/Moscow", &with_q)
-        .await
-        .expect("first page with a query");
+    let (first, next) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &with_q,
+    )
+    .await
+    .expect("first page with a query");
     assert_eq!(first.len(), 1);
     with_q.cursor = Some(decode_cursor(&next.expect("next cursor")).expect("cursor decodes"));
-    let (second, next) = items::search(&mut conn, household.household_id, "Europe/Moscow", &with_q)
-        .await
-        .expect("second page with a query");
+    let (second, next) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &with_q,
+    )
+    .await
+    .expect("second page with a query");
     assert_eq!(second.len(), 1);
     assert_eq!(
         HashSet::from([first[0].item.id, second[0].item.id]),
@@ -429,9 +565,16 @@ async fn search_mine_for_returns_own_and_shared_tasks_only() {
         "pages with a query must not repeat or lose tasks"
     );
     with_q.cursor = Some(decode_cursor(&next.expect("next cursor")).expect("cursor decodes"));
-    let (third, next) = items::search(&mut conn, household.household_id, "Europe/Moscow", &with_q)
-        .await
-        .expect("third page with a query");
+    let (third, next) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &with_q,
+    )
+    .await
+    .expect("third page with a query");
     assert!(third.is_empty());
     assert!(next.is_none());
 }
@@ -467,10 +610,16 @@ async fn search_cursor_is_stable_and_skips_archived_lists() {
     let max_pages = created.len() + 3;
     for page in 0.. {
         assert!(page < max_pages, "pagination did not terminate");
-        let (hits, next) =
-            items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-                .await
-                .expect("search page");
+        let (hits, next) = items::search(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            Utc::now(),
+            &filters,
+        )
+        .await
+        .expect("search page");
         seen.extend(hits.iter().map(|hit| hit.item.id));
         if extra_id.is_none() {
             // Новая задача, созданная между страницами, не должна приводить к
@@ -527,13 +676,23 @@ async fn search_cursor_is_stable_and_skips_archived_lists() {
         .expect("archive list");
 
     let filters = SearchFilters {
-        q: Some("Скрытая".into()),
-        all_status: true,
+        spec: FilterSpec {
+            q: Some("Скрытая".into()),
+            status: StatusQuery::All,
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("archived list excluded");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("archived list excluded");
     assert!(!hits.iter().any(|hit| hit.item.id == hidden.id));
 
     let deleted = support::create_item(
@@ -555,13 +714,23 @@ async fn search_cursor_is_stable_and_skips_archived_lists() {
     .expect("delete item");
 
     let filters = SearchFilters {
-        q: Some("Удалённый".into()),
-        all_status: true,
+        spec: FilterSpec {
+            q: Some("Удалённый".into()),
+            status: StatusQuery::All,
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("deleted item excluded");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("deleted item excluded");
     assert!(hits.is_empty());
 }
 
@@ -603,24 +772,41 @@ async fn due_upper_bound_is_exclusive_at_local_midnight() {
     let mut conn = db.pool.acquire().await.expect("connection");
     let search = |from: &'static str, to: &'static str| {
         let filters = SearchFilters {
-            due_from: parse_due_bound(Some(from), DueBound::From, timezone).expect("from"),
-            due_to: parse_due_bound(Some(to), DueBound::To, timezone).expect("to"),
+            spec: FilterSpec {
+                due_from: parse_due_bound(Some(from), DueBound::From, timezone).expect("from"),
+                due_to: parse_due_bound(Some(to), DueBound::To, timezone).expect("to"),
+                ..FilterSpec::default()
+            },
             ..SearchFilters::default()
         };
         (filters, household.household_id)
     };
 
     let (filters, household_id) = search("2026-11-02", "2026-11-02");
-    let (hits, _) = items::search(&mut conn, household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("search");
+    let (hits, _) = items::search(
+        &mut conn,
+        household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("search");
     let titles: Vec<_> = hits.iter().map(|hit| hit.item.title.as_str()).collect();
     assert_eq!(titles, ["Последняя секунда 2 ноября"]);
 
     let (filters, household_id) = search("2026-11-03", "2026-11-03");
-    let (hits, _) = items::search(&mut conn, household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("search");
+    let (hits, _) = items::search(
+        &mut conn,
+        household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("search");
     assert_eq!(hits.len(), 2, "both items due on 3 November are found");
 }
 
@@ -651,12 +837,22 @@ async fn search_treats_sql_and_like_syntax_as_plain_text() {
 
     for query in ["'; DROP TABLE items; --", "%", "_", "\\"] {
         let filters = SearchFilters {
-            q: Some(query.into()),
+            spec: FilterSpec {
+                q: Some(query.into()),
+                ..FilterSpec::default()
+            },
             ..SearchFilters::default()
         };
-        let result = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-            .await
-            .unwrap_or_else(|error| panic!("search `{query}` failed: {error}"));
+        let result = items::search(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            Utc::now(),
+            &filters,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("search `{query}` failed: {error}"));
         let ids: HashSet<Uuid> = result.0.iter().map(|hit| hit.item.id).collect();
         let expected = match query {
             "%" => HashSet::from([created[0].id]),
@@ -744,12 +940,22 @@ async fn search_escapes_like_metacharacters() {
 
     let mut conn = db.pool.acquire().await.expect("connection");
     let filters = SearchFilters {
-        q: Some(query.into()),
+        spec: FilterSpec {
+            q: Some(query.into()),
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("search with like metacharacters");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("search with like metacharacters");
     let ids: HashSet<Uuid> = hits.iter().map(|hit| hit.item.id).collect();
     assert_eq!(
         ids,
@@ -779,12 +985,22 @@ async fn search_finds_an_event_by_title() {
 
     let mut conn = db.pool.acquire().await.expect("connection");
     let filters = SearchFilters {
-        q: Some("собрание".into()),
+        spec: FilterSpec {
+            q: Some("собрание".into()),
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("search by event title");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("search by event title");
     assert_eq!(
         hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
         vec![event.id]
@@ -828,6 +1044,857 @@ async fn event_row_in_search_results_has_no_completion_mark() {
         vec!["Родительское собрание · Календарь".to_owned()],
         "an event row must not carry the open-task or done mark: {labels:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_filters_list_kind_unassigned_multi_priorities_and_multi_tags_and() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
+
+    let mut urgent_both = support::new_item(household.tasks_list_id, "Срочная с двумя тегами");
+    urgent_both.priority = ItemPriority::Urgent;
+    urgent_both.tags = vec!["Дом".into(), "Срочно".into()];
+    let urgent_both = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        urgent_both,
+    )
+    .await;
+
+    let mut high_both_assigned =
+        support::new_item(household.tasks_list_id, "Важная назначенная с двумя тегами");
+    high_both_assigned.priority = ItemPriority::High;
+    high_both_assigned.assignee_user_id = Some(household.member_id);
+    high_both_assigned.tags = vec!["дом".into(), "срочно".into(), "лишний".into()];
+    let high_both_assigned = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        high_both_assigned,
+    )
+    .await;
+
+    let mut high_one_tag = support::new_item(household.tasks_list_id, "Важная с одним тегом");
+    high_one_tag.priority = ItemPriority::High;
+    high_one_tag.tags = vec!["дом".into()];
+    support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        high_one_tag,
+    )
+    .await;
+
+    let mut normal_both = support::new_item(household.tasks_list_id, "Обычная с двумя тегами");
+    normal_both.priority = ItemPriority::Normal;
+    normal_both.tags = vec!["дом".into(), "срочно".into()];
+    support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        normal_both,
+    )
+    .await;
+
+    let mut shopping_urgent =
+        support::new_item(household.shopping_list_id, "Срочная покупка с двумя тегами");
+    shopping_urgent.priority = ItemPriority::Urgent;
+    shopping_urgent.tags = vec!["дом".into(), "срочно".into()];
+    let shopping_urgent = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &owner,
+        shopping_urgent,
+    )
+    .await;
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    // list_kind + multi-priorities + multi-tags (AND)
+    let filters = SearchFilters {
+        spec: FilterSpec {
+            list_kind: Some(ListKind::Tasks),
+            priorities: vec![ItemPriority::Urgent, ItemPriority::High],
+            tags: vec!["ДОМ".into(), "срочно".into()],
+            ..FilterSpec::default()
+        },
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &filters,
+    )
+    .await
+    .expect("multi filter search");
+    let ids: HashSet<Uuid> = hits.iter().map(|hit| hit.item.id).collect();
+    assert_eq!(ids, HashSet::from([urgent_both.id, high_both_assigned.id]));
+
+    // Добавляем unassigned — остаётся только urgent_both.
+    let unassigned_filters = SearchFilters {
+        spec: FilterSpec {
+            assignee: AssigneeFilter::Unassigned,
+            ..filters.spec.clone()
+        },
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &unassigned_filters,
+    )
+    .await
+    .expect("unassigned search");
+    assert_eq!(
+        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
+        vec![urgent_both.id]
+    );
+
+    // Фильтр только по list_kind = Shopping.
+    let shopping_filters = SearchFilters {
+        spec: FilterSpec {
+            list_kind: Some(ListKind::Shopping),
+            ..FilterSpec::default()
+        },
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &shopping_filters,
+    )
+    .await
+    .expect("shopping list_kind");
+    assert_eq!(
+        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
+        vec![shopping_urgent.id]
+    );
+
+    // AssigneeFilter::Mine без viewer_user_id -> Validation.
+    let mine_no_viewer = SearchFilters {
+        spec: FilterSpec {
+            assignee: AssigneeFilter::Mine,
+            ..FilterSpec::default()
+        },
+        viewer_user_id: None,
+        ..SearchFilters::default()
+    };
+    assert!(matches!(
+        items::search(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &mine_no_viewer,
+        )
+        .await,
+        Err(DomainError::Validation(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezones() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+
+    // 2026-11-02 10:00 MSK = 2026-11-02 07:00 UTC.
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 7, 0, 0).unwrap();
+
+    let mut yesterday_all_day = support::new_item(household.tasks_list_id, "Вчерашняя вседневная");
+    yesterday_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 1);
+    let yesterday_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        yesterday_all_day,
+    )
+    .await;
+
+    let mut today_all_day = support::new_item(household.tasks_list_id, "Сегодняшняя вседневная");
+    today_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 2);
+    let today_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        today_all_day,
+    )
+    .await;
+
+    // 09:00 MSK = 06:00 UTC (просрочена в 10:00, но всё ещё «на сегодня»).
+    let mut today_morning = support::new_item(household.tasks_list_id, "Сегодня 09:00");
+    today_morning.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 6, 0, 0).unwrap());
+    let today_morning = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        today_morning,
+    )
+    .await;
+
+    // 18:00 MSK = 15:00 UTC.
+    let mut today_evening = support::new_item(household.tasks_list_id, "Сегодня 18:00");
+    today_evening.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap());
+    let today_evening = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        today_evening,
+    )
+    .await;
+
+    let mut tomorrow_all_day = support::new_item(household.tasks_list_id, "Завтрашняя");
+    tomorrow_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 3);
+    let tomorrow_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        tomorrow_all_day,
+    )
+    .await;
+
+    // +6 дней (2026-11-08) — входит в next_7_days.
+    let mut day6 = support::new_item(household.tasks_list_id, "Через 6 дней");
+    day6.due_date = NaiveDate::from_ymd_opt(2026, 11, 8);
+    let day6 =
+        support::create_item(&db.pool, &household, household.tasks_list_id, &owner, day6).await;
+
+    // +7 дней (2026-11-09) — не входит в next_7_days.
+    let mut day7 = support::new_item(household.tasks_list_id, "Через 7 дней");
+    day7.due_date = NaiveDate::from_ymd_opt(2026, 11, 9);
+    let day7 =
+        support::create_item(&db.pool, &household, household.tasks_list_id, &owner, day7).await;
+
+    let no_due = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        support::new_item(household.tasks_list_id, "Без срока"),
+    )
+    .await;
+
+    // События:
+    let mut yesterday_event = support::new_item(household.events_list_id, "Вчерашнее событие");
+    yesterday_event.due_date = NaiveDate::from_ymd_opt(2026, 11, 1);
+    let yesterday_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        yesterday_event,
+    )
+    .await;
+
+    // Завершившееся утром событие (08:00–09:00 MSK = 05:00–06:00 UTC).
+    let mut past_morning_event =
+        support::new_item(household.events_list_id, "Завершившееся утром событие");
+    past_morning_event.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 5, 0, 0).unwrap());
+    past_morning_event.end_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 6, 0, 0).unwrap());
+    let past_morning_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        past_morning_event,
+    )
+    .await;
+
+    // Многодневное событие со вчера по завтра.
+    let mut multiday_event = support::new_item(household.events_list_id, "Многодневное событие");
+    multiday_event.due_date = NaiveDate::from_ymd_opt(2026, 11, 1);
+    multiday_event.end_date = NaiveDate::from_ymd_opt(2026, 11, 3);
+    let multiday_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        multiday_event,
+    )
+    .await;
+
+    // Завтрашнее событие со временем (12:00 MSK = 09:00 UTC).
+    let mut tomorrow_event = support::new_item(household.events_list_id, "Завтрашнее событие");
+    tomorrow_event.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap());
+    let tomorrow_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        tomorrow_event,
+    )
+    .await;
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let run_preset = |preset: DuePreset| SearchFilters {
+        spec: FilterSpec {
+            due: Some(preset),
+            ..FilterSpec::default()
+        },
+        limit: 50,
+        ..SearchFilters::default()
+    };
+
+    // Overdue: вчерашняя вседневная и сегодняшняя на 09:00; без сегодняшней вседневной и без событий.
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &run_preset(DuePreset::Overdue),
+    )
+    .await
+    .expect("overdue");
+    let ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
+    assert_eq!(ids, HashSet::from([yesterday_all_day.id, today_morning.id]));
+
+    // Today: все сегодняшние задачи (09:00, 18:00, вседневная) + продолжающееся многодневное событие; без завершившегося утром.
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &run_preset(DuePreset::Today),
+    )
+    .await
+    .expect("today");
+    let ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
+    assert_eq!(
+        ids,
+        HashSet::from([
+            today_all_day.id,
+            today_morning.id,
+            today_evening.id,
+            multiday_event.id,
+        ])
+    );
+
+    // Tomorrow: завтрашняя задача + многодневное событие (идёт и завтра) + завтрашнее событие.
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &run_preset(DuePreset::Tomorrow),
+    )
+    .await
+    .expect("tomorrow");
+    let ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
+    assert_eq!(
+        ids,
+        HashSet::from([tomorrow_all_day.id, multiday_event.id, tomorrow_event.id])
+    );
+
+    // Next7Days: [2026-11-02..2026-11-09) + непрошедшие события до 2026-11-09; без yesterday_all_day, day7, past_morning_event, yesterday_event.
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &run_preset(DuePreset::Next7Days),
+    )
+    .await
+    .expect("next_7_days");
+    let ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
+    assert_eq!(
+        ids,
+        HashSet::from([
+            today_all_day.id,
+            today_morning.id,
+            today_evening.id,
+            tomorrow_all_day.id,
+            day6.id,
+            multiday_event.id,
+            tomorrow_event.id,
+        ])
+    );
+
+    // NoDue: только no_due.
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &run_preset(DuePreset::NoDue),
+    )
+    .await
+    .expect("no_due");
+    assert_eq!(
+        hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
+        vec![no_due.id]
+    );
+
+    // HasDue: все элементы со сроком, кроме no_due.
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &run_preset(DuePreset::HasDue),
+    )
+    .await
+    .expect("has_due");
+    let ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
+    assert_eq!(
+        ids,
+        HashSet::from([
+            yesterday_all_day.id,
+            today_all_day.id,
+            today_morning.id,
+            today_evening.id,
+            tomorrow_all_day.id,
+            day6.id,
+            day7.id,
+            yesterday_event.id,
+            past_morning_event.id,
+            multiday_event.id,
+            tomorrow_event.id,
+        ])
+    );
+
+    // Разные пояса: 2026-11-02 18:00 UTC = 21:00 MSK (2 ноя) и 04:00 VLAT (3 ноя).
+    let tz_now = Utc.with_ymd_and_hms(2026, 11, 2, 18, 0, 0).unwrap();
+    let (vlat_today, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Asia/Vladivostok",
+        "Europe/Moscow",
+        tz_now,
+        &run_preset(DuePreset::Today),
+    )
+    .await
+    .expect("today in Vladivostok");
+    let vlat_today_ids: HashSet<Uuid> = vlat_today.iter().map(|h| h.item.id).collect();
+    assert!(
+        vlat_today_ids.contains(&tomorrow_all_day.id),
+        "2026-11-03 task must be today in Asia/Vladivostok"
+    );
+    assert!(
+        !vlat_today_ids.contains(&today_all_day.id),
+        "2026-11-02 task is already yesterday in Asia/Vladivostok"
+    );
+    assert!(
+        vlat_today_ids.contains(&multiday_event.id),
+        "multiday event ending 2026-11-03 is still active"
+    );
+
+    let (vlat_overdue, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Asia/Vladivostok",
+        "Europe/Moscow",
+        tz_now,
+        &run_preset(DuePreset::Overdue),
+    )
+    .await
+    .expect("overdue in Vladivostok");
+    let vlat_overdue_ids: HashSet<Uuid> = vlat_overdue.iter().map(|h| h.item.id).collect();
+    assert!(vlat_overdue_ids.contains(&today_all_day.id));
+    assert!(!vlat_overdue_ids.contains(&tomorrow_all_day.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
+
+    let mut a = support::new_item(household.tasks_list_id, "Купить молоко");
+    a.priority = ItemPriority::Low;
+    a.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 5, 10, 0, 0).unwrap());
+    let a = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, a).await;
+
+    let mut b = support::new_item(household.tasks_list_id, "Молоко и хлеб");
+    b.priority = ItemPriority::Urgent;
+    b.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap());
+    let b = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, b).await;
+
+    let mut c = support::new_item(household.tasks_list_id, "Проверить холодильник");
+    c.notes = Some("Есть ли молоко".into());
+    c.priority = ItemPriority::High;
+    c.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap());
+    let c = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, c).await;
+
+    let mut d = support::new_item(household.tasks_list_id, "Заказ продуктов");
+    d.notes = Some("молоко 2 литра".into());
+    d.priority = ItemPriority::Urgent;
+    // Без срока -> sort_due = 9999-12-31.
+    let d = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, d).await;
+
+    // Задаём детерминированные created_at / updated_at.
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let timestamps = [
+        (a.id, 1_i64, 4_i64),
+        (b.id, 2_i64, 2_i64),
+        (c.id, 3_i64, 1_i64),
+        (d.id, 4_i64, 3_i64),
+    ];
+    for (id, created_min, updated_min) in timestamps {
+        sqlx::query("UPDATE items SET created_at = $2, updated_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(now + Duration::minutes(created_min))
+            .bind(now + Duration::minutes(updated_min))
+            .execute(&mut *conn)
+            .await
+            .expect("update timestamps");
+    }
+
+    // Хелпер: собрать все страницы с limit = 2.
+    async fn collect_all(
+        conn: &mut sqlx::PgConnection,
+        household_id: Uuid,
+        now: chrono::DateTime<Utc>,
+        spec: FilterSpec,
+    ) -> (Vec<items::SearchHit>, Option<String>) {
+        let mut filters = SearchFilters {
+            spec,
+            viewer_user_id: None,
+            limit: 2,
+            cursor: None,
+        };
+        let mut all = Vec::new();
+        let mut first_cursor = None;
+        for _ in 0..10 {
+            let (hits, next) = items::search(
+                conn,
+                household_id,
+                "Europe/Moscow",
+                "Europe/Moscow",
+                now,
+                &filters,
+            )
+            .await
+            .expect("search page");
+            if first_cursor.is_none() {
+                first_cursor = next.clone();
+            }
+            all.extend(hits);
+            match next {
+                Some(token) => {
+                    filters.cursor = Some(decode_cursor(&token).expect("decode cursor"));
+                }
+                None => break,
+            }
+        }
+        (all, first_cursor)
+    }
+
+    // 1. Default без q: sort_due ASC, id ASC -> b/c (Nov 3, id ASC), a (Nov 5), d (no due).
+    let (hits, default_no_q_cursor) = collect_all(
+        &mut conn,
+        household.household_id,
+        now,
+        FilterSpec {
+            sort: SearchSort::Default,
+            ..FilterSpec::default()
+        },
+    )
+    .await;
+    let mut nov3 = [b.id, c.id];
+    nov3.sort();
+    assert_eq!(
+        hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
+        vec![nov3[0], nov3[1], a.id, d.id]
+    );
+    assert!(hits.iter().all(|h| h.rank == 0.0));
+
+    // 2. Default с q: title matches (b, a) раньше notes-only (c, d).
+    let (hits, default_with_q_cursor) = collect_all(
+        &mut conn,
+        household.household_id,
+        now,
+        FilterSpec {
+            q: Some("молоко".into()),
+            sort: SearchSort::Default,
+            ..FilterSpec::default()
+        },
+    )
+    .await;
+    assert_eq!(hits.len(), 4);
+    assert!(hits[0].rank > hits[2].rank);
+    let top2: HashSet<Uuid> = hits[..2].iter().map(|h| h.item.id).collect();
+    assert_eq!(top2, HashSet::from([a.id, b.id]));
+
+    // 3. DueAsc: sort_due ASC, priority DESC, id ASC -> b (Nov 3, Urgent), c (Nov 3, High), a (Nov 5, Low), d (no due, Urgent).
+    let (hits, due_asc_cursor) = collect_all(
+        &mut conn,
+        household.household_id,
+        now,
+        FilterSpec {
+            q: Some("молоко".into()),
+            sort: SearchSort::DueAsc,
+            ..FilterSpec::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
+        vec![b.id, c.id, a.id, d.id]
+    );
+    // rank сохраняется даже при не-Default сортировке.
+    assert!(hits.iter().all(|h| h.rank > 0.0));
+
+    // 4. PriorityDesc: priority DESC, sort_due ASC, id ASC -> b (Urgent, Nov 3), d (Urgent, no due), c (High, Nov 3), a (Low, Nov 5).
+    let (hits, _) = collect_all(
+        &mut conn,
+        household.household_id,
+        now,
+        FilterSpec {
+            sort: SearchSort::PriorityDesc,
+            ..FilterSpec::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
+        vec![b.id, d.id, c.id, a.id]
+    );
+
+    // 5. CreatedDesc: d (4), c (3), b (2), a (1).
+    let (hits, _) = collect_all(
+        &mut conn,
+        household.household_id,
+        now,
+        FilterSpec {
+            sort: SearchSort::CreatedDesc,
+            ..FilterSpec::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
+        vec![d.id, c.id, b.id, a.id]
+    );
+
+    // 6. UpdatedDesc: a (4), d (3), b (2), c (1).
+    let (hits, _) = collect_all(
+        &mut conn,
+        household.household_id,
+        now,
+        FilterSpec {
+            sort: SearchSort::UpdatedDesc,
+            ..FilterSpec::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
+        vec![a.id, d.id, b.id, c.id]
+    );
+
+    // Несовместимый курсор: другой sort и другой has_query -> Validation.
+    let bad_sort = SearchFilters {
+        spec: FilterSpec {
+            sort: SearchSort::CreatedDesc,
+            ..FilterSpec::default()
+        },
+        cursor: Some(decode_cursor(&due_asc_cursor.expect("cursor")).expect("decode")),
+        ..SearchFilters::default()
+    };
+    assert!(matches!(
+        items::search(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &bad_sort,
+        )
+        .await,
+        Err(DomainError::Validation(_))
+    ));
+
+    let bad_has_query = SearchFilters {
+        spec: FilterSpec {
+            sort: SearchSort::Default,
+            ..FilterSpec::default()
+        },
+        cursor: Some(decode_cursor(&default_with_q_cursor.expect("cursor")).expect("decode")),
+        ..SearchFilters::default()
+    };
+    assert!(matches!(
+        items::search(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &bad_has_query,
+        )
+        .await,
+        Err(DomainError::Validation(_))
+    ));
+
+    let bad_has_query_reverse = SearchFilters {
+        spec: FilterSpec {
+            q: Some("молоко".into()),
+            sort: SearchSort::Default,
+            ..FilterSpec::default()
+        },
+        cursor: Some(decode_cursor(&default_no_q_cursor.expect("cursor")).expect("decode")),
+        ..SearchFilters::default()
+    };
+    assert!(matches!(
+        items::search(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &bad_has_query_reverse,
+        )
+        .await,
+        Err(DomainError::Validation(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_filtered_page_handles_over_50_items_and_clamps_page() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
+
+    for idx in 0..55_u32 {
+        support::create_item(
+            &db.pool,
+            &household,
+            household.tasks_list_id,
+            &owner,
+            support::new_item(household.tasks_list_id, &format!("Пункт списка {idx:02}")),
+        )
+        .await;
+    }
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let spec = FilterSpec {
+        q: Some("Пункт списка".into()),
+        sort: SearchSort::CreatedDesc,
+        ..FilterSpec::default()
+    };
+
+    // Первая страница.
+    let first = items::list_filtered_page(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &spec,
+        None,
+        0,
+        8,
+    )
+    .await
+    .expect("first page");
+    assert_eq!(first.total, 55);
+    assert_eq!(first.page, 0);
+    assert_eq!(first.hits.len(), 8);
+
+    // Последняя страница (7-я, индекс 6): 55 - 48 = 7 элементов (без потолка 50).
+    let last = items::list_filtered_page(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &spec,
+        None,
+        6,
+        8,
+    )
+    .await
+    .expect("last page");
+    assert_eq!(last.total, 55);
+    assert_eq!(last.page, 6);
+    assert_eq!(last.hits.len(), 7);
+
+    // Запрос за пределами числа страниц clamp-ится к последней странице.
+    let clamped = items::list_filtered_page(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &spec,
+        None,
+        99,
+        8,
+    )
+    .await
+    .expect("clamped page");
+    assert_eq!(clamped.total, 55);
+    assert_eq!(clamped.page, 6);
+    assert_eq!(clamped.hits.len(), 7);
+
+    // Пустая выборка -> total = 0, page = 0.
+    let empty_spec = FilterSpec {
+        q: Some("несуществующий-текст-xyz".into()),
+        ..FilterSpec::default()
+    };
+    let empty = items::list_filtered_page(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &empty_spec,
+        None,
+        5,
+        8,
+    )
+    .await
+    .expect("empty page");
+    assert_eq!(empty.total, 0);
+    assert_eq!(empty.page, 0);
+    assert!(empty.hits.is_empty());
+
+    // page_size == 0 -> Validation.
+    assert!(matches!(
+        items::list_filtered_page(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &spec,
+            None,
+            0,
+            0,
+        )
+        .await,
+        Err(DomainError::Validation(_))
+    ));
 }
 
 async fn telegram_household(pool: &sqlx::PgPool, telegram_id: i64) -> TestHousehold {

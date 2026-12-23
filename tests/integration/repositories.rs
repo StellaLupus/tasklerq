@@ -655,6 +655,8 @@ async fn batch_hydration_keeps_tags_and_subtasks_per_item() {
         &mut conn,
         household.household_id,
         "Europe/Moscow",
+        "Europe/Moscow",
+        Utc::now(),
         &SearchFilters::default(),
     )
     .await

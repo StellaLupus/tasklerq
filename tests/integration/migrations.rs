@@ -7,7 +7,7 @@ use axum::http::{Method, StatusCode};
 use serde_json::json;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
-use tasklerq::domain::search::SearchFilters;
+use tasklerq::domain::search::{FilterSpec, SearchFilters};
 use tasklerq::storage::migrations::{self, MIGRATOR};
 use tasklerq::storage::repositories::{items, lists};
 use tokio::process::Command;
@@ -3516,12 +3516,22 @@ async fn saved_views_migration_applies_over_0029_and_supports_rollback_to_v0_3_2
     );
 
     let filters = SearchFilters {
-        q: Some("молоко".into()),
+        spec: FilterSpec {
+            q: Some("молоко".into()),
+            ..FilterSpec::default()
+        },
         ..SearchFilters::default()
     };
-    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
-        .await
-        .expect("items::search must succeed after rollback");
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        chrono::Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("items::search must succeed after rollback");
     assert_eq!(
         hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
         vec![milk.id],

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::error::DomainError;
 use super::events::start_of_day;
-use super::models::{ItemPriority, ItemStatus, ListKind};
+use super::models::{ItemPriority, ListKind};
 use super::recurrence::resolve_local;
 use super::validation::normalize_tags;
 
@@ -127,6 +127,11 @@ impl FilterSpec {
     pub fn normalize_and_validate(mut self) -> Result<Self, DomainError> {
         self.q = match self.q {
             Some(q) => {
+                if q.contains('\0') {
+                    return Err(DomainError::Validation(
+                        "query must not contain NUL character".into(),
+                    ));
+                }
                 let trimmed = q.trim();
                 if trimmed.is_empty() {
                     None
@@ -300,26 +305,10 @@ impl DuePresetBounds {
 /// Фильтры поиска.
 #[derive(Debug, Clone)]
 pub struct SearchFilters {
-    /// Текст для поиска.
-    pub q: Option<String>,
-    /// Статус; `None` означает «только открытые», если не задан `all_status`.
-    pub status: Option<ItemStatus>,
-    /// Не фильтровать по статусу.
-    pub all_status: bool,
-    /// Список.
-    pub list_id: Option<Uuid>,
-    /// Исполнитель.
-    pub assignee_user_id: Option<Uuid>,
-    /// «Мои задачи» участника: назначенные ему и общие (без исполнителя),
-    /// только в списках вида `tasks`. Не меняет буквальный фильтр
-    /// `assignee_user_id`.
-    pub mine_for: Option<Uuid>,
-    /// Тег.
-    pub tag: Option<String>,
-    /// Начало диапазона сроков.
-    pub due_from: Option<DateTime<Utc>>,
-    /// Конец диапазона сроков (исключающий).
-    pub due_to: Option<DateTime<Utc>>,
+    /// Спецификация фильтров и сортировки.
+    pub spec: FilterSpec,
+    /// Участник, от имени которого выполняется поиск (нужен для `AssigneeFilter::Mine`).
+    pub viewer_user_id: Option<Uuid>,
     /// Размер страницы.
     pub limit: i64,
     /// Курсор.
@@ -329,15 +318,8 @@ pub struct SearchFilters {
 impl Default for SearchFilters {
     fn default() -> Self {
         Self {
-            q: None,
-            status: Some(ItemStatus::Open),
-            all_status: false,
-            list_id: None,
-            assignee_user_id: None,
-            mine_for: None,
-            tag: None,
-            due_from: None,
-            due_to: None,
+            spec: FilterSpec::default(),
+            viewer_user_id: None,
             limit: DEFAULT_LIMIT,
             cursor: None,
         }
@@ -550,6 +532,20 @@ mod tests {
         }
         .normalize_and_validate();
         assert!(matches!(too_long, Err(DomainError::Validation(_))));
+
+        let with_nul = FilterSpec {
+            q: Some("молоко\0хлеб".into()),
+            ..FilterSpec::default()
+        }
+        .normalize_and_validate();
+        assert!(matches!(with_nul, Err(DomainError::Validation(_))));
+
+        let only_nul = FilterSpec {
+            q: Some("\0".into()),
+            ..FilterSpec::default()
+        }
+        .normalize_and_validate();
+        assert!(matches!(only_nul, Err(DomainError::Validation(_))));
     }
 
     #[test]
@@ -931,6 +927,14 @@ mod tests {
             inf_rank.validate_for(SearchSort::Default, true),
             Err(DomainError::Validation(_))
         ));
+        let neg_inf_rank = SearchCursor {
+            rank: f64::NEG_INFINITY,
+            ..default_with_query.clone()
+        };
+        assert!(matches!(
+            neg_inf_rank.validate_for(SearchSort::Default, true),
+            Err(DomainError::Validation(_))
+        ));
 
         let missing_due = SearchCursor {
             due: None,
@@ -1000,6 +1004,22 @@ mod tests {
             missing_updated.validate_for(SearchSort::UpdatedDesc, false),
             Err(DomainError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn decode_cursor_rejects_invalid_rank_json_values() {
+        let id = Uuid::now_v7();
+        for bad_json in [
+            format!(r#"{{"rank":"abc","due":"2026-11-02T10:00:00Z","id":"{id}"}}"#),
+            format!(r#"{{"rank":null,"due":"2026-11-02T10:00:00Z","id":"{id}"}}"#),
+            format!(r#"{{"rank":NaN,"due":"2026-11-02T10:00:00Z","id":"{id}"}}"#),
+        ] {
+            let encoded = URL_SAFE_NO_PAD.encode(bad_json.as_bytes());
+            assert!(
+                matches!(decode_cursor(&encoded), Err(DomainError::Validation(_))),
+                "expected decode_cursor to reject {bad_json}"
+            );
+        }
     }
 
     #[test]

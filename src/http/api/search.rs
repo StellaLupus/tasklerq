@@ -2,13 +2,14 @@
 
 use axum::Json;
 use axum::extract::{Query, State};
+use chrono::Utc;
 use serde::Deserialize;
 
 use crate::auth::tokens::AuthContext;
-use crate::domain::models::ItemStatus;
 use crate::domain::recurrence::parse_timezone;
 use crate::domain::search::{
-    DEFAULT_LIMIT, DueBound, SearchFilters, decode_cursor, parse_due_bound,
+    AssigneeFilter, DEFAULT_LIMIT, DueBound, FilterSpec, SearchFilters, StatusQuery, decode_cursor,
+    parse_due_bound,
 };
 use crate::storage::repositories::{households, items};
 
@@ -50,10 +51,10 @@ pub async fn search(
 ) -> Result<Json<SearchResponse>, ApiError> {
     require_read(&state, &auth).await?;
 
-    let (status, all_status) = match query.status.as_deref() {
-        None | Some("open") => (Some(ItemStatus::Open), false),
-        Some("done") => (Some(ItemStatus::Done), false),
-        Some("all") => (Some(ItemStatus::Open), true),
+    let status = match query.status.as_deref() {
+        None | Some("open") => StatusQuery::Open,
+        Some("done") => StatusQuery::Done,
+        Some("all") => StatusQuery::All,
         Some(_) => {
             return Err(ApiError::validation(
                 "status must be one of open, done or all",
@@ -83,24 +84,44 @@ pub async fn search(
     let household = households::get(&mut conn, auth.household_id).await?;
     let timezone = parse_timezone(&household.timezone)?;
 
+    let assignee = match (mine_for, assignee_user_id) {
+        (Some(_), _) => AssigneeFilter::Mine,
+        (None, Some(uid)) => AssigneeFilter::User(uid),
+        (None, None) => AssigneeFilter::Any,
+    };
+    let tags = query
+        .tag
+        .into_iter()
+        .filter(|tag| !tag.trim().is_empty())
+        .collect();
+
     let filters = SearchFilters {
-        q: query.q,
-        status,
-        all_status,
-        list_id: parse_uuid(query.list_id.as_deref(), "list_id")?,
-        assignee_user_id,
-        mine_for,
-        tag: query.tag,
-        // Даты разбираются в часовом поясе household, интервал полуоткрытый.
-        due_from: parse_due_bound(query.due_from.as_deref(), DueBound::From, timezone)?,
-        due_to: parse_due_bound(query.due_to.as_deref(), DueBound::To, timezone)?,
+        spec: FilterSpec {
+            q: query.q,
+            status,
+            list_id: parse_uuid(query.list_id.as_deref(), "list_id")?,
+            assignee,
+            tags,
+            // Даты разбираются в часовом поясе household, интервал полуоткрытый.
+            due_from: parse_due_bound(query.due_from.as_deref(), DueBound::From, timezone)?,
+            due_to: parse_due_bound(query.due_to.as_deref(), DueBound::To, timezone)?,
+            ..FilterSpec::default()
+        },
+        viewer_user_id: mine_for,
         limit,
         cursor: query.cursor.as_deref().map(decode_cursor).transpose()?,
     };
     filters.validate()?;
 
-    let (hits, next_cursor) =
-        items::search(&mut conn, auth.household_id, &household.timezone, &filters).await?;
+    let (hits, next_cursor) = items::search(
+        &mut conn,
+        auth.household_id,
+        &household.timezone,
+        &household.timezone,
+        Utc::now(),
+        &filters,
+    )
+    .await?;
 
     Ok(Json(SearchResponse {
         items: hits

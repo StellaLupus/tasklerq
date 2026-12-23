@@ -7,7 +7,7 @@ use chrono_tz::Tz;
 use uuid::Uuid;
 
 use crate::domain::models::{Item, ItemPriority, ItemStatus, List, ListKind};
-use crate::domain::search::SearchFilters;
+use crate::domain::search::{FilterSpec, SearchFilters, StatusQuery};
 use crate::storage::repositories::{drafts, items, lists};
 use crate::telegram::rich::{Block, Span, button};
 use crate::telegram::ru;
@@ -694,18 +694,30 @@ async fn results(
     status: StatusFilter,
     page: u32,
 ) -> Result<Ui, Fail> {
-    let household_id = ctx.household()?.id;
+    let household = ctx.household()?.clone();
     let filters = SearchFilters {
-        q: Some(query.to_owned()),
-        status: match status {
-            StatusFilter::Done => Some(ItemStatus::Done),
-            _ => Some(ItemStatus::Open),
+        spec: FilterSpec {
+            q: Some(query.to_owned()),
+            status: match status {
+                StatusFilter::Open => StatusQuery::Open,
+                StatusFilter::Done => StatusQuery::Done,
+                StatusFilter::All => StatusQuery::All,
+            },
+            ..FilterSpec::default()
         },
-        all_status: status == StatusFilter::All,
+        viewer_user_id: None,
         limit: crate::domain::search::MAX_LIMIT,
-        ..SearchFilters::default()
+        cursor: None,
     };
-    let (hits, _) = items::search(&mut *ctx.conn, household_id, ctx.tz.name(), &filters).await?;
+    let (hits, _) = items::search(
+        &mut *ctx.conn,
+        household.id,
+        ctx.tz.name(),
+        &household.timezone,
+        ctx.now,
+        &filters,
+    )
+    .await?;
 
     let here = |page: usize| Screen::Results {
         query: query.to_owned(),
