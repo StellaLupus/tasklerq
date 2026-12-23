@@ -1,6 +1,7 @@
 //! REST API v1.
 
 pub mod auth;
+pub mod bulk;
 pub mod calendar;
 pub mod capture;
 pub mod captures;
@@ -41,6 +42,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/lists", get(lists::list).post(lists::create))
         .route("/lists/{id}", patch(lists::update).delete(lists::delete))
         .route("/lists/{id}/items", get(items::list).post(items::create))
+        .route("/items/bulk", post(bulk::apply))
+        .route("/items/bulk/{id}/undo", post(bulk::undo))
         .route(
             "/items/{id}",
             get(items::get).patch(items::update).delete(items::delete),

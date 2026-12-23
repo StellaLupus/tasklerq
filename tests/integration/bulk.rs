@@ -2,7 +2,15 @@
 
 use crate::support;
 
-use chrono::{Duration, NaiveDate};
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::PgPool;
 use tasklerq::domain::bulk::{
     BulkDuePreset, BulkOperation, BulkReschedule, BulkSkipReason, BulkSkipped, BulkTarget,
     MAX_BULK_ITEMS,
@@ -12,8 +20,44 @@ use tasklerq::domain::models::{
     Actor, ActorType, ItemPatch, ItemStatus, ListKind, RecurrenceFreq, RecurrenceInput,
 };
 use tasklerq::domain::search::{AssigneeFilter, FilterSpec, SavedViewScope};
+use tasklerq::http::router::{AppState, build_router};
+use tasklerq::security_audit::Audit;
 use tasklerq::storage::repositories::{bulk, items, lists, members, saved_views};
+use tower::ServiceExt;
 use uuid::Uuid;
+
+fn app_at(pool: &PgPool, now: DateTime<Utc>) -> Router {
+    let state =
+        AppState::new(pool.clone(), Audit::new(pool.clone())).with_clock(Arc::new(move || now));
+    build_router(state)
+}
+
+async fn send_raw(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    body: impl Into<Body>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(ct) = content_type {
+        builder = builder.header("content-type", ct);
+    }
+    let req = builder.body(body.into()).expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, json)
+}
 
 #[tokio::test]
 async fn bulk_apply_move_list_assign_complete_and_delete_partial_apply() {
@@ -943,4 +987,314 @@ async fn bulk_undo_partial_version_checks_detach_and_archive_retry() {
         .unwrap();
     assert_eq!(restored_assigned.assignee_user_id, None);
     assert!(restored_assigned.deleted_at.is_none());
+}
+
+#[tokio::test]
+async fn bulk_api_auth_validation_and_error_order() {
+    let db = support::db().await;
+    let hh = support::create_household(&db.pool).await;
+    let now = support::utc(2026, 12, 20, 9, 0);
+    let app = app_at(&db.pool, now);
+
+    let read_token = support::issue_token(&db.pool, hh.household_id, &["ha:read"]).await;
+    let write_token =
+        support::issue_token(&db.pool, hh.household_id, &["ha:read", "ha:write"]).await;
+
+    // 403 при отсутствии ha:write проверяется ДО разбора битого JSON.
+    let (status, body) = send_raw(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&read_token),
+        Some("application/json"),
+        "{not-json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "forbidden");
+
+    // Конфликтующие цели (item_ids + filter) -> 422.
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "item_ids": [Uuid::now_v7()],
+            "filter": {},
+            "operation": { "type": "delete" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Отсутствующая цель -> 422.
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "operation": { "type": "delete" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Неизвестное поле -> 422.
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "item_ids": [Uuid::now_v7()],
+            "operation": { "type": "delete" },
+            "extra": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Невалидный reschedule (2 поля) -> 422.
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "item_ids": [Uuid::now_v7()],
+            "operation": {
+                "type": "reschedule",
+                "preset": "today",
+                "due_date": "2026-12-25"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Чужой/неактивный user_id с filter -> 422.
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "filter": {},
+            "user_id": Uuid::now_v7(),
+            "operation": { "type": "delete" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Чужой personal view с assignee = mine без user_id -> 404 ДО mine 422!
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let personal_mine = saved_views::create(
+        &mut conn,
+        hh.household_id,
+        SavedViewScope::Personal,
+        Some(hh.owner_id),
+        "Личный mine",
+        FilterSpec {
+            assignee: AssigneeFilter::Mine,
+            ..FilterSpec::default()
+        },
+        now,
+    )
+    .await
+    .expect("create personal view");
+
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "view_id": personal_mine.id,
+            "operation": { "type": "complete" },
+            "dry_run": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // Невалидный UUID в /items/bulk/{id}/undo -> JSON 422.
+    let (status, body) = send_raw(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk/not-a-uuid/undo",
+        Some(&write_token),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Несуществующий bulk_id в /undo -> 404.
+    let (status, body) = send_raw(
+        &app,
+        Method::POST,
+        &format!("/api/v1/items/bulk/{}/undo", Uuid::now_v7()),
+        Some(&write_token),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn bulk_api_view_dry_run_apply_and_undo_with_clock() {
+    let db = support::db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    // `support::create_item` пишет события с `Utc::now()`; ставим `t0` позже,
+    // чтобы событие bulk-операции было последним в `item_events`.
+    let t0 = Utc::now() + Duration::seconds(5);
+    let today_msk = t0.with_timezone(&chrono_tz::Europe::Moscow).date_naive();
+    let tomorrow_msk = today_msk + Duration::days(1);
+
+    let mut task_input = support::new_item(hh.tasks_list_id, "Позвонить врачу");
+    task_input.due_date = Some(today_msk);
+    task_input.assignee_user_id = Some(hh.owner_id);
+    let task = support::create_item(&db.pool, &hh, hh.tasks_list_id, &owner, task_input).await;
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let view = saved_views::create(
+        &mut conn,
+        hh.household_id,
+        SavedViewScope::Personal,
+        Some(hh.owner_id),
+        "Мои задачи",
+        FilterSpec {
+            assignee: AssigneeFilter::Mine,
+            ..FilterSpec::default()
+        },
+        t0,
+    )
+    .await
+    .expect("create view");
+
+    let write_token =
+        support::issue_token(&db.pool, hh.household_id, &["ha:read", "ha:write"]).await;
+    let app_t0 = app_at(&db.pool, t0);
+
+    // 1. dry_run = true -> 200, bulk_operation_id = null, БД не меняется.
+    let (status, dry_body) = support::request(
+        &app_t0,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "view_id": view.id,
+            "user_id": hh.owner_id,
+            "operation": { "type": "reschedule", "preset": "tomorrow" },
+            "dry_run": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dry_body}");
+    assert!(
+        dry_body
+            .as_object()
+            .expect("object")
+            .contains_key("bulk_operation_id")
+    );
+    assert_eq!(dry_body["bulk_operation_id"], Value::Null);
+    assert_eq!(dry_body["applied_count"], 1);
+    assert_eq!(dry_body["applied_ids"], json!([task.id]));
+
+    let unchanged = items::get(&mut conn, hh.household_id, task.id)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.due_date, Some(today_msk));
+
+    // 2. dry_run = false -> 200, возвращает bulk_operation_id и переносит срок на завтра.
+    let (status, apply_body) = support::request(
+        &app_t0,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "view_id": view.id,
+            "user_id": hh.owner_id,
+            "actor_user_id": hh.owner_id,
+            "operation": { "type": "reschedule", "preset": "tomorrow" },
+            "dry_run": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{apply_body}");
+    let bulk_op_id = apply_body["bulk_operation_id"]
+        .as_str()
+        .expect("bulk_operation_id string");
+    assert_eq!(apply_body["applied_count"], 1);
+
+    let updated = items::get(&mut conn, hh.household_id, task.id)
+        .await
+        .unwrap();
+    assert_eq!(updated.due_date, Some(tomorrow_msk));
+
+    // 3. Undo спустя 11 минут -> 409 conflict + undo_window_expired.
+    let app_expired = app_at(&db.pool, t0 + Duration::minutes(11));
+    let (status, expired_body) = send_raw(
+        &app_expired,
+        Method::POST,
+        &format!("/api/v1/items/bulk/{bulk_op_id}/undo"),
+        Some(&write_token),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{expired_body}");
+    assert_eq!(expired_body["error"]["code"], "conflict");
+    assert_eq!(
+        expired_body["error"]["details"]["reason"],
+        "undo_window_expired"
+    );
+
+    // 4. Undo в пределах 10 минут -> 200, срок возвращается на today_msk.
+    let app_t1 = app_at(&db.pool, t0 + Duration::minutes(2));
+    let (status, undo_body) = send_raw(
+        &app_t1,
+        Method::POST,
+        &format!("/api/v1/items/bulk/{bulk_op_id}/undo"),
+        Some(&write_token),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{undo_body}");
+    assert_eq!(undo_body["bulk_operation_id"], bulk_op_id);
+    assert_eq!(undo_body["undone_count"], 1);
+    assert_eq!(undo_body["undone_ids"], json!([task.id]));
+
+    let restored = items::get(&mut conn, hh.household_id, task.id)
+        .await
+        .unwrap();
+    assert_eq!(restored.due_date, Some(today_msk));
+
+    // 5. Повторный undo -> 409 conflict + already_undone.
+    let (status, repeat_body) = send_raw(
+        &app_t1,
+        Method::POST,
+        &format!("/api/v1/items/bulk/{bulk_op_id}/undo"),
+        Some(&write_token),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{repeat_body}");
+    assert_eq!(repeat_body["error"]["code"], "conflict");
+    assert_eq!(repeat_body["error"]["details"]["reason"], "already_undone");
 }

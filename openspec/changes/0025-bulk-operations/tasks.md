@@ -17,7 +17,7 @@
 
 ## 3. REST API v1 (`/api/v1/items/bulk` и `/api/v1/items/bulk/{id}/undo`)
 
-- [ ] 3.1 Поднять `resolve_item_actor` до `pub(super)` в `src/http/api/items.rs`, добавить `src/http/api/bulk.rs`, DTO в `src/http/api/dto.rs` (с тегированной `#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]` схемой `BulkOperationDto` и проверкой ровно одного из `preset`/`due_at`/`due_date` в `reschedule`) и маршруты в `src/http/api/mod.rs`:
+- [x] 3.1 Поднять `resolve_item_actor` до `pub(super)` в `src/http/api/items.rs`, добавить `src/http/api/bulk.rs`, DTO в `src/http/api/dto.rs` (с тегированной `#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]` схемой `BulkOperationDto` и проверкой ровно одного из `preset`/`due_at`/`due_date` в `reschedule`) и маршруты в `src/http/api/mod.rs`:
   - `POST /api/v1/items/bulk` (`WriteAuth` до `ApiJson<BulkRequest>` с `#[serde(deny_unknown_fields)]`, ровно одно из `item_ids`/`filter`/`view_id`, валидация `user_id` через `ensure_active_member` для всех 3 целей, `actor_user_id`/`source` через `resolve_item_actor` / `integration_actor_for(source, user_id)`, `dry_run`, время `state.now()`, порядок проверок `403` → `422` → `404` `personal`-вид → `422` `mine` / переполнение `>100`);
   - `POST /api/v1/items/bulk/{id}/undo` (`WriteAuth` + `Path<String>` + `parse_uuid` → JSON `422` + `OptionalApiJson<ActorRequest>`, время `state.now()`, ответы `200`/`404`/`409` с `error.code = "conflict"` и `error.details.reason`).
 
