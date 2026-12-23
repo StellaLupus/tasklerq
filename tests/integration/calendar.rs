@@ -973,3 +973,202 @@ async fn calendar_keeps_a_moved_timed_occurrence_at_the_interval_boundary_in_the
         "the interval boundary is counted in the series timezone"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calendar_http_filters_by_mine_for_and_exposes_assignee_user_id() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+    let app = support::app(&db.pool);
+
+    let mut own_task = support::new_item(household.tasks_list_id, "Личная задача A");
+    own_task.due_date = Some(date(2026, 11, 10));
+    own_task.assignee_user_id = Some(household.owner_id);
+    let own_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        own_task,
+    )
+    .await;
+
+    let mut shared_task = support::new_item(household.tasks_list_id, "Общая задача");
+    shared_task.due_date = Some(date(2026, 11, 11));
+    let shared_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        shared_task,
+    )
+    .await;
+
+    let mut other_task = support::new_item(household.tasks_list_id, "Чужая задача B");
+    other_task.due_date = Some(date(2026, 11, 12));
+    other_task.assignee_user_id = Some(household.member_id);
+    let other_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        other_task,
+    )
+    .await;
+
+    let mut own_event = support::new_item(household.events_list_id, "Личное событие A");
+    own_event.due_at = Some(utc(2026, 11, 13, 10, 0));
+    own_event.end_at = Some(utc(2026, 11, 13, 11, 0));
+    own_event.assignee_user_id = Some(household.owner_id);
+    let own_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        own_event,
+    )
+    .await;
+
+    let mut shared_event = support::new_item(household.events_list_id, "Общее событие");
+    shared_event.due_date = Some(date(2026, 11, 14));
+    let shared_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        shared_event,
+    )
+    .await;
+
+    let mut other_event = support::new_item(household.events_list_id, "Чужое событие B");
+    other_event.due_date = Some(date(2026, 11, 15));
+    other_event.assignee_user_id = Some(household.member_id);
+    let other_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        other_event,
+    )
+    .await;
+
+    // Без mine_for отдаются все 6 элементов с актуальным assignee_user_id.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/calendar?start=2026-11-01&end=2026-12-01",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let all_events = body["events"].as_array().expect("events array");
+    assert_eq!(all_events.len(), 6);
+    let assignee_of = |events: &[serde_json::Value], id: uuid::Uuid| {
+        events
+            .iter()
+            .find(|e| e["item_id"] == id.to_string())
+            .unwrap_or_else(|| panic!("item {id} missing from {events:?}"))
+            .get("assignee_user_id")
+            .cloned()
+    };
+    assert_eq!(
+        assignee_of(all_events, own_task.id),
+        Some(json!(household.owner_id.to_string()))
+    );
+    assert_eq!(
+        assignee_of(all_events, shared_task.id),
+        Some(serde_json::Value::Null)
+    );
+    assert_eq!(
+        assignee_of(all_events, other_task.id),
+        Some(json!(household.member_id.to_string()))
+    );
+    assert_eq!(
+        assignee_of(all_events, own_event.id),
+        Some(json!(household.owner_id.to_string()))
+    );
+    assert_eq!(
+        assignee_of(all_events, shared_event.id),
+        Some(serde_json::Value::Null)
+    );
+    assert_eq!(
+        assignee_of(all_events, other_event.id),
+        Some(json!(household.member_id.to_string()))
+    );
+
+    // С mine_for=<A> отдаются только личные и общие задачи и события A.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/calendar?start=2026-11-01&end=2026-12-01&mine_for={}",
+            household.owner_id
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let mine_events = body["events"].as_array().expect("events array");
+    let mine_ids: Vec<&str> = mine_events
+        .iter()
+        .map(|e| e["item_id"].as_str().expect("item_id"))
+        .collect();
+    assert_eq!(
+        mine_ids,
+        vec![
+            own_task.id.to_string().as_str(),
+            shared_task.id.to_string().as_str(),
+            own_event.id.to_string().as_str(),
+            shared_event.id.to_string().as_str(),
+        ],
+        "mine_for must include personal and shared tasks/events and exclude B's: {body}"
+    );
+    assert_eq!(
+        assignee_of(mine_events, own_task.id),
+        Some(json!(household.owner_id.to_string()))
+    );
+    assert_eq!(
+        assignee_of(mine_events, shared_task.id),
+        Some(serde_json::Value::Null)
+    );
+    assert_eq!(
+        assignee_of(mine_events, own_event.id),
+        Some(json!(household.owner_id.to_string()))
+    );
+    assert_eq!(
+        assignee_of(mine_events, shared_event.id),
+        Some(serde_json::Value::Null)
+    );
+
+    // Чужой, удалённый, несуществующий UUID и не-UUID -> 422.
+    sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+        .bind(household.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete member");
+
+    for bad in [
+        foreign.owner_id.to_string(),
+        household.member_id.to_string(),
+        uuid::Uuid::now_v7().to_string(),
+        "not-a-uuid".to_owned(),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/calendar?start=2026-11-01&end=2026-12-01&mine_for={bad}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "mine_for={bad}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+}

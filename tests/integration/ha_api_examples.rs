@@ -333,12 +333,14 @@ async fn calendar_example_returns_kind_and_real_end() {
     assert_eq!(task["kind"], "tasks");
     assert_eq!(task["start"], "2026-11-10");
     assert_eq!(task["end"], "2026-11-11");
+    assert_eq!(task.get("assignee_user_id"), Some(&Value::Null));
 
     let event = by_title("Маникюр");
     assert_eq!(event["kind"], "events");
     assert_eq!(event["start"], "2026-11-11T11:00:00Z");
     assert_eq!(event["end"], "2026-11-11T12:30:00Z");
     assert_eq!(event["all_day"], false);
+    assert_eq!(event.get("assignee_user_id"), Some(&Value::Null));
 
     let multi_day = by_title("Отпуск");
     assert_eq!(multi_day["kind"], "events");
@@ -348,6 +350,7 @@ async fn calendar_example_returns_kind_and_real_end() {
         "the inclusive end date is returned exclusive"
     );
     assert_eq!(multi_day["all_day"], true);
+    assert_eq!(multi_day.get("assignee_user_id"), Some(&Value::Null));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -415,6 +418,7 @@ async fn snapshot_exposes_the_event_kind_and_end() {
     let mut input = support::new_item(household.events_list_id, "Снапшот-событие");
     input.due_at = Some(due);
     input.end_at = Some(end);
+    input.assignee_user_id = Some(household.owner_id);
     let event = support::create_item(
         &db.pool,
         &household,
@@ -468,6 +472,10 @@ async fn snapshot_exposes_the_event_kind_and_end() {
         occurrence["end"],
         end.format("%Y-%m-%dT%H:%M:%SZ").to_string()
     );
+    assert_eq!(
+        occurrence["assignee_user_id"],
+        household.owner_id.to_string()
+    );
 
     let multi_day = by_id(&multi_day.id.to_string());
     assert_eq!(multi_day["kind"], "events");
@@ -478,4 +486,5 @@ async fn snapshot_exposes_the_event_kind_and_end() {
         "the inclusive end date is returned exclusive"
     );
     assert_eq!(multi_day["all_day"], true);
+    assert_eq!(multi_day.get("assignee_user_id"), Some(&Value::Null));
 }

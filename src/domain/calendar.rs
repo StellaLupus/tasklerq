@@ -50,6 +50,8 @@ pub struct CalendarEvent {
     pub title: String,
     /// Статус.
     pub status: ItemStatus,
+    /// Исполнитель.
+    pub assignee_user_id: Option<Uuid>,
 }
 
 impl CalendarEvent {
@@ -198,6 +200,7 @@ pub fn expand_item(
                     all_day: true,
                     title: item.title.clone(),
                     status: item.status,
+                    assignee_user_id: item.assignee_user_id,
                 });
             }
             Due::Timed(at) => {
@@ -212,6 +215,7 @@ pub fn expand_item(
                     all_day: false,
                     title: item.title.clone(),
                     status: item.status,
+                    assignee_user_id: item.assignee_user_id,
                 });
             }
         }
@@ -336,6 +340,7 @@ fn single_event(
                 all_day: true,
                 title: item.title.clone(),
                 status: item.status,
+                assignee_user_id: item.assignee_user_id,
             }];
         }
         return Vec::new();
@@ -362,6 +367,7 @@ fn single_event(
             all_day: false,
             title: item.title.clone(),
             status: item.status,
+            assignee_user_id: item.assignee_user_id,
         }];
     }
 
@@ -387,6 +393,7 @@ mod tests {
             all_day,
             title: title.to_owned(),
             status: ItemStatus::Open,
+            assignee_user_id: None,
         }
     }
 

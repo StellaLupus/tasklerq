@@ -2406,7 +2406,8 @@ async fn item_lifecycle_mutations_accept_empty_body_with_or_without_json_content
             StatusCode::OK,
             "complete ct={content_type:?}: {body}"
         );
-        let (_, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "completed");
         assert_eq!(actor, None);
         assert_eq!(actor_type, "home_assistant");
 
@@ -2420,7 +2421,8 @@ async fn item_lifecycle_mutations_accept_empty_body_with_or_without_json_content
         )
         .await;
         assert_eq!(status, StatusCode::OK, "reopen ct={content_type:?}: {body}");
-        let (_, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "reopened");
         assert_eq!(actor, None);
         assert_eq!(actor_type, "home_assistant");
 
@@ -2434,7 +2436,8 @@ async fn item_lifecycle_mutations_accept_empty_body_with_or_without_json_content
         )
         .await;
         assert_eq!(status, StatusCode::OK, "undo ct={content_type:?}: {body}");
-        let (_, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "completed");
         assert_eq!(actor, None);
         assert_eq!(actor_type, "home_assistant");
 
@@ -2452,7 +2455,8 @@ async fn item_lifecycle_mutations_accept_empty_body_with_or_without_json_content
             StatusCode::NO_CONTENT,
             "delete ct={content_type:?}: {body}"
         );
-        let (_, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "deleted");
         assert_eq!(actor, None);
         assert_eq!(actor_type, "home_assistant");
     }
@@ -2649,4 +2653,167 @@ async fn item_mutations_reject_invalid_actor_user_id_before_lookup() {
     assert_eq!(fetched["version"], 1);
     assert_eq!(fetched["status"], "open");
     assert!(fetched["deleted_at"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_mine_for_filters_personal_and_shared_tasks_and_validates_member() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    let (status, own_task) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Личная задача A",
+            "assignee_user_id": household.owner_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{own_task}");
+    let own_task_id = own_task["id"].as_str().expect("own task id").to_owned();
+
+    let (status, shared_task) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({ "title": "Общая задача" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{shared_task}");
+    let shared_task_id = shared_task["id"]
+        .as_str()
+        .expect("shared task id")
+        .to_owned();
+
+    let (status, other_task) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Задача участника B",
+            "assignee_user_id": household.member_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_task}");
+
+    let (status, shopping) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.shopping_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Молоко для A",
+            "assignee_user_id": household.owner_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{shopping}");
+
+    let (status, event) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.events_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Событие для A",
+            "due_date": "2026-11-20",
+            "assignee_user_id": household.owner_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{event}");
+
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?mine_for={}", household.owner_id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: HashSet<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("item id").to_owned())
+        .collect();
+    assert_eq!(
+        ids,
+        HashSet::from([own_task_id, shared_task_id]),
+        "mine_for must include only personal and shared tasks from non-archived tasks lists: {body}"
+    );
+
+    // Одновременная передача mine_for и assignee_user_id -> 422
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/search?mine_for={}&assignee_user_id={}",
+            household.owner_id, household.owner_id
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Удалённый участник, чужой участник, несуществующий UUID, не-UUID -> 422
+    sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+        .bind(household.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete member");
+
+    for bad in [
+        foreign.owner_id.to_string(),
+        household.member_id.to_string(),
+        Uuid::now_v7().to_string(),
+        "not-a-uuid".to_owned(),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/search?mine_for={bad}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mine_for={bad}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // Архивный список tasks не попадает в mine_for
+    sqlx::query("UPDATE lists SET is_default = false, is_archived = true WHERE id = $1")
+        .bind(household.tasks_list_id)
+        .execute(&db.pool)
+        .await
+        .expect("archive tasks list");
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?mine_for={}", household.owner_id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["items"].as_array().expect("items").is_empty(),
+        "archived tasks list must be excluded from mine_for: {body}"
+    );
 }
