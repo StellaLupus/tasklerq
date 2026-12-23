@@ -5,6 +5,7 @@ mod admin_cli;
 mod admin_console;
 mod api;
 mod backup_restore;
+mod bulk;
 mod calendar;
 mod capture_api;
 mod capture_drafts;

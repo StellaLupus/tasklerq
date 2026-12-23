@@ -125,6 +125,22 @@ pub(super) async fn load_item_any(
     hydrate_one(conn, row).await
 }
 
+/// Загрузить элемент для массовых операций (`bulk::apply` / `bulk::undo`) с
+/// опциональным включением удалённых и блокировкой строго строки `items`.
+pub(crate) async fn load_for_bulk(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    item_id: Uuid,
+    include_deleted: bool,
+    for_update: bool,
+) -> Result<Option<Item>, DomainError> {
+    match row_by_id(conn, household_id, item_id, include_deleted, for_update).await {
+        Ok(row) => Ok(Some(hydrate_one(conn, row).await?)),
+        Err(DomainError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) async fn hydrate_one(
     conn: &mut PgConnection,
     row: ItemRow,
