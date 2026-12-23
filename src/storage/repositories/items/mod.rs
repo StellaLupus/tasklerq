@@ -10,12 +10,18 @@ mod write;
 
 pub use find::{FilteredPage, SearchHit, list_filtered_page, matching_ids, search};
 pub use lifecycle::{can_undo, complete, reopen, revert_completion, soft_delete, undo_last};
+#[allow(unused_imports)] // Используется в bulk.rs (0025, пункт 2.4).
+pub(crate) use lifecycle::{
+    complete_with_event, ensure_can_modify, restore_from_snapshot, soft_delete_with_event,
+};
 pub use read::{all_for_export, calendar_items, get, is_deleted, list_by_list, snapshot};
 pub use stats::{
     MenuCounts, list_open_mine_tasks, menu_counts, menu_counts_with_timezone, open_counts_by_list,
     open_event_counts_by_list, open_mine_tasks, overdue_tasks,
 };
 pub use write::{create, reschedule_occurrence, update};
+#[allow(unused_imports)] // Используется в bulk.rs (0025, пункт 2.4).
+pub(crate) use write::{reschedule_occurrence_with_event, update_with_event};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde_json::json;

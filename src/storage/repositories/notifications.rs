@@ -339,6 +339,8 @@ pub struct BatchDelivery {
     pub item_id: Option<Uuid>,
     /// Тип уведомления.
     pub kind: NotificationKind,
+    /// Отложено тихими часами (не групповой snooze и не массовое назначение).
+    pub deferred: bool,
     /// Версия задачи на момент выпуска.
     pub batch_version: Option<i32>,
     /// Итог действия над блоком.
@@ -381,7 +383,7 @@ pub async fn batch_deliveries(
     batch_id: Uuid,
 ) -> Result<Vec<BatchDelivery>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT d.id, d.item_id, d.kind AS kind, d.batch_version,
+        "SELECT d.id, d.item_id, d.kind AS kind, d.deferred, d.batch_version,
                 d.batch_state, d.batch_snoozed_until, d.scheduled_at,
                 EXISTS (SELECT 1
                         FROM notification_deliveries s
@@ -446,6 +448,8 @@ pub struct AssignmentNotice<'a> {
     pub assignee: Option<Uuid>,
     /// Событие изменения; его id уникален для каждого назначения.
     pub event_id: Uuid,
+    /// Собирать в сводное сообщение (массовое назначение или его отмена).
+    pub batched: bool,
 }
 
 /// Поставить уведомление о назначении в текущей транзакции.
@@ -494,7 +498,9 @@ pub async fn notify_assignment(
         replaces_message_id: None,
         scheduled_at: now,
     };
-    Ok(insert(conn, &delivery, now).await?)
+    Ok(insert_with_flags(conn, &delivery, notice.batched, now)
+        .await?
+        .0)
 }
 
 /// Отметить сообщение уведомления окончательно убранным из чата.

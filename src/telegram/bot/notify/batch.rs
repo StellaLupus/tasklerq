@@ -81,6 +81,36 @@ pub struct BatchEntry {
     pub is_event: bool,
 }
 
+/// Заголовок сводного сообщения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchHeading {
+    /// Обычное сводное сообщение после тихих часов (или групповой snooze / смешанный батч).
+    QuietHours,
+    /// Сводное сообщение о массовом назначении (`!any_deferred && all_assignment`).
+    Assigned,
+}
+
+impl BatchHeading {
+    /// Определить заголовок по парам `(deferred, kind)` всех доставок батча.
+    ///
+    /// `Assigned` выбирается строго когда есть хотя бы одна доставка, ни одна не
+    /// отложена тихими часами (`!deferred`) и все имеют вид `Assignment`.
+    pub fn of(items: impl IntoIterator<Item = (bool, NotificationKind)>) -> Self {
+        let mut count = 0usize;
+        for (deferred, kind) in items {
+            count += 1;
+            if deferred || kind != NotificationKind::Assignment {
+                return Self::QuietHours;
+            }
+        }
+        if count > 0 {
+            Self::Assigned
+        } else {
+            Self::QuietHours
+        }
+    }
+}
+
 /// Применимые ко всему сообщению общие действия.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BatchActions {
@@ -113,6 +143,7 @@ impl BatchActions {
 /// `entries` — уже выбранная страница; `total` — число блоков во всём
 /// сообщении. Блоки разделены [`crate::telegram::rich::View::rule`], под каждым
 /// стоят его кнопки. Внизу — пагинация и общие действия.
+#[allow(clippy::too_many_arguments)]
 pub fn batch_ui(
     batch_id: Uuid,
     page: usize,
@@ -120,14 +151,19 @@ pub fn batch_ui(
     total: usize,
     summary: Option<(i32, i32)>,
     actions: BatchActions,
+    heading: BatchHeading,
     tz: Tz,
 ) -> Ui {
     let pages = page_count(total);
     let count = i64::try_from(total).unwrap_or(i64::MAX);
-    let mut ui = Ui::new().heading(format!(
-        "🌙 Пока были тихие часы — {count} {}",
-        ru::plural(count, "уведомление", "уведомления", "уведомлений")
-    ));
+    let title = match heading {
+        BatchHeading::QuietHours => format!(
+            "🌙 Пока были тихие часы — {count} {}",
+            ru::plural(count, "уведомление", "уведомления", "уведомлений")
+        ),
+        BatchHeading::Assigned => format!("👤 Назначено: {}", ru::tasks(count)),
+    };
+    let mut ui = Ui::new().heading(title);
     if let Some((completed, changed)) = summary {
         ui = ui.text(format!("Выполнено {completed} · {changed} уже изменились"));
     }
@@ -238,7 +274,7 @@ pub fn batch_ui(
             Action::BatchCompleteAll { batch_id },
         ));
     }
-    if actions.snooze_all {
+    if actions.snooze_all && heading != BatchHeading::Assigned {
         common.push(button(
             "😴 Отложить все на час",
             Action::BatchSnoozeAll { batch_id },
@@ -714,7 +750,11 @@ async fn render_batch(ctx: &mut Ctx<'_>, message_id: i64, batch_id: Uuid) -> Res
         (Some(completed), Some(changed)) => Some((completed, changed)),
         _ => None,
     };
-    let actions = BatchActions::of(&entries);
+    let heading = BatchHeading::of(rows.iter().map(|row| (row.deferred, row.kind)));
+    let mut actions = BatchActions::of(&entries);
+    if heading == BatchHeading::Assigned {
+        actions.snooze_all = false;
+    }
     let ui = batch_ui(
         batch_id,
         page,
@@ -722,6 +762,7 @@ async fn render_batch(ctx: &mut Ctx<'_>, message_id: i64, batch_id: Uuid) -> Res
         total,
         summary,
         actions,
+        heading,
         ctx.tz,
     );
     edit_notice(ctx, message_id, &ui).await
@@ -813,6 +854,10 @@ mod tests {
     }
 
     fn batch(entries: &[BatchEntry]) -> Ui {
+        batch_with_heading(entries, BatchHeading::QuietHours)
+    }
+
+    fn batch_with_heading(entries: &[BatchEntry], heading: BatchHeading) -> Ui {
         let tz: Tz = "Europe/Moscow".parse().expect("tz");
         batch_ui(
             Uuid::now_v7(),
@@ -821,8 +866,19 @@ mod tests {
             entries.len(),
             None,
             BatchActions::of(entries),
+            heading,
             tz,
         )
+    }
+
+    fn heading_text(ui: &Ui) -> &str {
+        ui.blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Heading(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("heading block")
     }
 
     #[test]
@@ -849,5 +905,69 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(row_labels(rows[0]), ["🗑 Убрать"]);
         assert!(matches!(rows[0][0].action, Action::NoticeClose));
+    }
+
+    #[test]
+    fn batch_assigned_heading_omits_snooze_all_and_formats_count_once() {
+        let mut first = entry(BatchEntryState::Open);
+        first.kind = NotificationKind::Assignment;
+        let mut second = entry(BatchEntryState::Open);
+        second.kind = NotificationKind::Assignment;
+        let entries = [first, second];
+
+        let ui = batch_with_heading(&entries, BatchHeading::Assigned);
+
+        assert_eq!(heading_text(&ui), "👤 Назначено: 2 задачи");
+        let rows = button_rows(&ui);
+        let common = rows.last().expect("common row");
+        assert_eq!(row_labels(common), ["✓ Выполнить все", "🗑 Убрать"]);
+    }
+
+    #[test]
+    fn batch_quiet_hours_heading_keeps_title_and_snooze_all() {
+        let entries = [entry(BatchEntryState::Open), entry(BatchEntryState::Open)];
+
+        let ui = batch_with_heading(&entries, BatchHeading::QuietHours);
+
+        assert_eq!(heading_text(&ui), "🌙 Пока были тихие часы — 2 уведомления");
+        let rows = button_rows(&ui);
+        let common = rows.last().expect("common row");
+        assert_eq!(
+            row_labels(common),
+            ["✓ Выполнить все", "😴 Отложить все на час", "🗑 Убрать"]
+        );
+    }
+
+    #[test]
+    fn batch_heading_selects_assigned_strictly_when_not_deferred_and_all_assignment() {
+        assert_eq!(
+            BatchHeading::of([
+                (false, NotificationKind::Assignment),
+                (false, NotificationKind::Assignment),
+            ]),
+            BatchHeading::Assigned
+        );
+        assert_eq!(
+            BatchHeading::of([
+                (true, NotificationKind::Assignment),
+                (false, NotificationKind::Assignment),
+            ]),
+            BatchHeading::QuietHours
+        );
+        assert_eq!(
+            BatchHeading::of([
+                (false, NotificationKind::Snooze),
+                (false, NotificationKind::Snooze),
+            ]),
+            BatchHeading::QuietHours
+        );
+        assert_eq!(
+            BatchHeading::of([
+                (false, NotificationKind::Assignment),
+                (false, NotificationKind::Reminder),
+            ]),
+            BatchHeading::QuietHours
+        );
+        assert_eq!(BatchHeading::of([]), BatchHeading::QuietHours);
     }
 }

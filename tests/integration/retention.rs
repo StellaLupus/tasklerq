@@ -1480,3 +1480,44 @@ async fn retention_keeps_audit_events_for_the_configured_minimum() {
     .expect("labels");
     assert_eq!(labels, vec!["kept".to_owned()]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_purges_old_bulk_operations_with_drafts_cutoff() {
+    let db = support::isolated_db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+    let old_id = Uuid::now_v7();
+    let recent_id = Uuid::now_v7();
+
+    for (id, created_at) in [
+        (old_id, now - Duration::days(8)),
+        (recent_id, now - Duration::days(1)),
+    ] {
+        sqlx::query(
+            "INSERT INTO bulk_operations (
+                 id, household_id, actor_user_id, actor_type, operation, entries, created_at
+             )
+             VALUES ($1, $2, $3, 'user', 'complete', '[]'::jsonb, $4)",
+        )
+        .bind(id)
+        .bind(household.household_id)
+        .bind(household.owner_id)
+        .bind(created_at)
+        .execute(&db.pool)
+        .await
+        .expect("bulk operation");
+    }
+
+    let stats = retention::run(&db.pool, &config(), now)
+        .await
+        .expect("retention");
+
+    assert_eq!(stats.purged_bulk_operations, 1);
+    let remaining: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM bulk_operations WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_all(&db.pool)
+            .await
+            .expect("remaining bulk operations");
+    assert_eq!(remaining, vec![recent_id]);
+}

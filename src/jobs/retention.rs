@@ -57,6 +57,8 @@ pub struct RetentionStats {
     pub purged_drafts: u64,
     /// Удалённые резервы ключей идемпотентности capture.
     pub purged_capture_requests: u64,
+    /// Удалённые записи истории массовых операций.
+    pub purged_bulk_operations: u64,
     /// Удалённые события аудита.
     pub purged_audit_events: u64,
     /// Удалённые приглашения: использованные, отозванные и истёкшие.
@@ -201,6 +203,13 @@ async fn run_in_tx(
     )
     .await?;
 
+    let purged_bulk_operations = delete_before(
+        &mut *conn,
+        "DELETE FROM bulk_operations WHERE created_at < $1",
+        drafts_cutoff,
+    )
+    .await?;
+
     let purged_audit_events = delete_before(
         &mut *conn,
         "DELETE FROM audit_events WHERE created_at < $1",
@@ -335,6 +344,7 @@ async fn run_in_tx(
         purged_events,
         purged_drafts,
         purged_capture_requests,
+        purged_bulk_operations,
         purged_audit_events,
         purged_invites,
         purged_updates,
@@ -438,6 +448,7 @@ async fn execute_once(
             purged_events = stats.purged_events,
             purged_drafts = stats.purged_drafts,
             purged_capture_requests = stats.purged_capture_requests,
+            purged_bulk_operations = stats.purged_bulk_operations,
             purged_audit_events = stats.purged_audit_events,
             purged_invites = stats.purged_invites,
             purged_updates = stats.purged_updates,

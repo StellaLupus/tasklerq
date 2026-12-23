@@ -3868,6 +3868,7 @@ async fn action_labels_do_not_say_gotovo() {
         entries.len(),
         None,
         actions,
+        notify::BatchHeading::QuietHours,
         tz,
     );
     {
