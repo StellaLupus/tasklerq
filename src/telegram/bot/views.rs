@@ -406,6 +406,7 @@ pub async fn open_filter(
         tags_page: 0,
         lists_page: 0,
         error: None,
+        filter_dirty: false,
     };
     put_builder(ctx, &builder).await?;
     ctx.present(Screen::Form).await
@@ -439,7 +440,13 @@ pub async fn builder_view(ctx: &mut Ctx<'_>, builder: &FilterBuilder) -> Result<
                     .map(|user| (user.id, user.display_name))
                     .collect();
 
-            ui = ui.text(filter_summary(&builder.spec, &list_names, &member_names));
+            ui = ui.text(filter_summary(
+                &builder.spec,
+                &list_names,
+                &member_names,
+                ctx.tz,
+                ctx.now,
+            ));
 
             ui = ui
                 .row(vec![
@@ -685,6 +692,12 @@ pub async fn builder_view(ctx: &mut Ctx<'_>, builder: &FilterBuilder) -> Result<
         }
         FilterStep::Due => {
             let mut ui = Ui::new().heading("Срок");
+            if builder.spec.due.is_none()
+                && let Some(range) =
+                    format_due_range(builder.spec.due_from, builder.spec.due_to, ctx.tz, ctx.now)
+            {
+                ui = ui.text(format!("Текущий диапазон: {range}"));
+            }
             let due_btn = |preset: DuePreset| {
                 let mark = if builder.spec.due == Some(preset) {
                     "● "
@@ -823,10 +836,28 @@ fn builder_pager(ui: Ui, page: usize, pages: usize, make: impl Fn(u32) -> Filter
         .row(row)
 }
 
+fn format_due_range(
+    due_from: Option<DateTime<Utc>>,
+    due_to: Option<DateTime<Utc>>,
+    tz: Tz,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let from = due_from.and_then(|dt| ru::due_label(Some(dt), None, tz, now));
+    let to = due_to.and_then(|dt| ru::due_label(Some(dt), None, tz, now));
+    match (from, to) {
+        (Some(from), Some(to)) => Some(format!("с {from} до {to}")),
+        (Some(from), None) => Some(format!("с {from}")),
+        (None, Some(to)) => Some(format!("до {to}")),
+        (None, None) => None,
+    }
+}
+
 fn filter_summary(
     spec: &FilterSpec,
     list_names: &HashMap<Uuid, String>,
     member_names: &HashMap<Uuid, String>,
+    tz: Tz,
+    now: DateTime<Utc>,
 ) -> String {
     let mut parts = Vec::new();
     if let Some(q) = &spec.q {
@@ -865,11 +896,29 @@ fn filter_summary(
     }
     if let Some(due) = spec.due {
         parts.push(format!("Срок: {}", ru::due_preset_label(due)));
+    } else if let Some(range) = format_due_range(spec.due_from, spec.due_to, tz, now) {
+        parts.push(format!("Срок: {range}"));
     }
     if spec.sort != SearchSort::Default {
         parts.push(format!("Сортировка: {}", ru::search_sort_label(spec.sort)));
     }
     parts.join("\n")
+}
+
+async fn visible_list_kind(
+    conn: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    list_id: Uuid,
+) -> Result<Option<ListKind>, Fail> {
+    match lists::get_visible(conn, household_id, list_id).await {
+        Ok(list) => Ok(Some(list.kind)),
+        Err(DomainError::NotFound) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn rename_filter_payload(builder: &FilterBuilder) -> Option<FilterSpec> {
+    builder.filter_dirty.then(|| builder.spec.clone())
 }
 
 /// Обработать действие внутри конструктора фильтров.
@@ -894,6 +943,7 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::SetStatus(status) => {
             builder.spec.status = status;
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -901,13 +951,11 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::SetListKind(kind) => {
             let selected_list_kind = match builder.spec.list_id {
-                Some(list_id) => lists::get_visible(&mut *ctx.conn, household_id, list_id)
-                    .await
-                    .ok()
-                    .map(|list| list.kind),
+                Some(list_id) => visible_list_kind(&mut *ctx.conn, household_id, list_id).await?,
                 None => None,
             };
             apply_list_kind(&mut builder.spec, kind, selected_list_kind);
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -915,14 +963,11 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::SetList(list_id) => {
             let resolved_kind = match list_id {
-                Some(id) => match lists::get_visible(&mut *ctx.conn, household_id, id).await {
-                    Ok(list) => Some(list.kind),
-                    Err(DomainError::NotFound) => None,
-                    Err(error) => return Err(error.into()),
-                },
+                Some(id) => visible_list_kind(&mut *ctx.conn, household_id, id).await?,
                 None => None,
             };
             apply_list(&mut builder.spec, list_id, resolved_kind);
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -930,13 +975,11 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::SetAssignee(assignee) => {
             let selected_list_kind = match builder.spec.list_id {
-                Some(list_id) => lists::get_visible(&mut *ctx.conn, household_id, list_id)
-                    .await
-                    .ok()
-                    .map(|list| list.kind),
+                Some(list_id) => visible_list_kind(&mut *ctx.conn, household_id, list_id).await?,
                 None => None,
             };
             apply_assignee(&mut builder.spec, assignee, selected_list_kind);
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -944,6 +987,7 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::TogglePriority(priority) => {
             toggle_priority(&mut builder.spec.priorities, priority);
+            builder.filter_dirty = true;
             builder.error = None;
             put_builder(ctx, &builder).await?;
             ctx.present(Screen::Form).await
@@ -952,6 +996,7 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
             if let Err(message) = toggle_tag(&mut builder.spec.tags, &tag) {
                 builder.error = Some(message);
             } else {
+                builder.filter_dirty = true;
                 builder.error = None;
             }
             put_builder(ctx, &builder).await?;
@@ -971,6 +1016,7 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::SetDue(due) => {
             apply_due(&mut builder.spec, due);
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -978,6 +1024,7 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::SetSort(sort) => {
             builder.spec.sort = sort;
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -985,6 +1032,7 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::ClearQuery => {
             builder.spec.q = None;
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -992,6 +1040,7 @@ pub async fn on_filter_action(ctx: &mut Ctx<'_>, act: FilterAct) -> Result<(), F
         }
         FilterAct::Reset => {
             builder.spec = FilterSpec::default();
+            builder.filter_dirty = true;
             builder.error = None;
             put_builder(ctx, &builder).await?;
             ctx.present(Screen::Form).await
@@ -1109,6 +1158,7 @@ pub async fn builder_on_text(
                 return ctx.present(Screen::Form).await;
             }
             builder.spec.q = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            builder.filter_dirty = true;
             builder.step = FilterStep::Hub;
             builder.error = None;
             put_builder(ctx, &builder).await?;
@@ -1118,25 +1168,10 @@ pub async fn builder_on_text(
             let household_id = ctx.household()?.id;
             let user_id = ctx.user()?.id;
             if let Some(view_id) = builder.editing_view_id {
-                let existing = match saved_views::get_visible(
-                    &mut *ctx.conn,
-                    household_id,
-                    view_id,
-                    Some(user_id),
-                )
-                .await
-                {
-                    Ok(view) => view,
-                    Err(DomainError::NotFound) => {
-                        clear_builder(ctx).await?;
-                        ctx.toast("Вид не найден");
-                        return ctx.present(Screen::Views { page: 0 }).await;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                // Если фильтр не менялся, не перевалидируем его — так можно
-                // переименовать вид с устаревшей ссылкой.
-                let next_filter = (builder.spec != existing.filter).then(|| builder.spec.clone());
+                // Если фильтр в конструкторе не менялся, не передаём `filter`,
+                // чтобы не перезатереть конкурентную правку другим участником
+                // и не перевалидировать устаревшую ссылку при переименовании.
+                let next_filter = rename_filter_payload(&builder);
                 match saved_views::update(
                     &mut *ctx.conn,
                     household_id,
@@ -1404,5 +1439,77 @@ mod tests {
         assert!(toggle_tag(&mut tags, "overflow").is_err());
         assert!(toggle_tag(&mut tags, "t0").is_ok());
         assert_eq!(tags.len(), MAX_TAGS - 1);
+    }
+
+    #[test]
+    fn filter_summary_displays_explicit_due_range() {
+        let tz: Tz = "Europe/Moscow".parse().expect("tz");
+        let now = Utc.with_ymd_and_hms(2026, 12, 10, 9, 0, 0).unwrap();
+        let from = Utc.with_ymd_and_hms(2026, 12, 10, 7, 0, 0).unwrap(); // 10:00 MSK today
+        let to = Utc.with_ymd_and_hms(2026, 12, 11, 15, 0, 0).unwrap(); // 18:00 MSK tomorrow
+        let empty_lists = HashMap::new();
+        let empty_members = HashMap::new();
+
+        let both = FilterSpec {
+            due_from: Some(from),
+            due_to: Some(to),
+            ..FilterSpec::default()
+        };
+        let summary_both = filter_summary(&both, &empty_lists, &empty_members, tz, now);
+        assert!(
+            summary_both.contains("Срок: с сегодня, 10:00 до завтра, 18:00"),
+            "unexpected summary: {summary_both}"
+        );
+
+        let from_only = FilterSpec {
+            due_from: Some(from),
+            ..FilterSpec::default()
+        };
+        let summary_from = filter_summary(&from_only, &empty_lists, &empty_members, tz, now);
+        assert!(
+            summary_from.contains("Срок: с сегодня, 10:00"),
+            "unexpected summary: {summary_from}"
+        );
+        assert!(!summary_from.contains(" до "));
+
+        let to_only = FilterSpec {
+            due_to: Some(to),
+            ..FilterSpec::default()
+        };
+        let summary_to = filter_summary(&to_only, &empty_lists, &empty_members, tz, now);
+        assert!(
+            summary_to.contains("Срок: до завтра, 18:00"),
+            "unexpected summary: {summary_to}"
+        );
+    }
+
+    #[test]
+    fn rename_filter_payload_respects_filter_dirty() {
+        let spec = FilterSpec {
+            q: Some("молоко".to_owned()),
+            ..FilterSpec::default()
+        };
+        let mut builder = FilterBuilder {
+            spec: spec.clone(),
+            step: FilterStep::SaveName,
+            back: Screen::Menu,
+            editing_view_id: Some(Uuid::now_v7()),
+            save_scope: None,
+            tags_page: 0,
+            lists_page: 0,
+            error: None,
+            filter_dirty: false,
+        };
+        assert_eq!(rename_filter_payload(&builder), None);
+
+        builder.filter_dirty = true;
+        assert_eq!(rename_filter_payload(&builder), Some(spec));
+
+        // Legacy JSON without `filter_dirty` defaults to `false`.
+        let mut raw = serde_json::to_value(&builder).expect("serialize");
+        raw.as_object_mut().unwrap().remove("filter_dirty");
+        let legacy: FilterBuilder = serde_json::from_value(raw).expect("deserialize");
+        assert!(!legacy.filter_dirty);
+        assert_eq!(rename_filter_payload(&legacy), None);
     }
 }

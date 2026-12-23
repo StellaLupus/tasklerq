@@ -952,6 +952,10 @@ pub struct FilterBuilder {
     /// Последняя ошибка ввода или сохранения.
     #[serde(default)]
     pub error: Option<String>,
+    /// Фильтр был изменён в конструкторе (отличает правку фильтра от
+    /// переименования существующего вида без перезаписи `filter_json`).
+    #[serde(default)]
+    pub filter_dirty: bool,
 }
 
 /// Действие кнопки внутри конструктора фильтров.
@@ -2926,6 +2930,7 @@ mod tests {
             tags_page: 1,
             lists_page: 2,
             error: Some("ошибка".to_owned()),
+            filter_dirty: true,
         }));
         let form_rt: Form =
             serde_json::from_value(serde_json::to_value(&form).expect("serialize form"))

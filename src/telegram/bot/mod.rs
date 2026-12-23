@@ -840,10 +840,12 @@ async fn on_text(ctx: &mut Ctx<'_>, text: &str) -> Result<(), Fail> {
     let route = routing::route(ctx, &screen).await?;
     match route {
         routing::TextRoute::Search => forms::search(ctx, text, screen).await,
-        // Формы уже нет: экран редактора остался от истёкшей правки.
-        routing::TextRoute::EditorBlocked | routing::TextRoute::EditorField => {
-            forms::expired(ctx).await
-        }
+        // Формы уже нет: экран редактора или конструктора остался от истёкшей правки.
+        routing::TextRoute::EditorBlocked
+        | routing::TextRoute::EditorField
+        | routing::TextRoute::FilterQuery
+        | routing::TextRoute::FilterSaveName
+        | routing::TextRoute::FilterBlocked => forms::expired(ctx).await,
         routing::TextRoute::TaskList { list_id, .. } => parse_text(ctx, text, Some(list_id)).await,
         routing::TextRoute::ShoppingList {
             list_id,
