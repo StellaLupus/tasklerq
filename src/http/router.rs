@@ -1,7 +1,10 @@
 //! Сборка HTTP-роутера.
 
+use std::sync::Arc;
+
 use axum::Router;
 use axum::routing::{get, post};
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use super::api;
@@ -40,6 +43,8 @@ pub struct AppState {
     /// Ключи шифрования для проверки сохранённых секретов в `/health/ready`.
     /// По умолчанию ключей нет: тестовая сборка не читает чужие секреты.
     pub secret_cipher: SecretCipher,
+    /// Источник текущего времени (по умолчанию `Utc::now`; подменяется в тестах).
+    pub clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
 impl AppState {
@@ -58,7 +63,19 @@ impl AppState {
             capture: None,
             llm_slots: std::sync::Arc::new(LlmSlotHealth::new(LlmHandle::empty())),
             secret_cipher: SecretCipher::new(None, None),
+            clock: Arc::new(Utc::now),
         }
+    }
+
+    /// Задать источник текущего времени для детерминированных HTTP-тестов.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Текущее время согласно настроенному источнику `clock`.
+    pub fn now(&self) -> DateTime<Utc> {
+        (self.clock)()
     }
 
     /// Включить `POST /api/v1/capture`.

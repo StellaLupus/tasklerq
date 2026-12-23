@@ -10,11 +10,14 @@ pub mod items;
 pub mod lists;
 pub mod search;
 pub mod snapshot;
+pub mod views;
 
+use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request};
+use axum::extract::rejection::{BytesRejection, JsonRejection};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, patch, post};
 use chrono::Utc;
@@ -25,7 +28,7 @@ use uuid::Uuid;
 
 use crate::auth::tokens::AuthContext;
 use crate::domain::error::DomainError;
-use crate::domain::models::{Actor, ActorType, ItemSource, UserRole};
+use crate::domain::models::{Actor, ActorType, ItemSource, User, UserRole};
 use crate::storage::repositories::users;
 
 use super::error::ApiError;
@@ -46,6 +49,12 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/items/{id}/reopen", post(items::reopen))
         .route("/items/{id}/undo", post(items::undo))
         .route("/search", get(search::search))
+        .route("/views", get(views::list).post(views::create))
+        .route(
+            "/views/{id}",
+            get(views::get).patch(views::update).delete(views::delete),
+        )
+        .route("/views/{id}/items", get(views::items))
         .route("/calendar", get(calendar::calendar))
         .route("/snapshot", get(snapshot::snapshot));
     // Выключенный capture выглядит как отсутствующий маршрут: 404 в общем
@@ -130,6 +139,26 @@ pub async fn commit(transaction: Transaction<'static, Postgres>) -> Result<(), A
     transaction.commit().await.map_err(database_error)
 }
 
+/// Проверить, что `user_id` — активный участник текущего household, и вернуть
+/// его профиль.
+///
+/// Несуществующий, удалённый или чужой участник дают одинаковый `422`, не
+/// раскрывая существование пользователя в другом household.
+pub async fn ensure_active_member_user(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    user_id: Uuid,
+    field: &str,
+) -> Result<User, ApiError> {
+    match users::get(conn, household_id, user_id).await {
+        Ok(user) => Ok(user),
+        Err(DomainError::NotFound) => Err(ApiError::validation(format!(
+            "{field} is not an active household member"
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Проверить, что `user_id` — активный участник текущего household.
 ///
 /// Несуществующий, удалённый или чужой участник дают одинаковый `422`, не
@@ -140,12 +169,54 @@ pub async fn ensure_active_member(
     user_id: Uuid,
     field: &str,
 ) -> Result<Uuid, ApiError> {
-    match users::get(conn, household_id, user_id).await {
-        Ok(_) => Ok(user_id),
-        Err(DomainError::NotFound) => Err(ApiError::validation(format!(
-            "{field} is not an active household member"
-        ))),
-        Err(error) => Err(error.into()),
+    ensure_active_member_user(conn, household_id, user_id, field)
+        .await
+        .map(|_| user_id)
+}
+
+/// Авторизация операций записи (`ha:write`): токен и scope проверяются до
+/// разбора тела (`ApiJson`).
+pub struct WriteAuth(pub AuthContext);
+
+impl FromRequestParts<AppState> for WriteAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth =
+            <AuthContext as FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
+        require_write(state, &auth).await?;
+        Ok(Self(auth))
+    }
+}
+
+/// JSON-тело с ошибкой в общем конверте API.
+pub struct ApiJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Json::<T>::from_request(request, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(json_error)
+    }
+}
+
+fn json_error(rejection: JsonRejection) -> ApiError {
+    match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::payload_too_large("Request body is too large"),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            ApiError::unsupported_media_type("Content-Type must be application/json")
+        }
+        _ => ApiError::validation("Invalid request body"),
     }
 }
 
