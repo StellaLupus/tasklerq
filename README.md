@@ -9,10 +9,11 @@ Tasklerq — self-hosted сервис на Rust, который объединя
 Assistant. Бот при этом не обязателен: задачи можно создавать автоматизацией
 или прямым HTTP-запросом.
 
-> **Статус:** выпущен `v0.3.1` — консоль оператора, постоянная кнопка «Меню»,
+> **Статус:** выпущен `v0.3.2` — консоль оператора, постоянная кнопка «Меню»,
 > уборка уведомлений, общие задачи, сводка-чеклист, нативный LLM API для HA
-> Assist (`tasklerq-ha` `0.3.0`) и доработки UX/надёжности (см.
-> [`CHANGELOG.md`](CHANGELOG.md)).
+> Assist (`tasklerq-ha` `0.3.0`) и расширения REST API v1 для голосового
+> оркестратора `brain` (`author_user_id`/`actor_user_id`, `mine_for`,
+> `assignee_user_id`; см. [`CHANGELOG.md`](CHANGELOG.md)).
 > План MVP и его выполнение — в архиве
 > [`openspec/changes/archive/2026-11-03-0001-foundation/tasks.md`](openspec/changes/archive/2026-11-03-0001-foundation/tasks.md).
 

@@ -218,6 +218,15 @@ Telegram; конфликт версий обрабатывается; голос
   «Показать ещё» в сводке «только мои» → `Screen::Mine`, первичная автовыдача
   носителя клавиатуры старым чатам.
 
+#### v0.3.2 — REST API v1 для `brain` (выпущен 2026-12-23)
+
+- Атрибуция говорящего и персональные выборки (`0023-brain-api-v1`):
+  `author_user_id` в `POST /api/v1/capture` и `POST /api/v1/captures/undo-last`,
+  `actor_user_id`/`source` на всех шести мутациях `/items/*` через
+  `OptionalApiJson`, `mine_for` в `GET /api/v1/search` и `GET /api/v1/calendar`,
+  `assignee_user_id` в `CaptureItem` и `CalendarEvent` — без миграций БД и с
+  полной обратной совместимостью с `tasklerq-ha` `0.3.0`.
+
 ### v0.4 — Удобство (остаток)
 
 - Импорт JSON. Выгрузка household в JSON уже входит в `0015` — один формат для

@@ -60,7 +60,7 @@
 | Home Assistant | `2026.10.4`, host network, HACS; интеграция установлена | Ничего; обновления по [`home-assistant.md`](home-assistant.md). |
 | LLM | Слоты LLM (OpenAI-совместимый API) настраиваются в env Tasklerq: основной и при необходимости резервный; AI Task в Home Assistant для разбора больше не используется | Задать `LLM_PRIMARY_*` и `LLM_FALLBACK_*` по разделу 6. |
 | Telegram | Бот `@tasklerq_example_bot`, webhook зарегистрирован | Ничего; токен и секрет в `.env`. |
-| Tasklerq | Контейнер `tasklerq`, образ `stellalupus/tasklerq:<тег>` (на 2026-12-23 — `0.3.1`), healthy | Обновления по разделу 12. |
+| Tasklerq | Контейнер `tasklerq`, образ `stellalupus/tasklerq:<тег>` (на 2026-12-23 — `0.3.2`), healthy | Обновления по разделу 12. |
 
 ## 3. DNS и TLS
 
@@ -480,7 +480,7 @@ chmod 600 .env
 ```yaml
 services:
   tasklerq:
-    image: stellalupus/tasklerq:0.3.1
+    image: stellalupus/tasklerq:0.3.2
     container_name: tasklerq
     restart: unless-stopped
     env_file: .env
@@ -519,7 +519,7 @@ networks:
 ```
 
 Образ берётся из Docker Hub; `build: .` в production-compose не нужен. Для
-версии используйте тег `0.3.1` (опубликован вместе с релизом `v0.3.1`),
+версии используйте тег `0.3.2` (опубликован вместе с релизом `v0.3.2`),
 `latest`, `sha-<короткий sha>` или `main`; для деплоя ветки PR —
 `pr-<номер>` — см. [«Публикация образа»](#публикация-образа).
 Теги публикует workflow
@@ -528,14 +528,14 @@ networks:
 | Триггер | Теги | Публикация |
 | --- | --- | --- |
 | push в `main` | `main`, `sha-<короткий sha>` | да |
-| push тега `v*` без пререлизного суффикса (например, `v0.3.1`) | `0.3.1`, `0.3`, `latest`, `sha-<короткий sha>` | да |
-| push тега `v*` с пререлизным суффиксом (например, `v0.3.1-rc1`) | только точная версия (`0.3.1-rc1`) и `sha-<короткий sha>` | да |
+| push тега `v*` без пререлизного суффикса (например, `v0.3.2`) | `0.3.2`, `0.3`, `latest`, `sha-<короткий sha>` | да |
+| push тега `v*` с пререлизным суффиксом (например, `v0.3.2-rc1`) | только точная версия (`0.3.2-rc1`) и `sha-<короткий sha>` | да |
 | `pull_request` из этого репозитория | `pr-<номер>`, `sha-<короткий sha головы PR>` | да |
 | `pull_request` из форка | — | нет, только сборка |
 | `workflow_dispatch` с любой ветки | `sha-<короткий sha>` | да |
 
-`latest` указывает на последний релиз. Теги версии (`0.3.1`, `0.3`)
-опубликованы для `v0.3.1`; для фиксации точного коммита используйте
+`latest` указывает на последний релиз. Теги версии (`0.3.2`, `0.3`)
+опубликованы для `v0.3.2`; для фиксации точного коммита используйте
 `sha-<короткий sha>`. Ручной запуск `workflow_dispatch` по тегу публикует
 только `sha-<короткий sha>`, без тегов версии.
 
@@ -666,19 +666,19 @@ Workflow `.github/workflows/docker.yml` собирает `linux/amd64` и пуб
 Выпуск релиза:
 
 ```bash
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.3.2
+git push origin v0.3.2
 ```
 
-После публикации в Docker Hub появятся теги `0.3.1`, `0.3`, `latest` и
-`sha-<короткий sha>`; в `image:` указывайте `stellalupus/tasklerq:0.3.1`, если
+После публикации в Docker Hub появятся теги `0.3.2`, `0.3`, `latest` и
+`sha-<короткий sha>`; в `image:` указывайте `stellalupus/tasklerq:0.3.2`, если
 нужна конкретная версия, или `:latest` для последнего релиза. Тег
 `sha-<короткий sha>` позволяет зафиксировать точный коммит релиза.
 
 `docker/metadata-action` дополнительно пишет OCI-label
 `org.opencontainers.image.revision` с полным SHA коммита, на котором собран
 образ (для PR — SHA головы PR). Label можно посмотреть командой
-`docker image inspect stellalupus/tasklerq:0.3.1 --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'`
+`docker image inspect stellalupus/tasklerq:0.3.2 --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'`
 и сверить с `git rev-parse HEAD` на коммите тега.
 
 Публикация PR-образа:
@@ -1548,11 +1548,29 @@ LLM API Home Assistant Assist (`0021`, парный релиз `tasklerq-ha` `0.
 игнорируются (не выбираются и не десериализуются); строки с
 `closed_reason = 'unassigned'` (миграция `0029`) прежний образ также не ломают.
 
+### Переход на v0.3.2
+
+С `0.3.1` добавляются расширения REST API v1 для голосового оркестратора
+`services/brain` (`0023-brain-api-v1`): опциональные `author_user_id` в
+`POST /api/v1/capture` и `POST /api/v1/captures/undo-last`, `actor_user_id` и
+`source` на всех шести мутациях `/items/*`, фильтр `mine_for` в
+`GET /api/v1/search` и `GET /api/v1/calendar`, `assignee_user_id` в
+`CaptureItem` и `CalendarEvent`. Новых миграций БД нет; полная обратная
+совместимость с `tasklerq-ha` `0.3.0`.
+
+1. Смените `image:` в `compose.yaml` на `stellalupus/tasklerq:0.3.2`, выполните
+   `pull` и `up -d` (шаг `migrate` можно пропустить — новых миграций после
+   `0029` нет).
+2. Проверьте, что `/health/ready` отвечает `200`, а поле `version` равно
+   `0.3.2`.
+
+Откат на `0.3.1` тегом возможен напрямую без каких-либо действий с БД.
+
 ### Развёртывание с нуля
 
-Развёртывание новой инсталляции на `v0.3.1` не отличается от общего порядка:
+Развёртывание новой инсталляции на `v0.3.2` не отличается от общего порядка:
 выполните разделы 1–9 по порядку. Отдельных шагов для релизного тега нет;
-в `image:` сразу указывайте `stellalupus/tasklerq:0.3.1`.
+в `image:` сразу указывайте `stellalupus/tasklerq:0.3.2`.
 
 ## 13. Мониторинг и логи
 

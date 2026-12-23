@@ -3,6 +3,74 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии —
 [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.2] — 2026-12-23
+
+Релиз «REST API v1 для голосового оркестратора `brain`»: атрибуция говорящего
+в голосовом capture и всех мутациях `/items/*`, персональный фильтр `mine_for`
+в поиске и календаре и `assignee_user_id` в ответах capture/календаря — без
+миграций БД и с полной обратной совместимостью с `tasklerq-ha` `0.3.0`.
+
+Выпуск: тег `v0.3.2`; образ `stellalupus/tasklerq:0.3.2` (также `0.3`, `latest`,
+`sha-<короткий sha>`). Обновление с `0.3.1` — `docs/deployment.md` §12
+(«Переход на v0.3.2»); новых миграций БД нет.
+
+### Добавлено
+
+- **Атрибуция автора в голосовом capture (0023).** `POST /api/v1/capture`
+  принимает опциональный `author_user_id` (активный участник household,
+  валидация выполняется после резервации `Idempotency-Key`, чтобы replay
+  сохранённых ответов продолжал работать после удаления участника; в
+  `request_hash` поле включается только при наличии). `author_user_id`
+  передаётся в контекст LLM, черновики, создаваемые элементы и события;
+  `POST /api/v1/captures/{id}/confirm` и `POST /api/v1/captures/{id}/undo`
+  наследуют актора из `draft.user_id` (`src/http/api/capture/`,
+  `src/http/api/captures.rs`).
+- **Персональная отмена последнего голосового capture (0023).**
+  `POST /api/v1/captures/undo-last` принимает опциональное JSON-тело
+  `{"author_user_id": "<uuid>"}` через строгий экстрактор `OptionalApiJson<T>`
+  и фильтрует последний применённый голосовой capture по автору
+  (`src/http/api/captures.rs`, `src/storage/repositories/drafts.rs`).
+- **Единообразная атрибуция мутаций `/items/*` (0023).** Все шесть мутаций
+  (`POST /api/v1/lists/{id}/items`, `PATCH /api/v1/items/{id}`,
+  `POST /api/v1/items/{id}/{complete,reopen,undo}`, `DELETE /api/v1/items/{id}`)
+  принимают опциональные `actor_user_id` и `source` (`home_assistant` |
+  `ha_voice` | `api`), сохраняя системный `actor_type` интеграции. Эндпоинты с
+  опциональным телом используют `OptionalApiJson<T>` с единым JSON-форматом
+  ошибок `413`/`415`/`422` (`src/http/api/mod.rs`, `src/http/api/dto.rs`,
+  `src/http/api/items.rs`).
+- **Персональный фильтр `mine_for` и `assignee_user_id` в ответах (0023).**
+  `GET /api/v1/search` и `GET /api/v1/calendar` поддерживают query-параметр
+  `mine_for=<user_id>` (открытые/календарные элементы участника + общие без
+  исполнителя; в `/search` несовместим с `assignee_user_id` → `422`).
+  `CaptureItem` (`#[serde(default)]` для совместимости с replay), `DraftItem` и
+  `CalendarEvent` (`/calendar`, `/snapshot`) возвращают `assignee_user_id`
+  (`src/http/api/search.rs`, `src/http/api/calendar.rs`,
+  `src/domain/calendar.rs`).
+
+### Изменено
+
+- **Документация REST API и roadmap (0023).** Обновлены `docs/ha-api.md`
+  (включая новый раздел `GET /api/v1/search` и все новые поля/параметры) и
+  `docs/roadmap.md`.
+
+### Известные ограничения
+
+- Откат с `0.3.2` на `0.3.1` тегом возможен без каких-либо действий с БД:
+  миграций схемы в `0.3.2` нет.
+- Импорт JSON, расширенные фильтры и сохранённые представления, массовые
+  операции, категории покупок и пороги напоминаний остаются в планах `v0.4` —
+  см. `docs/roadmap.md` §4.
+
+### Требования
+
+- PostgreSQL 18 (`docs/deployment.md` §4).
+- Home Assistant с интеграцией `tasklerq-ha` `0.2.0+` (для нативного LLM API
+  Assist — `tasklerq-ha` `0.3.0+`; полностью совместимо с `0.3.2`,
+  `docs/home-assistant.md`).
+- OpenAI-совместимый endpoint для основного слота LLM; резервный слот
+  необязателен (`docs/deployment.md` §6).
+- Образ `stellalupus/tasklerq:0.3.2`.
+
 ## [0.3.1] — 2026-12-23
 
 Релиз «Надёжность, UX бота и Home Assistant Assist»: закрытие технического долга
@@ -451,6 +519,7 @@ Telegram-интерфейс, журнал выполнений и поиск п�
   (`docs/home-assistant.md`).
 - Образ `stellalupus/tasklerq:0.1.0`.
 
+[0.3.2]: https://github.com/StellaLupus/tasklerq/releases/tag/v0.3.2
 [0.3.1]: https://github.com/StellaLupus/tasklerq/releases/tag/v0.3.1
 [0.3.0]: https://github.com/StellaLupus/tasklerq/releases/tag/v0.3.0
 [0.2.0]: https://github.com/StellaLupus/tasklerq/releases/tag/v0.2.0
