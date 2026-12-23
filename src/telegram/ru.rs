@@ -3,6 +3,10 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 
+use crate::domain::models::ListKind;
+use crate::domain::search::{BuiltInPreset, DuePreset, SavedViewScope, SearchSort, StatusQuery};
+use crate::storage::repositories::saved_views::StaleViewRefs;
+
 /// Выбрать форму существительного для числа: «1 задача», «2 задачи», «5 задач».
 pub fn plural<'a>(n: i64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
     let n = n.unsigned_abs();
@@ -358,8 +362,101 @@ pub const MENU_HINT: &str = "Напишите задачу или покупку
 pub const MENU_HINT_NO_LLM: &str = "Напишите название задачи — открою редактор задачи.";
 /// Подсказка свободного текста на экране поиска и результатов.
 pub const SEARCH_HINT: &str = "Напишите запрос";
+/// Подсказка свободного текста на шаге ввода запроса в конструкторе фильтров.
+pub const FILTER_QUERY_HINT: &str = "Напишите запрос";
+/// Подсказка свободного текста на шаге ввода названия сохранённого вида.
+pub const FILTER_SAVE_NAME_HINT: &str = "Напишите название вида";
+/// Баннер, когда конструктор фильтров открыт, но шаг не ждёт текста.
+pub const FILTER_BLOCKED_BANNER: &str = "Сначала примените или отмените фильтр";
 /// Баннер, когда редактор открыт, но ни одно поле не ждёт текста.
 pub const EDITOR_DIRTY: &str = "Сначала сохраните или отмените правку.";
+
+/// Подпись кнопки встроенного пресета на экране «📌 Виды».
+pub const fn preset_button_label(preset: BuiltInPreset) -> &'static str {
+    match preset {
+        BuiltInPreset::Overdue => "⏰ Просроченные",
+        BuiltInPreset::UrgentHigh => "🔴 Срочные и важные",
+        BuiltInPreset::Unassigned => "👥 Общие",
+        BuiltInPreset::NoDue => "📅 Без срока",
+    }
+}
+
+/// Короткое название встроенного пресета для хлебных крошек.
+pub const fn preset_short_name(preset: BuiltInPreset) -> &'static str {
+    match preset {
+        BuiltInPreset::Overdue => "Просроченные",
+        BuiltInPreset::UrgentHigh => "Срочные и важные",
+        BuiltInPreset::Unassigned => "Общие",
+        BuiltInPreset::NoDue => "Без срока",
+    }
+}
+
+/// Подпись фильтра статуса.
+pub const fn status_query_label(status: StatusQuery) -> &'static str {
+    match status {
+        StatusQuery::Open => "Открытые",
+        StatusQuery::Done => "Выполненные",
+        StatusQuery::All => "Все",
+    }
+}
+
+/// Подпись типа списка в фильтре.
+pub const fn list_kind_label(kind: ListKind) -> &'static str {
+    match kind {
+        ListKind::Tasks => "Задачи",
+        ListKind::Shopping => "Покупки",
+        ListKind::Checklist => "Чек-листы",
+        ListKind::Events => "События",
+    }
+}
+
+/// Подпись пресета срока в фильтре.
+pub const fn due_preset_label(preset: DuePreset) -> &'static str {
+    match preset {
+        DuePreset::Overdue => "Просроченные",
+        DuePreset::Today => "На сегодня",
+        DuePreset::Tomorrow => "На завтра",
+        DuePreset::Next7Days => "На 7 дней",
+        DuePreset::NoDue => "Без срока",
+        DuePreset::HasDue => "Со сроком",
+    }
+}
+
+/// Подпись режима сортировки.
+pub const fn search_sort_label(sort: SearchSort) -> &'static str {
+    match sort {
+        SearchSort::Default => "По умолчанию",
+        SearchSort::DueAsc => "По сроку",
+        SearchSort::PriorityDesc => "По приоритету",
+        SearchSort::CreatedDesc => "Сначала новые",
+        SearchSort::UpdatedDesc => "По обновлению",
+    }
+}
+
+/// Подпись области видимости сохранённого вида.
+pub const fn saved_view_scope_label(scope: SavedViewScope) -> &'static str {
+    match scope {
+        SavedViewScope::Household => "Семейный",
+        SavedViewScope::Personal => "Личный",
+    }
+}
+
+/// Пояснение о неактуальных ссылках в сохранённом виде.
+pub const fn stale_view_refs_notice(refs: StaleViewRefs) -> Option<&'static str> {
+    match (refs.list_unavailable, refs.assignee_unavailable) {
+        (false, false) => None,
+        (true, true) => Some(
+            "⚠️ Фильтр ссылается на архивированный или удалённый список и на участника, \
+             которого больше нет в пространстве — выдача может быть пустой.",
+        ),
+        (true, false) => Some(
+            "⚠️ Фильтр ссылается на архивированный или удалённый список — выдача может быть пустой.",
+        ),
+        (false, true) => Some(
+            "⚠️ Фильтр ссылается на участника, которого больше нет в пространстве — выдача может быть пустой.",
+        ),
+    }
+}
 /// Подсказка свободного текста в списке: текст добавит позиции в этот список.
 pub fn list_hint(name: &str) -> String {
     format!("Напишите — добавлю в «{name}»")

@@ -2885,4 +2885,79 @@ mod tests {
             assert!(!step.expects_text(), "{step:?}");
         }
     }
+
+    #[test]
+    fn views_and_filter_types_round_trip_through_json() {
+        let user_id = Uuid::now_v7();
+        let view_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
+
+        let spec = FilterSpec {
+            q: Some("молоко".to_owned()),
+            status: StatusQuery::All,
+            list_kind: Some(ListKind::Tasks),
+            list_id: Some(list_id),
+            assignee: AssigneeFilter::User(user_id),
+            priorities: vec![ItemPriority::Urgent, ItemPriority::High],
+            tags: vec!["дом".to_owned()],
+            due: Some(DuePreset::Next7Days),
+            due_from: None,
+            due_to: None,
+            sort: SearchSort::PriorityDesc,
+        };
+
+        let results = Screen::Results {
+            query: "молоко".to_owned(),
+            status: StatusFilter::All,
+            page: 2,
+            filter: Some(Box::new(spec.clone())),
+        };
+        let results_rt: Screen =
+            serde_json::from_value(serde_json::to_value(&results).expect("serialize results"))
+                .expect("deserialize results");
+        assert_eq!(results_rt, results);
+
+        let form = Form::FilterBuilder(Box::new(FilterBuilder {
+            spec: spec.clone(),
+            step: FilterStep::SaveName,
+            back: results.clone(),
+            editing_view_id: Some(view_id),
+            save_scope: Some(SavedViewScope::Household),
+            tags_page: 1,
+            lists_page: 2,
+            error: Some("ошибка".to_owned()),
+        }));
+        let form_rt: Form =
+            serde_json::from_value(serde_json::to_value(&form).expect("serialize form"))
+                .expect("deserialize form");
+        assert_eq!(form_rt, form);
+
+        let filter_open = Action::FilterOpen {
+            filter: Box::new(spec),
+            back: Screen::Views { page: 1 },
+            editing_view_id: Some(view_id),
+            start_save: true,
+        };
+        let filter_open_rt: Action = serde_json::from_value(
+            serde_json::to_value(&filter_open).expect("serialize filter_open"),
+        )
+        .expect("deserialize filter_open");
+        assert_eq!(filter_open_rt, filter_open);
+
+        let filter_act = Action::Filter {
+            act: FilterAct::SetAssignee(AssigneeFilter::User(user_id)),
+        };
+        let filter_act_rt: Action = serde_json::from_value(
+            serde_json::to_value(&filter_act).expect("serialize filter_act"),
+        )
+        .expect("deserialize filter_act");
+        assert_eq!(filter_act_rt, filter_act);
+
+        let delete_do = Action::ViewDeleteDo { view_id };
+        let delete_do_rt: Action = serde_json::from_value(
+            serde_json::to_value(&delete_do).expect("serialize view_delete_do"),
+        )
+        .expect("deserialize view_delete_do");
+        assert_eq!(delete_do_rt, delete_do);
+    }
 }

@@ -1,6 +1,7 @@
 //! Экраны форм.
 
 use crate::domain::models::{ItemPriority, ListKind, MonthRule, RecurrenceFreq};
+use crate::domain::search::FilterSpec;
 use crate::domain::validation::{MAX_SUBTASKS, MAX_TAGS};
 use crate::storage::repositories::{tags, users};
 use crate::telegram::rich::{Button, button};
@@ -77,7 +78,18 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
             .heading("Введите срок")
             .text(ru::DUE_HINT)
             .row(vec![cancel_button()])),
-        Form::Search => Ok(Ui::new().heading("Что ищем?").row(vec![cancel_button()])),
+        Form::Search => Ok(Ui::new().heading("Что ищем?").row(vec![
+            button(
+                "🎛 Фильтры",
+                Action::FilterOpen {
+                    filter: Box::new(FilterSpec::default()),
+                    back: Screen::Menu,
+                    editing_view_id: None,
+                    start_save: false,
+                },
+            ),
+            cancel_button(),
+        ])),
         Form::FilterBuilder(builder) => {
             crate::telegram::bot::views::builder_view(ctx, &builder).await
         }
