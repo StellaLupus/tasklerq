@@ -99,6 +99,9 @@ pub struct CreateItemRequest {
     pub recurrence: Option<RecurrenceInput>,
     /// Источник; по умолчанию `api`.
     pub source: Option<ItemSource>,
+    /// Участник, от имени которого создаётся элемент.
+    #[serde(default)]
+    pub actor_user_id: Option<Uuid>,
 }
 
 /// Изменение элемента с обязательной версией.
@@ -106,17 +109,40 @@ pub struct CreateItemRequest {
 pub struct UpdateItemRequest {
     /// Ожидаемая версия.
     pub version: i32,
+    /// Участник, от имени которого выполняется изменение.
+    #[serde(default)]
+    pub actor_user_id: Option<Uuid>,
+    /// Источник действия (влияет только на `actor_type`, не меняет `items.source`).
+    #[serde(default)]
+    pub source: Option<ItemSource>,
     /// Остальные поля.
     #[serde(flatten)]
     pub patch: ItemPatch,
 }
 
-/// Необязательная версия для complete/reopen.
+/// Необязательная версия и атрибуция для complete/reopen.
 #[derive(Debug, Default, Deserialize)]
 pub struct VersionRequest {
     /// Ожидаемая версия.
     #[serde(default)]
     pub version: Option<i32>,
+    /// Участник, от имени которого выполняется действие.
+    #[serde(default)]
+    pub actor_user_id: Option<Uuid>,
+    /// Источник действия (влияет только на `actor_type`, не меняет `items.source`).
+    #[serde(default)]
+    pub source: Option<ItemSource>,
+}
+
+/// Необязательная атрибуция для undo/delete.
+#[derive(Debug, Default, Deserialize)]
+pub struct ActorRequest {
+    /// Участник, от имени которого выполняется действие.
+    #[serde(default)]
+    pub actor_user_id: Option<Uuid>,
+    /// Источник действия (влияет только на `actor_type`, не меняет `items.source`).
+    #[serde(default)]
+    pub source: Option<ItemSource>,
 }
 
 /// Ответ со списком элементов.

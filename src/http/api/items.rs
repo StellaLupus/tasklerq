@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use uuid::Uuid;
 
 use crate::auth::tokens::AuthContext;
-use crate::domain::models::{ItemSource, NewItem};
+use crate::domain::models::{Actor, ItemSource, NewItem};
 use crate::domain::recurrence::parse_timezone;
 use crate::domain::validation::validate_new_item;
 use crate::storage::repositories::{households, items, lists};
@@ -14,9 +14,28 @@ use crate::storage::repositories::{households, items, lists};
 use super::super::error::ApiError;
 use super::super::router::AppState;
 use super::dto::{
-    CreateItemRequest, ItemResponse, ItemsResponse, UpdateItemRequest, VersionRequest,
+    ActorRequest, CreateItemRequest, ItemResponse, ItemsResponse, UpdateItemRequest, VersionRequest,
 };
-use super::{commit, connection, integration_actor, require_read, require_write, transaction};
+use super::{
+    OptionalApiJson, commit, connection, ensure_active_member, integration_actor_for, require_read,
+    require_write, transaction,
+};
+
+async fn resolve_item_actor(
+    conn: &mut sqlx::PgConnection,
+    household_id: Uuid,
+    source: Option<ItemSource>,
+    actor_user_id: Option<Uuid>,
+) -> Result<Actor, ApiError> {
+    let user_id = match actor_user_id {
+        Some(uid) => Some(ensure_active_member(conn, household_id, uid, "actor_user_id").await?),
+        None => None,
+    };
+    Ok(integration_actor_for(
+        source.unwrap_or(ItemSource::Api),
+        user_id,
+    ))
+}
 
 /// Элементы списка.
 pub async fn list(
@@ -42,12 +61,19 @@ pub async fn create(
     require_write(&state, &auth).await?;
 
     let mut tx = transaction(&state).await?;
+    let source = request.source.unwrap_or(ItemSource::Api);
+    let actor = resolve_item_actor(
+        &mut tx,
+        auth.household_id,
+        Some(source),
+        request.actor_user_id,
+    )
+    .await?;
     let list = lists::get_visible(&mut tx, auth.household_id, list_id).await?;
     let household = households::get(&mut tx, auth.household_id).await?;
     let timezone = parse_timezone(&household.timezone)?;
     let today = chrono::Utc::now().with_timezone(&timezone).date_naive();
 
-    let source = request.source.unwrap_or(ItemSource::Api);
     let new_item = NewItem {
         list_id,
         title: request.title,
@@ -66,7 +92,6 @@ pub async fn create(
         recurrence: request.recurrence,
     };
     let validated = validate_new_item(list.kind, &household.timezone, new_item, today)?;
-    let actor = integration_actor(source);
 
     let item = items::create(
         &mut tx,
@@ -105,11 +130,18 @@ pub async fn update(
     require_write(&state, &auth).await?;
 
     let mut tx = transaction(&state).await?;
+    let actor = resolve_item_actor(
+        &mut tx,
+        auth.household_id,
+        request.source,
+        request.actor_user_id,
+    )
+    .await?;
     let household = households::get(&mut tx, auth.household_id).await?;
     let item = items::update(
         &mut tx,
         auth.household_id,
-        &auth.actor,
+        &actor,
         id,
         request.version,
         request.patch,
@@ -127,18 +159,15 @@ pub async fn delete(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(id): Path<Uuid>,
+    OptionalApiJson(body): OptionalApiJson<ActorRequest>,
 ) -> Result<StatusCode, ApiError> {
     require_write(&state, &auth).await?;
 
     let mut tx = transaction(&state).await?;
-    items::soft_delete(
-        &mut tx,
-        auth.household_id,
-        &auth.actor,
-        id,
-        chrono::Utc::now(),
-    )
-    .await?;
+    let body = body.unwrap_or_default();
+    let actor =
+        resolve_item_actor(&mut tx, auth.household_id, body.source, body.actor_user_id).await?;
+    items::soft_delete(&mut tx, auth.household_id, &actor, id, chrono::Utc::now()).await?;
     commit(tx).await?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -149,19 +178,21 @@ pub async fn complete(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(id): Path<Uuid>,
-    body: Option<Json<VersionRequest>>,
+    OptionalApiJson(body): OptionalApiJson<VersionRequest>,
 ) -> Result<Json<ItemResponse>, ApiError> {
     require_write(&state, &auth).await?;
 
     let mut tx = transaction(&state).await?;
+    let body = body.unwrap_or_default();
+    let actor =
+        resolve_item_actor(&mut tx, auth.household_id, body.source, body.actor_user_id).await?;
     let household = households::get(&mut tx, auth.household_id).await?;
-    let version = body.and_then(|Json(body)| body.version);
     let item = items::complete(
         &mut tx,
         auth.household_id,
-        &auth.actor,
+        &actor,
         id,
-        version,
+        body.version,
         &household.timezone,
         chrono::Utc::now(),
     )
@@ -176,18 +207,20 @@ pub async fn reopen(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(id): Path<Uuid>,
-    body: Option<Json<VersionRequest>>,
+    OptionalApiJson(body): OptionalApiJson<VersionRequest>,
 ) -> Result<Json<ItemResponse>, ApiError> {
     require_write(&state, &auth).await?;
 
     let mut tx = transaction(&state).await?;
-    let version = body.and_then(|Json(body)| body.version);
+    let body = body.unwrap_or_default();
+    let actor =
+        resolve_item_actor(&mut tx, auth.household_id, body.source, body.actor_user_id).await?;
     let item = items::reopen(
         &mut tx,
         auth.household_id,
-        &auth.actor,
+        &actor,
         id,
-        version,
+        body.version,
         chrono::Utc::now(),
     )
     .await?;
@@ -201,18 +234,15 @@ pub async fn undo(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(id): Path<Uuid>,
+    OptionalApiJson(body): OptionalApiJson<ActorRequest>,
 ) -> Result<Json<ItemResponse>, ApiError> {
     require_write(&state, &auth).await?;
 
     let mut tx = transaction(&state).await?;
-    let item = items::undo_last(
-        &mut tx,
-        auth.household_id,
-        &auth.actor,
-        id,
-        chrono::Utc::now(),
-    )
-    .await?;
+    let body = body.unwrap_or_default();
+    let actor =
+        resolve_item_actor(&mut tx, auth.household_id, body.source, body.actor_user_id).await?;
+    let item = items::undo_last(&mut tx, auth.household_id, &actor, id, chrono::Utc::now()).await?;
     commit(tx).await?;
 
     Ok(Json(ItemResponse::from(item)))
