@@ -7,7 +7,9 @@ use axum::http::{Method, StatusCode};
 use serde_json::json;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
+use tasklerq::domain::search::SearchFilters;
 use tasklerq::storage::migrations::{self, MIGRATOR};
+use tasklerq::storage::repositories::{items, lists};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -3076,6 +3078,455 @@ async fn notice_unassigned_migration_applies_over_existing_deliveries() {
     .execute(&db.pool)
     .await;
     assert_check_violation(&unknown, "notification_deliveries_closed_reason");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+async fn insert_saved_view(
+    pool: &sqlx::PgPool,
+    household_id: Uuid,
+    scope: &str,
+    owner_user_id: Option<Uuid>,
+    name: &str,
+    filter_json: serde_json::Value,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO saved_views (id, household_id, scope, owner_user_id, name, filter_json)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(household_id)
+    .bind(scope)
+    .bind(owner_user_id)
+    .bind(name)
+    .bind(filter_json)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// 0030: схема `saved_views`, три индекса, все CHECK/FK/UNIQUE-ограничения и
+/// каскадное удаление при физическом удалении пользователя и household.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_views_migration_creates_schema_indexes_and_enforces_constraints() {
+    let db = support::empty_db().await;
+    migrations::run(&db.pool)
+        .await
+        .expect("migrations should apply on a clean database");
+
+    let columns = table_shape(&db.pool, "saved_views").await;
+    let shape: Vec<(&str, &str, &str)> = columns
+        .iter()
+        .map(|(name, data_type, nullable)| (name.as_str(), data_type.as_str(), nullable.as_str()))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            ("id", "uuid", "NO"),
+            ("household_id", "uuid", "NO"),
+            ("scope", "text", "NO"),
+            ("owner_user_id", "uuid", "YES"),
+            ("name", "text", "NO"),
+            ("filter_json", "jsonb", "NO"),
+            ("created_at", "timestamp with time zone", "NO"),
+            ("updated_at", "timestamp with time zone", "NO"),
+        ],
+        "saved_views must match the design schema"
+    );
+
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname, indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND tablename = 'saved_views'
+           AND indexname IN (
+               'saved_views_household_name_uq',
+               'saved_views_personal_name_uq',
+               'saved_views_household_scope_idx'
+           )
+         ORDER BY indexname",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("saved_views indexes");
+    assert_eq!(
+        indexes.len(),
+        3,
+        "0030 must create all three saved_views indexes: {indexes:?}"
+    );
+    let household_uq = indexes
+        .iter()
+        .find(|(name, _)| name == "saved_views_household_name_uq")
+        .expect("saved_views_household_name_uq must exist");
+    assert!(
+        household_uq.1.contains("UNIQUE INDEX")
+            && household_uq.1.contains("household_id, lower(name)")
+            && household_uq.1.contains("WHERE (scope = 'household'::text)"),
+        "unexpected saved_views_household_name_uq definition: {}",
+        household_uq.1
+    );
+    let personal_uq = indexes
+        .iter()
+        .find(|(name, _)| name == "saved_views_personal_name_uq")
+        .expect("saved_views_personal_name_uq must exist");
+    assert!(
+        personal_uq.1.contains("UNIQUE INDEX")
+            && personal_uq
+                .1
+                .contains("household_id, owner_user_id, lower(name)")
+            && personal_uq.1.contains("WHERE (scope = 'personal'::text)"),
+        "unexpected saved_views_personal_name_uq definition: {}",
+        personal_uq.1
+    );
+    let scope_idx = indexes
+        .iter()
+        .find(|(name, _)| name == "saved_views_household_scope_idx")
+        .expect("saved_views_household_scope_idx must exist");
+    assert!(
+        scope_idx
+            .1
+            .contains("(household_id, scope, owner_user_id, created_at, id)"),
+        "unexpected saved_views_household_scope_idx definition: {}",
+        scope_idx.1
+    );
+
+    let household_a = support::create_household(&db.pool).await;
+    let household_b = support::create_household(&db.pool).await;
+
+    // Неизвестное значение scope отклоняется CHECK.
+    let bad_scope = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "global",
+        None,
+        "Общий",
+        json!({}),
+    )
+    .await;
+    assert_check_violation(&bad_scope, "saved_views_scope_check");
+
+    // `saved_views_scope_owner_chk`: personal без owner_user_id и household с owner_user_id.
+    let personal_without_owner = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "personal",
+        None,
+        "Без владельца",
+        json!({}),
+    )
+    .await;
+    assert_check_violation(&personal_without_owner, "saved_views_scope_owner_chk");
+
+    let household_with_owner = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "household",
+        Some(household_a.owner_id),
+        "С владельцем",
+        json!({}),
+    )
+    .await;
+    assert_check_violation(&household_with_owner, "saved_views_scope_owner_chk");
+
+    // `name` CHECK: пустое, пробельное и >64 символов отклоняются; ровно 64 — принимается.
+    for bad_name in ["", "   ", &"а".repeat(65)] {
+        let result = insert_saved_view(
+            &db.pool,
+            household_a.household_id,
+            "household",
+            None,
+            bad_name,
+            json!({}),
+        )
+        .await;
+        assert_check_violation(&result, "saved_views_name_check");
+    }
+    let max_name_id = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "household",
+        None,
+        &"а".repeat(64),
+        json!({}),
+    )
+    .await
+    .expect("64-char saved view name must be accepted");
+
+    // `saved_views_owner_household_fk`: владелец из другого household отклоняется.
+    let foreign_owner = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "personal",
+        Some(household_b.owner_id),
+        "Чужой владелец",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        error_code(&foreign_owner).as_deref(),
+        Some("23503"),
+        "foreign owner_user_id must violate FK"
+    );
+    assert_eq!(
+        error_constraint(&foreign_owner).as_deref(),
+        Some("saved_views_owner_household_fk"),
+        "FK violation must be saved_views_owner_household_fk"
+    );
+
+    // Уникальность по lower(name) внутри области и допустимость совпадений между областями/пользователями/household.
+    let household_a_view = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "household",
+        None,
+        "Дача",
+        json!({"status": "open"}),
+    )
+    .await
+    .expect("household view in household_a");
+
+    let dup_household = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "household",
+        None,
+        "дача",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        error_code(&dup_household).as_deref(),
+        Some("23505"),
+        "duplicate household view name must violate unique index"
+    );
+    assert_eq!(
+        error_constraint(&dup_household).as_deref(),
+        Some("saved_views_household_name_uq")
+    );
+
+    let owner_personal_view = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "personal",
+        Some(household_a.owner_id),
+        "Дача",
+        json!({"assignee": "mine"}),
+    )
+    .await
+    .expect("same name in personal scope must be allowed");
+
+    let dup_personal = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "personal",
+        Some(household_a.owner_id),
+        "ДАЧА",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        error_code(&dup_personal).as_deref(),
+        Some("23505"),
+        "duplicate personal view name for same user must violate unique index"
+    );
+    assert_eq!(
+        error_constraint(&dup_personal).as_deref(),
+        Some("saved_views_personal_name_uq")
+    );
+
+    let member_personal_view = insert_saved_view(
+        &db.pool,
+        household_a.household_id,
+        "personal",
+        Some(household_a.member_id),
+        "Дача",
+        json!({}),
+    )
+    .await
+    .expect("same personal view name for another user must be allowed");
+
+    let household_b_view = insert_saved_view(
+        &db.pool,
+        household_b.household_id,
+        "household",
+        None,
+        "Дача",
+        json!({}),
+    )
+    .await
+    .expect("same household view name in another household must be allowed");
+
+    // Каскадное удаление при физическом удалении пользователя.
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(household_a.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("physical user deletion");
+    let remaining_after_user_delete: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM saved_views WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![
+                max_name_id,
+                household_a_view,
+                owner_personal_view,
+                member_personal_view,
+                household_b_view,
+            ])
+            .fetch_all(&db.pool)
+            .await
+            .expect("views after user delete");
+    assert!(
+        !remaining_after_user_delete.contains(&member_personal_view),
+        "deleted user's personal view must cascade-delete"
+    );
+    assert!(
+        remaining_after_user_delete.contains(&owner_personal_view)
+            && remaining_after_user_delete.contains(&household_a_view)
+            && remaining_after_user_delete.contains(&max_name_id)
+            && remaining_after_user_delete.contains(&household_b_view),
+        "other views must survive user deletion: {remaining_after_user_delete:?}"
+    );
+
+    // Каскадное удаление при физическом удалении household.
+    sqlx::query("DELETE FROM households WHERE id = $1")
+        .bind(household_a.household_id)
+        .execute(&db.pool)
+        .await
+        .expect("physical household deletion");
+    let remaining_after_household_delete: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM saved_views ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .expect("views after household delete");
+    assert_eq!(
+        remaining_after_household_delete,
+        vec![household_b_view],
+        "household deletion must cascade-delete all its saved_views and keep other households"
+    );
+}
+
+/// 0030 применяется поверх схемы `0001..0029` с существующими данными, а
+/// откат на `v0.3.2` (`0001..0029` + `set_ignore_missing(true)`) проходит без
+/// ошибок и не ломает списки, задачи и поиск.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_views_migration_applies_over_0029_and_supports_rollback_to_v0_3_2() {
+    let db = support::empty_db().await;
+    let dir = std::env::temp_dir().join(format!(
+        "tasklerq-migrations-0029-saved-views-{}",
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("temporary migration directory");
+    copy_migrations_through(29, &dir);
+
+    let before = Migrator::new(dir.as_path())
+        .await
+        .expect("a migrator through 0029 should resolve");
+    before
+        .run(&db.pool)
+        .await
+        .context("migrations through 0029 should apply")
+        .expect("migrations through 0029");
+
+    // Существующие данные на схеме 0001..0029: household, участники, списки, задачи.
+    let household = support::create_household(&db.pool).await;
+    let milk = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        support::new_item(household.tasks_list_id, "Купить молоко"),
+    )
+    .await;
+    let flowers = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.member(),
+        support::new_item(household.tasks_list_id, "Полить цветы"),
+    )
+    .await;
+
+    MIGRATOR
+        .run(&db.pool)
+        .await
+        .expect("0030 must apply over existing 0001..0029 schema and data");
+
+    let applied_30: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 30 AND success)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("0030 migration record lookup");
+    assert!(applied_30, "0030 must be recorded in _sqlx_migrations");
+
+    let household_view_id = insert_saved_view(
+        &db.pool,
+        household.household_id,
+        "household",
+        None,
+        "Срочные",
+        json!({"status": "open", "priorities": ["urgent", "high"]}),
+    )
+    .await
+    .expect("household view after 0030");
+    let personal_view_id = insert_saved_view(
+        &db.pool,
+        household.household_id,
+        "personal",
+        Some(household.owner_id),
+        "Мои на сегодня",
+        json!({"status": "open", "assignee": "mine", "due": "today"}),
+    )
+    .await
+    .expect("personal view after 0030");
+
+    // Имитация отката на v0.3.2: мигратор 0001..0029 с `set_ignore_missing(true)`.
+    let mut rollback = Migrator::new(dir.as_path())
+        .await
+        .expect("v0.3.2 migrator through 0029 should resolve");
+    rollback.set_ignore_missing(true);
+    rollback
+        .run(&db.pool)
+        .await
+        .expect("v0.3.2 migrator must succeed when 0030 is already applied");
+
+    let saved_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM saved_views WHERE id IN ($1, $2)")
+            .bind(household_view_id)
+            .bind(personal_view_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("saved_views rows must remain after rollback check");
+    assert_eq!(saved_count, 2);
+
+    // Существующие списки, задачи и поиск работают без ошибок.
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let visible_lists = lists::list(&mut conn, household.household_id)
+        .await
+        .expect("lists::list must succeed after rollback");
+    assert_eq!(visible_lists.len(), 3);
+
+    let tasks = items::list_by_list(&mut conn, household.household_id, household.tasks_list_id)
+        .await
+        .expect("items::list_by_list must succeed after rollback");
+    let task_ids: Vec<Uuid> = tasks.iter().map(|item| item.id).collect();
+    assert!(
+        task_ids.contains(&milk.id) && task_ids.contains(&flowers.id),
+        "existing tasks must stay intact: {task_ids:?}"
+    );
+
+    let filters = SearchFilters {
+        q: Some("молоко".into()),
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(&mut conn, household.household_id, "Europe/Moscow", &filters)
+        .await
+        .expect("items::search must succeed after rollback");
+    assert_eq!(
+        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
+        vec![milk.id],
+        "search must keep returning existing items after rollback"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
