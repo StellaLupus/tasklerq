@@ -217,10 +217,35 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     if !kind.eq_ignore_ascii_case("application") {
         return false;
     }
-    let subtype = subtype.to_ascii_lowercase();
-    subtype
-        .strip_suffix("+json")
-        .is_some_and(|prefix| !prefix.is_empty())
+    let bytes = subtype.as_bytes();
+    let Some(prefix_len) = bytes.len().checked_sub(5) else {
+        return false;
+    };
+    let (prefix, suffix) = bytes.split_at(prefix_len);
+    !prefix.is_empty()
+        && suffix.eq_ignore_ascii_case(b"+json")
+        && prefix.iter().copied().all(is_http_tchar)
+}
+
+fn is_http_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// Актор внешнего API с опциональной атрибуцией участника.

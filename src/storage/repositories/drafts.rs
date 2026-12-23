@@ -393,7 +393,8 @@ pub async fn link_items(
     Ok(())
 }
 
-/// Последний применённый голосовой capture household не старше `since`.
+/// Последний применённый голосовой capture household не старше `since`,
+/// опционально ограниченный автором `author_user_id`.
 ///
 /// Запрос опирается на `capture_source_applied_idx (household_id, source,
 /// applied_at DESC)`. Уже отменённый capture остаётся `applied`, поэтому
@@ -402,16 +403,19 @@ pub async fn last_voice_applied(
     conn: &mut PgConnection,
     household_id: Uuid,
     since: DateTime<Utc>,
+    author_user_id: Option<Uuid>,
 ) -> Result<Option<Draft>, DomainError> {
     let row = sqlx::query_as::<_, Draft>(&format!(
         "SELECT {COLUMNS} FROM capture_drafts
          WHERE household_id = $1 AND source = 'ha_voice' AND status = 'applied'
            AND applied_at >= $2
+           AND ($3::uuid IS NULL OR user_id = $3)
          ORDER BY applied_at DESC, id DESC
          LIMIT 1"
     ))
     .bind(household_id)
     .bind(since)
+    .bind(author_user_id)
     .fetch_optional(conn)
     .await?;
     Ok(row)

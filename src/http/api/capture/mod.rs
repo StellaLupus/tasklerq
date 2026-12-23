@@ -226,6 +226,9 @@ pub struct CaptureItem {
     /// Конец события со временем.
     #[serde(default)]
     pub end_at: Option<DateTime<Utc>>,
+    /// Назначенный исполнитель.
+    #[serde(default)]
+    pub assignee_user_id: Option<Uuid>,
 }
 
 /// Ответ `POST /api/v1/capture`.
@@ -1079,6 +1082,7 @@ pub(super) fn item_response(item: &Item, kind: ListKind) -> CaptureItem {
         due_at: item.due_at,
         end_date: item.end_date,
         end_at: item.end_at,
+        assignee_user_id: item.assignee_user_id,
     }
 }
 
@@ -1093,6 +1097,7 @@ fn draft_item_response(item: &DraftItem) -> CaptureItem {
         due_at: item.effective_due_at,
         end_date: item.item.as_ref().and_then(|item| item.end_date),
         end_at: item.item.as_ref().and_then(|item| item.end_at),
+        assignee_user_id: item.assignee_user_id,
     }
 }
 
@@ -1286,6 +1291,7 @@ mod tests {
             due_at: None,
             end_date: None,
             end_at: None,
+            assignee_user_id: None,
         };
         assert_eq!(
             applied_speech(&[item(ListKind::Shopping, "молоко")]),

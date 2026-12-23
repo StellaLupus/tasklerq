@@ -303,6 +303,9 @@ async fn optional_api_json_rejects_non_empty_body_without_json_content_type() {
         Some("text/plain"),
         Some("application/+json"),
         Some("application/+json; charset=utf-8"),
+        Some("application/ +json"),
+        Some("application/foo bar+json"),
+        Some("application/foo/bar+json"),
         Some("text/problem+json"),
     ] {
         let (status, json) = send_optional(&app, content_type, payload).await;

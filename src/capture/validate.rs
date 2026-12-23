@@ -66,6 +66,8 @@ pub struct DraftItem {
     pub list_auto_selected: bool,
     /// Ошибки; пусто у валидного элемента.
     pub errors: Vec<ItemError>,
+    /// Назначенный исполнитель.
+    pub assignee_user_id: Option<Uuid>,
     /// Участники, подходящие под неоднозначное имя исполнителя.
     pub assignee_candidates: Vec<Uuid>,
     /// Данные для создания; `Some` только у валидного элемента.
@@ -391,6 +393,7 @@ fn validate_item_in(
         list_id: list.map(|list| list.id),
         list_auto_selected,
         errors,
+        assignee_user_id,
         assignee_candidates,
         item,
         effective_due_at,
