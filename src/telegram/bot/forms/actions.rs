@@ -34,6 +34,9 @@ pub async fn on_text(ctx: &mut Ctx<'_>, form: Form, text: &str) -> Result<(), Fa
             back,
         } => due_text(ctx, item_id, version, back, text).await,
         Form::Search => super::search(ctx, text, Screen::Form).await,
+        Form::FilterBuilder(builder) => {
+            crate::telegram::bot::views::builder_on_text(ctx, *builder, text).await
+        }
         Form::Rename => rename(ctx, text).await,
         Form::DeleteHousehold => delete_household(ctx, text).await,
         Form::Lead => set_lead(ctx, text).await,
@@ -337,6 +340,10 @@ pub async fn on_action(ctx: &mut Ctx<'_>, act: FormAct) -> Result<(), Fail> {
         Form::DraftTime { draft_id, .. } | Form::DraftDue { draft_id, .. } => {
             clear(ctx).await?;
             ctx.present(Screen::Draft { draft_id }).await
+        }
+        Form::FilterBuilder(builder) => {
+            clear(ctx).await?;
+            ctx.present(builder.back).await
         }
         Form::Onboarding { .. }
         | Form::Search

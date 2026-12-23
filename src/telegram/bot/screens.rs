@@ -7,12 +7,14 @@ use chrono_tz::Tz;
 use uuid::Uuid;
 
 use crate::domain::models::{Item, ItemPriority, ItemStatus, List, ListKind};
-use crate::domain::search::SearchFilters;
+use crate::domain::search::FilterSpec;
 use crate::storage::repositories::{drafts, items, lists};
 use crate::telegram::rich::{Block, Span, button};
 use crate::telegram::ru;
 
-use super::model::{Action, PAGE_SIZE, Screen, StatusFilter, Ui, screen_heading_names};
+use super::model::{
+    Action, PAGE_SIZE, Screen, StatusFilter, Ui, results_filter, screen_heading_names,
+};
 use super::{Ctx, Fail, card, forms, settings};
 
 /// Собрать экран.
@@ -51,7 +53,12 @@ pub async fn build(ctx: &mut Ctx<'_>, screen: &Screen) -> Result<Ui, Fail> {
             query,
             status,
             page,
-        } => results(ctx, query, *status, *page).await,
+            filter,
+        } => results(ctx, query, *status, *page, filter.as_deref()).await,
+        Screen::Views { page } => super::views::index(ctx, *page).await,
+        Screen::BuiltInView { preset, page } => super::views::built_in(ctx, *preset, *page).await,
+        Screen::SavedView { view_id, page } => super::views::saved(ctx, *view_id, *page).await,
+        Screen::ConfirmDeleteView { view_id } => super::views::confirm_delete(ctx, *view_id).await,
         Screen::ConfirmClear {
             list_id,
             from_lists,
@@ -262,7 +269,10 @@ async fn menu(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
             ),
             button("🔎 Поиск", Action::SearchStart),
         ])
-        .row(vec![go("⚙️ Настройки", Screen::Settings)]);
+        .row(vec![
+            go("📌 Виды", Screen::Views { page: 0 }),
+            go("⚙️ Настройки", Screen::Settings),
+        ]);
     // 0009-events 8.1: список событий не считается дополнительным для
     // кнопки «Все списки», но два и более списков событий показывают её сами.
     let regular_lists = visible
@@ -607,12 +617,12 @@ async fn history(ctx: &mut Ctx<'_>, page: u32, back: &Screen) -> Result<Ui, Fail
     let journal =
         items::completions::journal_page(&mut *ctx.conn, household_id, ctx.tz, page).await?;
     let names = card::names(ctx).await?;
-    let list_name = card::parent_list_name(ctx, back).await?;
+    let parent_name = card::parent_crumb_name(ctx, back).await?;
     let screen = Screen::History {
         page: journal.page,
         back: Box::new(back.clone()),
     };
-    let mut ui = screen_heading_names(&screen, "История", list_name.as_deref(), None, None);
+    let mut ui = screen_heading_names(&screen, "История", parent_name.as_deref(), None, None);
     if journal.entries.is_empty() {
         return Ok(ui
             .text("Пока нет выполнений.")
@@ -693,33 +703,46 @@ async fn results(
     query: &str,
     status: StatusFilter,
     page: u32,
+    filter: Option<&FilterSpec>,
 ) -> Result<Ui, Fail> {
-    let household_id = ctx.household()?.id;
-    let filters = SearchFilters {
-        q: Some(query.to_owned()),
-        status: match status {
-            StatusFilter::Done => Some(ItemStatus::Done),
-            _ => Some(ItemStatus::Open),
-        },
-        all_status: status == StatusFilter::All,
-        limit: crate::domain::search::MAX_LIMIT,
-        ..SearchFilters::default()
-    };
-    let (hits, _) = items::search(&mut *ctx.conn, household_id, ctx.tz.name(), &filters).await?;
+    let household = ctx.household()?.clone();
+    let user_id = ctx.user()?.id;
+    let spec = results_filter(query, status, filter);
+    let page_size = u32::try_from(PAGE_SIZE).unwrap_or(8);
+    let filtered = items::list_filtered_page(
+        &mut *ctx.conn,
+        household.id,
+        ctx.tz.name(),
+        &household.timezone,
+        ctx.now,
+        &spec,
+        Some(user_id),
+        page,
+        page_size,
+    )
+    .await?;
 
+    let stored_filter = filter.map(|_| Box::new(spec.clone()));
     let here = |page: usize| Screen::Results {
         query: query.to_owned(),
         status,
         page: u32::try_from(page).unwrap_or(0),
+        filter: stored_filter.clone(),
     };
     let filter_row = |label: &str, value: StatusFilter| {
         let mark = if value == status { "● " } else { "" };
+        let next_filter = filter.map(|_| {
+            let mut next = spec.clone();
+            next.status = value.to_query();
+            Box::new(next)
+        });
         go(
             &format!("{mark}{label}"),
             Screen::Results {
                 query: query.to_owned(),
                 status: value,
                 page: 0,
+                filter: next_filter,
             },
         )
     };
@@ -729,24 +752,42 @@ async fn results(
         filter_row("Все", StatusFilter::All),
     ];
 
+    let current_page = usize::try_from(filtered.page).unwrap_or(0);
+    let current = here(current_page);
+    let filter_actions = vec![
+        button(
+            "🎛 Фильтры",
+            Action::FilterOpen {
+                filter: Box::new(spec.clone()),
+                back: current.clone(),
+                editing_view_id: None,
+                start_save: false,
+            },
+        ),
+        button(
+            "💾 Сохранить вид",
+            Action::FilterOpen {
+                filter: Box::new(spec),
+                back: current.clone(),
+                editing_view_id: None,
+                start_save: true,
+            },
+        ),
+    ];
+
     let mut ui = Ui::new().heading(here(0).trail("Поиск", None));
-    if hits.is_empty() {
+    if filtered.hits.is_empty() {
         let mut row = vec![button("✏️ Изменить запрос", Action::SearchStart)];
-        row.extend(nav_row(&here(0), Screen::Menu));
-        return Ok(ui.text("Ничего не нашлось").row(filters_row).row(row));
+        row.extend(nav_row(&current, Screen::Menu));
+        return Ok(ui
+            .text("Ничего не нашлось")
+            .row(filters_row)
+            .row(filter_actions)
+            .row(row));
     }
 
-    let (start, end, page, pages) = page_bounds(hits.len(), page);
-    ui = ui.text(format!(
-        "Найдено {}{}",
-        ru::results(i64::try_from(hits.len()).unwrap_or(0)),
-        if hits.len() >= usize::try_from(crate::domain::search::MAX_LIMIT).unwrap_or(0) {
-            " или больше"
-        } else {
-            ""
-        }
-    ));
-    for hit in &hits[start..end] {
+    ui = ui.text(format!("Найдено {}", ru::results(filtered.total)));
+    for hit in &filtered.hits {
         let mark = if hit.item.status == ItemStatus::Done {
             "✅ "
         } else {
@@ -776,13 +817,16 @@ async fn results(
             &label,
             Screen::Item {
                 item_id: hit.item.id,
-                back: Box::new(here(page)),
+                back: Box::new(current.clone()),
                 completion_id: None,
             },
         )]);
     }
-    let current = here(page);
-    let ui = pager(ui, page, pages, here).row(filters_row);
+    let total_usize = usize::try_from(filtered.total).unwrap_or(0);
+    let pages = total_usize.div_ceil(PAGE_SIZE).max(1);
+    let ui = pager(ui, current_page, pages, here)
+        .row(filters_row)
+        .row(filter_actions);
     let mut row = vec![button("✏️ Изменить запрос", Action::SearchStart)];
     row.extend(nav_row(&current, Screen::Menu));
     Ok(ui.row(row))

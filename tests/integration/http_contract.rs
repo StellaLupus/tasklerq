@@ -1,5 +1,7 @@
 //! Contract-тесты единого формата ошибок и request ID.
 
+use crate::support;
+
 use std::time::Duration;
 
 use axum::Json;
@@ -14,8 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tasklerq::domain::models::{Item, ItemPriority, ItemSource, ItemStatus};
-use tasklerq::http::api::OptionalApiJson;
-use tasklerq::http::api::dto::ItemResponse;
+use tasklerq::http::api::dto::{ItemResponse, UpdateSavedViewRequest};
+use tasklerq::http::api::{ApiJson, OptionalApiJson};
 use tasklerq::http::router::{AppState, build_router};
 use tasklerq::security_audit::Audit;
 use tower::ServiceExt;
@@ -353,4 +355,109 @@ async fn optional_api_json_rejects_payload_over_body_limit_with_413() {
     assert_eq!(json["error"]["code"], "payload_too_large");
     assert!(json["error"]["message"].is_string());
     assert!(json["error"]["details"].is_object());
+}
+
+#[tokio::test]
+async fn api_json_uses_error_envelope_for_unknown_fields_media_type_and_limit() {
+    async fn handler(ApiJson(body): ApiJson<UpdateSavedViewRequest>) -> Json<Value> {
+        Json(json!({ "name": body.name }))
+    }
+
+    let app = Router::new().route("/strict", post(handler).layer(DefaultBodyLimit::max(64)));
+
+    let send_strict = |content_type: &'static str, body: &'static str| {
+        let app = app.clone();
+        async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/strict")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .expect("request should build");
+            let response = app.oneshot(request).await.expect("router should respond");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body should be readable")
+                .to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).expect("response should be JSON");
+            (status, json)
+        }
+    };
+
+    let (status, json) = send_strict("application/json", r#"{"scope":"personal"}"#).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_eq!(json["error"]["code"], "validation_error");
+
+    let (status, json) = send_strict("text/plain", r#"{"name":"x"}"#).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{json}");
+    assert_eq!(json["error"]["code"], "unsupported_media_type");
+
+    let (status, json) = send_strict(
+        "application/json",
+        r#"{"name":"0123456789012345678901234567890123456789012345678901234567890123456789"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
+    assert_eq!(json["error"]["code"], "payload_too_large");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_auth_rejects_missing_scope_before_api_json() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let read_token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+    let app = support::app(&db.pool);
+    let view_id = Uuid::now_v7();
+
+    for (method, uri, content_type, body) in [
+        ("POST", "/api/v1/views".to_owned(), "text/plain", "{bad"),
+        (
+            "POST",
+            "/api/v1/views".to_owned(),
+            "application/json",
+            "{bad",
+        ),
+        (
+            "PATCH",
+            format!("/api/v1/views/{view_id}"),
+            "text/plain",
+            "{bad",
+        ),
+        (
+            "PATCH",
+            format!("/api/v1/views/{view_id}"),
+            "application/json",
+            r#"{"scope":"personal"}"#,
+        ),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header("authorization", format!("Bearer {read_token}"))
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .expect("request should build");
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("router should respond");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body should be readable")
+            .to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).expect("response should be JSON");
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {uri} ({content_type}): {json}"
+        );
+        assert_eq!(json["error"]["code"], "forbidden");
+    }
 }

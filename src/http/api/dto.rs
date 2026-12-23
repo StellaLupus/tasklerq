@@ -9,6 +9,7 @@ use crate::domain::models::{
     Household, Item, ItemPatch, ItemPriority, ItemSource, List, ListKind, RecurrenceInput,
     SubtaskInput, User,
 };
+use crate::domain::search::{FilterSpec, SavedView, SavedViewScope};
 
 /// Прогресс подзадач.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -173,6 +174,39 @@ pub struct SearchResponse {
     pub items: Vec<SearchItemResponse>,
     /// Курсор следующей страницы.
     pub next_cursor: Option<String>,
+}
+
+/// Список сохранённых видов.
+#[derive(Debug, Serialize)]
+pub struct SavedViewsResponse {
+    /// Доступные сохранённые виды.
+    pub views: Vec<SavedView>,
+}
+
+/// Создание сохранённого вида.
+#[derive(Debug, Deserialize)]
+pub struct CreateSavedViewRequest {
+    /// Название вида.
+    pub name: String,
+    /// Область видимости (`household` или `personal`).
+    pub scope: SavedViewScope,
+    /// Владелец для `personal`-вида (`None` для `household`).
+    #[serde(default)]
+    pub owner_user_id: Option<Uuid>,
+    /// Спецификация фильтра.
+    pub filter: FilterSpec,
+}
+
+/// Изменение сохранённого вида (`scope` и `owner_user_id` неизменяемы).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSavedViewRequest {
+    /// Новое название.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Новая спецификация фильтра.
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
 }
 
 /// Календарные вхождения.

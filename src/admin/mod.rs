@@ -16,9 +16,10 @@ use crate::config::TenancyMode;
 use crate::domain::error::DomainError;
 use crate::domain::identity::{AuditEventType, NewMember};
 use crate::domain::models::{Actor, ActorType, Household, Item, ListKind, User, UserRole};
+use crate::domain::search::{FilterSpec, SavedViewScope};
 use crate::storage::repositories::items;
 use crate::storage::repositories::tokens::ApiToken;
-use crate::storage::repositories::{audit, households, lists, members, users};
+use crate::storage::repositories::{audit, households, lists, members, saved_views, users};
 use crate::telegram::queue;
 
 /// Имя участника, если администратор его не указал.
@@ -516,6 +517,27 @@ pub struct Export {
     pub lists: Vec<ExportList>,
     /// Неудалённые задачи, включая выполненные.
     pub items: Vec<ExportItem>,
+    /// Сохранённые виды household (семейные и личные активных участников).
+    pub saved_views: Vec<ExportSavedView>,
+}
+
+/// Сохранённый вид в выгрузке.
+#[derive(Debug, Serialize)]
+pub struct ExportSavedView {
+    /// Идентификатор.
+    pub id: Uuid,
+    /// Область видимости.
+    pub scope: SavedViewScope,
+    /// Владелец личного вида (`None` для семейного).
+    pub owner_user_id: Option<Uuid>,
+    /// Название.
+    pub name: String,
+    /// Спецификация фильтра.
+    pub filter: FilterSpec,
+    /// Время создания.
+    pub created_at: DateTime<Utc>,
+    /// Время изменения.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Household в выгрузке.
@@ -634,6 +656,7 @@ pub async fn export(
     let lists = lists::list(&mut tx, household.id).await?;
     let items = items::all_for_export(&mut tx, household.id).await?;
     let reminders = reminders_for(&mut tx, household.id).await?;
+    let saved_views = saved_views::list_for_export(&mut tx, household.id).await?;
     tx.commit().await?;
 
     // Событие — отдельная короткая запись после снимка. Payload пуст: ни
@@ -700,6 +723,18 @@ pub async fn export(
             .map(|item| ExportItem {
                 reminders: by_item.remove(&item.id).unwrap_or_default(),
                 item,
+            })
+            .collect(),
+        saved_views: saved_views
+            .into_iter()
+            .map(|view| ExportSavedView {
+                id: view.id,
+                scope: view.scope,
+                owner_user_id: view.owner_user_id,
+                name: view.name,
+                filter: view.filter,
+                created_at: view.created_at,
+                updated_at: view.updated_at,
             })
             .collect(),
     })

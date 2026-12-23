@@ -13,7 +13,7 @@ use crate::domain::models::{
     RecurrenceFreq,
 };
 use crate::domain::recurrence::{Due, resolve_local};
-use crate::storage::repositories::{items, lists, users};
+use crate::storage::repositories::{items, lists, saved_views, users};
 use crate::telegram::rich::{Span, button};
 use crate::telegram::ru;
 
@@ -139,29 +139,78 @@ pub(super) async fn names(ctx: &mut Ctx<'_>) -> Result<HashMap<Uuid, String>, Fa
         .collect())
 }
 
-/// Список в цепочке `back`: карточка из журнала тоже должна называть
-/// настоящий список, а не служебное «Список».
-fn list_id_in_chain(screen: &Screen) -> Option<Uuid> {
+/// Родительский объект в цепочке `back` для подстановки в хлебные крошки.
+enum ParentRef {
+    List(Uuid),
+    SavedView(Uuid),
+}
+
+/// Список или сохранённый вид в цепочке `back`: карточка, срок, удаление,
+/// журнал и редактор должны называть настоящего родителя, а не служебные
+/// «Список» / «Вид».
+fn parent_ref_in_chain(screen: &Screen) -> Option<ParentRef> {
     match screen {
-        Screen::List { list_id, .. } => Some(*list_id),
-        Screen::History { back, .. } => list_id_in_chain(back),
+        Screen::List { list_id, .. } => Some(ParentRef::List(*list_id)),
+        Screen::SavedView { view_id, .. } | Screen::ConfirmDeleteView { view_id } => {
+            Some(ParentRef::SavedView(*view_id))
+        }
+        Screen::History { back, .. }
+        | Screen::Item { back, .. }
+        | Screen::Due { back, .. }
+        | Screen::Editor { back, .. }
+        | Screen::Deleted { back, .. }
+        | Screen::ConfirmDelete { back, .. } => parent_ref_in_chain(back),
         _ => None,
     }
 }
 
-/// Имя списка из цепочки `back` для хлебных крошек.
-pub(super) async fn parent_list_name(
+/// Является ли родитель в цепочке `back` списком.
+pub(super) fn parent_is_list(back: &Screen) -> bool {
+    matches!(parent_ref_in_chain(back), Some(ParentRef::List(_)))
+}
+
+/// Имя родительского списка или сохранённого вида из цепочки `back` для
+/// хлебных крошек.
+pub(super) async fn parent_crumb_name(
     ctx: &mut Ctx<'_>,
     back: &Screen,
 ) -> Result<Option<String>, Fail> {
-    let Some(list_id) = list_id_in_chain(back) else {
+    let Some(parent) = parent_ref_in_chain(back) else {
         return Ok(None);
     };
     let household_id = ctx.household()?.id;
-    match lists::get_visible(&mut *ctx.conn, household_id, list_id).await {
-        Ok(list) => Ok(Some(list.name)),
-        Err(DomainError::NotFound) => Ok(None),
-        Err(error) => Err(error.into()),
+    match parent {
+        ParentRef::List(list_id) => {
+            match lists::get_visible(&mut *ctx.conn, household_id, list_id).await {
+                Ok(list) => Ok(Some(list.name)),
+                Err(DomainError::NotFound) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+        ParentRef::SavedView(view_id) => {
+            let user_id = ctx.user()?.id;
+            match saved_views::get_visible(&mut *ctx.conn, household_id, view_id, Some(user_id))
+                .await
+            {
+                Ok(view) => Ok(Some(view.name)),
+                Err(DomainError::NotFound) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
+}
+
+/// Имя родительской крошки по `back` с fallback на `fallback_list_name`
+/// **только** когда родитель — список.
+pub(super) async fn parent_crumb_name_or_list(
+    ctx: &mut Ctx<'_>,
+    back: &Screen,
+    fallback_list_name: &str,
+) -> Result<Option<String>, Fail> {
+    match parent_crumb_name(ctx, back).await? {
+        Some(name) => Ok(Some(name)),
+        None if parent_is_list(back) => Ok(Some(fallback_list_name.to_owned())),
+        None => Ok(None),
     }
 }
 
@@ -201,7 +250,7 @@ pub async fn view(
         completion_id,
     };
     let done = item.status == ItemStatus::Done;
-    let parent = parent_list_name(ctx, back).await?;
+    let parent = parent_crumb_name(ctx, back).await?;
     let mut ui = screen_heading(&here, &item.title, parent.as_deref());
     if done {
         ui = ui.text("✅ Выполнено");
@@ -458,7 +507,8 @@ pub async fn due(ctx: &mut Ctx<'_>, item_id: Uuid, back: &Screen) -> Result<Ui, 
         back: Box::new(back.clone()),
     };
     let title = clip(&item.title, 40);
-    let mut ui = screen_heading_names(&here, "Срок", Some(&list.name), Some(&title), None);
+    let parent = parent_crumb_name_or_list(ctx, back, &list.name).await?;
+    let mut ui = screen_heading_names(&here, "Срок", parent.as_deref(), Some(&title), None);
     match ru::due_label(item.due_at, item.due_date, ctx.tz, ctx.now) {
         Some(due) => ui = ui.text(format!("Сейчас: {due}")),
         None => ui = ui.text("Сейчас без срока"),
@@ -685,7 +735,7 @@ pub async fn deleted(
     title: &str,
     back: &Screen,
 ) -> Result<Ui, Fail> {
-    let parent = parent_list_name(ctx, back).await?;
+    let parent = parent_crumb_name(ctx, back).await?;
     let screen = Screen::Deleted {
         item_id,
         title: title.to_owned(),
@@ -710,7 +760,7 @@ pub async fn confirm_delete(ctx: &mut Ctx<'_>, item_id: Uuid, back: &Screen) -> 
         item_id,
         back: Box::new(back.clone()),
     };
-    let parent = parent_list_name(ctx, back).await?;
+    let parent = parent_crumb_name(ctx, back).await?;
     let mut ui = screen_heading(
         &screen,
         &format!("Удалить «{}»?", item.title),

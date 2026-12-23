@@ -12,12 +12,10 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Request, State};
+use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::Connection;
 use uuid::Uuid;
@@ -47,6 +45,7 @@ use crate::storage::repositories::llm_runs::{
 
 use super::super::error::ApiError;
 use super::super::router::AppState;
+pub use super::ApiJson;
 use super::{
     connection, database_error, ensure_active_member, integration_actor_for, require_capture,
 };
@@ -90,34 +89,6 @@ impl FromRequestParts<AppState> for CaptureAuth {
             <AuthContext as FromRequestParts<AppState>>::from_request_parts(parts, state).await?;
         require_capture(state, &auth).await?;
         Ok(Self(auth))
-    }
-}
-
-/// JSON-тело с ошибкой в общем конверте API.
-pub struct ApiJson<T>(pub T);
-
-impl<T, S> FromRequest<S> for ApiJson<T>
-where
-    T: DeserializeOwned,
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        Json::<T>::from_request(request, state)
-            .await
-            .map(|Json(value)| Self(value))
-            .map_err(json_error)
-    }
-}
-
-fn json_error(rejection: JsonRejection) -> ApiError {
-    match rejection.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => ApiError::payload_too_large("Request body is too large"),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
-            ApiError::unsupported_media_type("Content-Type must be application/json")
-        }
-        _ => ApiError::validation("Invalid request body"),
     }
 }
 

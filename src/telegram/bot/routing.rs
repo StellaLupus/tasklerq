@@ -9,7 +9,7 @@ use crate::storage::repositories::lists;
 use crate::telegram::ru;
 use crate::telegram::views::{self, Lookup};
 
-use super::model::{Form, Screen};
+use super::model::{FilterStep, Form, Screen};
 use super::{Ctx, Fail};
 
 /// Куда уходит свободный текст на активном экране.
@@ -23,6 +23,12 @@ pub enum TextRoute {
     EditorBlocked,
     /// Поиск или результаты поиска: текст — новый запрос.
     Search,
+    /// Шаг ввода поискового запроса `q` в конструкторе фильтров.
+    FilterQuery,
+    /// Шаг ввода названия вида в конструкторе фильтров.
+    FilterSaveName,
+    /// Конструктор фильтров открыт на шаге, который не ждёт текст.
+    FilterBlocked,
     /// Список покупок или чек-лист.
     ///
     /// Покупки (`direct: true`) добавляются сразу в этот список, с ним же
@@ -66,6 +72,11 @@ impl TextRoute {
                     Some(step) if step.expects_text() => Self::EditorField,
                     _ => Self::EditorBlocked,
                 },
+                Some(Form::FilterBuilder(builder)) => match builder.step {
+                    FilterStep::Query => Self::FilterQuery,
+                    FilterStep::SaveName => Self::FilterSaveName,
+                    _ => Self::FilterBlocked,
+                },
                 _ => Self::General,
             },
             Screen::Results { .. } => Self::Search,
@@ -98,6 +109,10 @@ impl TextRoute {
             | Screen::InviteCreated { .. }
             | Screen::Mine { .. }
             | Screen::History { .. }
+            | Screen::Views { .. }
+            | Screen::BuiltInView { .. }
+            | Screen::SavedView { .. }
+            | Screen::ConfirmDeleteView { .. }
             | Screen::Settings
             | Screen::Profile
             | Screen::Danger
@@ -127,6 +142,8 @@ impl TextRoute {
                 .to_owned(),
             ),
             Self::Search => Some(ru::SEARCH_HINT.to_owned()),
+            Self::FilterQuery => Some(ru::FILTER_QUERY_HINT.to_owned()),
+            Self::FilterSaveName => Some(ru::FILTER_SAVE_NAME_HINT.to_owned()),
             Self::ShoppingList {
                 list_name,
                 direct: true,
@@ -148,7 +165,7 @@ impl TextRoute {
                 }
                 .to_owned(),
             ),
-            Self::EditorField | Self::EditorBlocked | Self::General => None,
+            Self::EditorField | Self::EditorBlocked | Self::FilterBlocked | Self::General => None,
         }
     }
 }
@@ -191,9 +208,25 @@ mod tests {
 
     use super::*;
     use crate::domain::models::{List, ListKind};
+    use crate::domain::search::{BuiltInPreset, FilterSpec};
     use crate::telegram::bot::model::{
-        Editor, EditorTarget, FirstContactScreen, ItemDraft, StatusFilter, Step,
+        Editor, EditorTarget, FilterBuilder, FilterStep, FirstContactScreen, ItemDraft,
+        StatusFilter, Step,
     };
+
+    fn filter_builder(step: FilterStep) -> Form {
+        Form::FilterBuilder(Box::new(FilterBuilder {
+            spec: FilterSpec::default(),
+            step,
+            back: Screen::Menu,
+            editing_view_id: None,
+            save_scope: None,
+            tags_page: 0,
+            lists_page: 0,
+            error: None,
+            filter_dirty: false,
+        }))
+    }
 
     fn editor(field: Option<Step>) -> Editor {
         Editor {
@@ -421,6 +454,44 @@ mod tests {
                     query: String::new(),
                     status: StatusFilter::Open,
                     page: 0,
+                    filter: None,
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::Results {
+                    query: String::new(),
+                    status: StatusFilter::Open,
+                    page: 0,
+                    filter: Some(Box::new(FilterSpec {
+                        tags: vec!["дом".to_owned()],
+                        ..FilterSpec::default()
+                    })),
+                },
+                None,
+                None,
+            ),
+            (Screen::Views { page: 0 }, None, None),
+            (
+                Screen::BuiltInView {
+                    preset: BuiltInPreset::Overdue,
+                    page: 0,
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::SavedView {
+                    view_id: Uuid::nil(),
+                    page: 0,
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ConfirmDeleteView {
+                    view_id: Uuid::nil(),
                 },
                 None,
                 None,
@@ -453,6 +524,19 @@ mod tests {
                 None,
             ),
             (Screen::Form, Some(Form::Editor(editor(None))), None),
+            (Screen::Form, Some(filter_builder(FilterStep::Query)), None),
+            (
+                Screen::Form,
+                Some(filter_builder(FilterStep::SaveName)),
+                None,
+            ),
+            (Screen::Form, Some(filter_builder(FilterStep::Hub)), None),
+            (Screen::Form, Some(filter_builder(FilterStep::Tags)), None),
+            (
+                Screen::Form,
+                Some(filter_builder(FilterStep::SaveScope)),
+                None,
+            ),
             (Screen::Processing { job_id: None }, None, None),
             (
                 Screen::Draft {
@@ -493,6 +577,11 @@ mod tests {
                 }),
                 Screen::Form => match form.as_ref() {
                     Some(Form::Search) => Some(ru::SEARCH_HINT.to_owned()),
+                    Some(Form::FilterBuilder(builder)) => match builder.step {
+                        FilterStep::Query => Some(ru::FILTER_QUERY_HINT.to_owned()),
+                        FilterStep::SaveName => Some(ru::FILTER_SAVE_NAME_HINT.to_owned()),
+                        _ => None,
+                    },
                     _ => None,
                 },
                 Screen::Welcome
@@ -512,6 +601,10 @@ mod tests {
                 | Screen::InviteCreated { .. }
                 | Screen::Mine { .. }
                 | Screen::History { .. }
+                | Screen::Views { .. }
+                | Screen::BuiltInView { .. }
+                | Screen::SavedView { .. }
+                | Screen::ConfirmDeleteView { .. }
                 | Screen::Settings
                 | Screen::Profile
                 | Screen::Danger
@@ -606,6 +699,92 @@ mod tests {
                 !hint.contains("Дача"),
                 "the checklist hint must not name the list: {hint}"
             );
+        }
+    }
+
+    #[test]
+    fn views_screens_route_to_general_without_hint() {
+        let screens = [
+            Screen::Views { page: 0 },
+            Screen::BuiltInView {
+                preset: BuiltInPreset::Overdue,
+                page: 0,
+            },
+            Screen::SavedView {
+                view_id: Uuid::nil(),
+                page: 0,
+            },
+            Screen::ConfirmDeleteView {
+                view_id: Uuid::nil(),
+            },
+        ];
+        for screen in screens {
+            let route = TextRoute::classify(&screen, None, None);
+            assert_eq!(route, TextRoute::General);
+            for llm_capture in [true, false] {
+                assert_eq!(route.hint(llm_capture), None);
+            }
+        }
+    }
+
+    #[test]
+    fn results_with_filter_routes_to_search() {
+        let screen = Screen::Results {
+            query: String::new(),
+            status: StatusFilter::Open,
+            page: 0,
+            filter: Some(Box::new(FilterSpec {
+                tags: vec!["дом".to_owned()],
+                ..FilterSpec::default()
+            })),
+        };
+        let route = TextRoute::classify(&screen, None, None);
+        assert_eq!(route, TextRoute::Search);
+        for llm_capture in [true, false] {
+            assert_eq!(route.hint(llm_capture), Some(ru::SEARCH_HINT.to_owned()));
+        }
+    }
+
+    #[test]
+    fn filter_builder_routes_query_save_name_and_blocks_other_steps() {
+        let query_form = filter_builder(FilterStep::Query);
+        let query_route = TextRoute::classify(&Screen::Form, Some(&query_form), None);
+        assert_eq!(query_route, TextRoute::FilterQuery);
+        for llm_capture in [true, false] {
+            assert_eq!(
+                query_route.hint(llm_capture),
+                Some(ru::FILTER_QUERY_HINT.to_owned())
+            );
+        }
+
+        let name_form = filter_builder(FilterStep::SaveName);
+        let name_route = TextRoute::classify(&Screen::Form, Some(&name_form), None);
+        assert_eq!(name_route, TextRoute::FilterSaveName);
+        for llm_capture in [true, false] {
+            assert_eq!(
+                name_route.hint(llm_capture),
+                Some(ru::FILTER_SAVE_NAME_HINT.to_owned())
+            );
+        }
+
+        for step in [
+            FilterStep::Hub,
+            FilterStep::Status,
+            FilterStep::ListKind,
+            FilterStep::List,
+            FilterStep::Assignee,
+            FilterStep::Priority,
+            FilterStep::Tags,
+            FilterStep::Due,
+            FilterStep::Sort,
+            FilterStep::SaveScope,
+        ] {
+            let form = filter_builder(step);
+            let route = TextRoute::classify(&Screen::Form, Some(&form), None);
+            assert_eq!(route, TextRoute::FilterBlocked, "step={step:?}");
+            for llm_capture in [true, false] {
+                assert_eq!(route.hint(llm_capture), None);
+            }
         }
     }
 }

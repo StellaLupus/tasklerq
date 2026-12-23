@@ -17,7 +17,10 @@ use crate::telegram::ru;
 
 use super::state::{apply_choice, apply_text, today};
 use super::view::{choice_buttons, prompt_hint, prompt_title, units_row};
-use crate::telegram::bot::card::{describe_recurrence_draft, priority_label};
+use crate::telegram::bot::card::{
+    describe_recurrence_draft, parent_crumb_name, parent_crumb_name_or_list, parent_is_list,
+    priority_label,
+};
 use crate::telegram::bot::model::{
     Action, Choice, Duplicate, Editor, EditorField, EditorTarget, Form, FormAct, ItemDraft,
     ItemSnapshot, RecurrenceDraft, Screen, Step, Ui, screen_heading_names,
@@ -99,7 +102,11 @@ async fn expired_view(ctx: &mut Ctx<'_>, item_id: Option<Uuid>, back: &Screen) -
         item_id,
         back: Box::new(back.clone()),
     };
-    let list_name = expired_list_name(ctx, item_id, back).await?;
+    let parent = match parent_crumb_name(ctx, back).await? {
+        Some(name) => Some(name),
+        None if parent_is_list(back) => expired_list_name(ctx, item_id, back).await?,
+        None => None,
+    };
     let label = match (item_id, back) {
         (Some(_), _) => "Открыть карточку",
         (None, Screen::Draft { .. }) => "К черновику",
@@ -117,7 +124,7 @@ async fn expired_view(ctx: &mut Ctx<'_>, item_id: Option<Uuid>, back: &Screen) -
         ));
     }
     Ok(
-        screen_heading_names(&screen, "Правка устарела", list_name.as_deref(), None, None)
+        screen_heading_names(&screen, "Правка устарела", parent.as_deref(), None, None)
             .text("Начнём заново?")
             .row(row),
     )
@@ -201,12 +208,14 @@ async fn main_view(ctx: &mut Ctx<'_>, editor: &Editor) -> Result<Ui, Fail> {
     let shopping = !matches!(kind, ListKind::Tasks | ListKind::Events);
     let events = kind == ListKind::Events;
     let screen = editor.screen();
+    let back = editor.back();
+    let parent = parent_crumb_name_or_list(ctx, &back, &list.name).await?;
     let title = if editor.draft.title.trim().is_empty() {
         "(без названия)".to_owned()
     } else {
         clip(&editor.draft.title, 60)
     };
-    let mut ui = screen_heading_names(&screen, &title, Some(&list.name), None, None);
+    let mut ui = screen_heading_names(&screen, &title, parent.as_deref(), None, None);
     if let Some(error) = &editor.error {
         ui = ui.bold(format!("⚠️ {error}"));
     }
@@ -282,6 +291,8 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
     let list = list_of_editor(ctx, editor).await?;
     let kind = list.kind;
     let screen = editor.screen();
+    let back = editor.back();
+    let parent = parent_crumb_name_or_list(ctx, &back, &list.name).await?;
     let mut ui = Ui::new();
     if let Some(error) = &editor.error {
         ui = ui.bold(format!("⚠️ {error}"));
@@ -291,7 +302,7 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
     }
     ui = ui.heading(screen.trail_with_names(
         prompt_title(step, kind),
-        Some(&list.name),
+        parent.as_deref(),
         None,
         Some("Редактор"),
     ));
@@ -1355,6 +1366,7 @@ async fn conflict_view(ctx: &mut Ctx<'_>, editor: &Editor, item_id: Uuid) -> Res
     };
     let household_id = ctx.household()?.id;
     let list = lists::get(&mut *ctx.conn, household_id, list_id).await?;
+    let parent = parent_crumb_name_or_list(ctx, &back, &list.name).await?;
     let screen = Screen::Editor {
         item_id: Some(item_id),
         back: Box::new(back),
@@ -1362,7 +1374,7 @@ async fn conflict_view(ctx: &mut Ctx<'_>, editor: &Editor, item_id: Uuid) -> Res
     let mut ui = screen_heading_names(
         &screen,
         "Конфликт при сохранении",
-        Some(&list.name),
+        parent.as_deref(),
         None,
         None,
     );

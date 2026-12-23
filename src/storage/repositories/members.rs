@@ -17,7 +17,7 @@ use crate::domain::identity::{
 };
 use crate::domain::models::{Actor, EventType, Household, User, UserRole};
 
-use super::{audit, events, invites, tokens, users};
+use super::{audit, events, invites, saved_views, tokens, users};
 
 /// Результат мягкого удаления household.
 #[derive(Debug)]
@@ -336,6 +336,7 @@ async fn detach(
 
     invites::revoke_created_by(conn, household_id, user.id, now).await?;
     tokens::revoke_created_by(conn, household_id, user.id, now).await?;
+    saved_views::delete_personal_for_user(conn, household_id, user.id).await?;
 
     let rows: Vec<(Uuid, i32, Option<DateTime<Utc>>)> = sqlx::query_as(
         "UPDATE items

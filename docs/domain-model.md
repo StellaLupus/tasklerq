@@ -39,6 +39,8 @@ erDiagram
     USERS ||--o{ NOTIFICATION_DELIVERIES : receives
     NOTIFICATION_BATCHES ||--o{ NOTIFICATION_DELIVERIES : contains
     HOUSEHOLDS ||--o{ AUDIT_EVENTS : records
+    HOUSEHOLDS ||--o{ SAVED_VIEWS : saves
+    USERS |o--o{ SAVED_VIEWS : owns
     HOUSEHOLDS ||--o{ SETTINGS : configures
     SETTINGS {
         text scope
@@ -610,6 +612,44 @@ expires_at > now()) RETURNING ...` в одной транзакции с дей�
 использованные и истёкшие коды старше 7 дней; действующий код и неиспользованный
 `setup` без срока остаются.
 
+### 3.16 `saved_views`
+
+| Поле | Тип | Ограничения |
+| --- | --- | --- |
+| `id` | `uuid` | PK, UUIDv7. |
+| `household_id` | `uuid` | FK → `households(id) ON DELETE CASCADE`, NOT NULL. |
+| `scope` | `text` | NOT NULL, `CHECK (scope IN ('household', 'personal'))`. |
+| `owner_user_id` | `uuid` | NULL для `household`, NOT NULL для `personal`. |
+| `name` | `text` | NOT NULL, `CHECK (char_length(btrim(name)) BETWEEN 1 AND 64)`. |
+| `filter_json` | `jsonb` | NOT NULL, сериализованный `FilterSpec`. |
+| `created_at` | `timestamptz` | NOT NULL, по умолчанию `now()`. |
+| `updated_at` | `timestamptz` | NOT NULL, по умолчанию `now()`. |
+
+Ограничения и индексы (миграция `0030_saved_views.sql`):
+
+- `CHECK`: `(scope = 'personal' AND owner_user_id IS NOT NULL) OR (scope = 'household' AND owner_user_id IS NULL)` (`saved_views_scope_owner_chk`);
+- составной FK `(owner_user_id, household_id) -> users(id, household_id) ON DELETE CASCADE` (`saved_views_owner_household_fk`) гарантирует, что владелец личного вида принадлежит тому же household;
+- два частичных уникальных индекса по `lower(name)`: `saved_views_household_name_uq` (`WHERE scope = 'household'`) и `saved_views_personal_name_uq` (`WHERE scope = 'personal'`), а также индекс выборки `saved_views_household_scope_idx`.
+
+Правила жизненного цикла:
+
+- **Лимит:** не более 20 видов в области `household` и не более 20 личных
+  видов (`personal`) на участника; перед вставкой транзакция блокирует
+  `households` или `users` через `FOR NO KEY UPDATE`. Превышение лимита и
+  дубликат `lower(name)` возвращают `Conflict` (`409`).
+- **Неизменяемость:** `scope` и `owner_user_id` после создания не меняются.
+- **Выход / удаление участника (`members::detach`):** личные виды участника
+  (`scope = 'personal' AND owner_user_id = $user_id`) удаляются в той же
+  транзакции; семейные виды (`scope = 'household'`) сохраняются.
+- **Экспорт (`admin::export`):** массив `saved_views` включается в выгрузку
+  household в той же `REPEATABLE READ READ ONLY` транзакции с фильтром
+  `sv.scope = 'household' OR u.deleted_at IS NULL` (исключает «сиротские»
+  личные виды мягко удалённых пользователей, например после временного отката
+  на `v0.3.2`).
+- **Устаревшие ссылки:** при записи `filter` проверяются видимый список и
+  активный участник; при чтении и переименовании без изменения `filter`
+  устаревшие ссылки не вызывают ошибок.
+
 ## 4. Перечисления
 
 | Тип | Значения |
@@ -665,6 +705,13 @@ expires_at > now()) RETURNING ...` в одной транзакции с дей�
     остаётся.
 19. `capture_drafts.source=shortcut` создаёт элементы с `items.source=api`;
     `ha_voice` и `ha_automation` сохраняются как есть.
+20. В области `household` не более 20 сохранённых видов, и у каждого участника
+    не более 20 личных видов (`personal`); имя уникально без учёта регистра в
+    пределах области; `scope` и `owner_user_id` неизменяемы.
+21. При удалении или выходе участника (`members::detach`) его личные
+    `saved_views` удаляются в той же транзакции, семейные сохраняются;
+    `admin::export` включает `saved_views` с исключением личных видов мягко
+    удалённых пользователей.
 
 ## 6. Состояния
 
@@ -847,14 +894,39 @@ slot_time: time | null — время суток серии при заданн�
   `simple`.
 - GIN-индекс по `search_vector`; `pg_trgm` GIN по `title` создаётся при
   наличии расширения.
-- Теги и подзадачи участвуют в поиске через join.
-- Фильтры: `status`, `list_id`, `assignee_user_id`, `tag`, `due_from`,
-  `due_to`. Срок фильтруется полуоткрытым интервалом `[due_from, due_to)`.
-  Дата `YYYY-MM-DD` берётся в часовом поясе household (`due_to` — полночь
-  следующего дня), значение RFC 3339 — точный момент.
-- Сортировка: релевантность, затем срок, затем `id`.
-- Курсор: `(rank, due_at, id)` в base64; стабилен при вставках.
-- Удалённые, архивные и (по умолчанию) выполненные исключаются.
+- Теги и подзадачи участвуют в поиске через join / `EXISTS`.
+- **Единый `FilterSpec`** (`MAX_QUERY = 200` символов, без NUL): `status`
+  (`open`/`done`/`all`), `list_kind` (`tasks`/`shopping`/`checklist`/`events`),
+  `list_id`, `assignee` (`any`/`mine`/`unassigned`/`user(uuid)`), мультивыбор
+  `priorities`, мультивыбор `tags` (логика `AND`, ≤10 тегов до дедупликации,
+  1..32 символа), относительный пресет `due` (`DuePreset`), диапазон
+  `[due_from, due_to)` и `sort` (`SearchSort`). `due` несовместим с
+  `due_from`/`due_to`; `assignee = mine` несовместим с `list_kind != tasks`.
+- **6 пресетов `DuePreset`** (`overdue`, `today`, `tomorrow`, `next_7_days`,
+  `no_due`, `has_due`): границы вычисляются в Rust из явного `now` через
+  DST-безопасный `domain::events::start_of_day` в целевом часовом поясе
+  `viewer_tz` (личный пояс при `mine_for`/`user_id` или в Telegram с fallback
+  на `household.timezone`) и `household_today` для вседневных событий. В SQL
+  выполняется раздельное сравнение `due_at` и `due_date` (использует
+  `items_due_idx` и `items_due_date_idx`). `overdue` всегда исключает
+  `ListKind::Events` и вседневные задачи на сегодня; `today` охватывает весь
+  локальный календарный день; `today`/`tomorrow`/`next_7_days` исключают уже
+  прошедшие события (`events`).
+- **5 режимов `SearchSort`:** `default` (при непустом `q` — `rank DESC,
+  sort_due ASC, id ASC`; без `q` — `sort_due ASC, id ASC`), `due_asc`,
+  `priority_desc`, `created_desc`, `updated_desc`. Поле `rank` вычисляется во
+  всех режимах.
+- **Расширенный `SearchCursor`** (base64url JSON): включает `sort`,
+  `has_query` и якоря выбранной сортировки (`rank`, `due`, `priority`,
+  `created_at`, `updated_at`, `id`); несовместимые курсоры отклоняются (`422`),
+  legacy-курсоры `v0.3.2` (`{rank, due, id}`) остаются совместимыми в
+  `default`.
+- **Построитель запросов (`sqlx::QueryBuilder`):** общий конструктор `WHERE`
+  обслуживает две проекции — курсорную `items::search` (1..50, для REST API) и
+  постраничную `items::list_filtered_page` (`COUNT(*)` + `LIMIT/OFFSET` без
+  потолка 50, для Telegram UI).
+- Удалённые элементы, удалённые и архивные списки и (по умолчанию) выполненные
+  исключаются.
 - Русская морфология: `simple` не делает стемминг; подстроки ищутся через
   `strpos(lower(...))`, поэтому поиск работает и без `pg_trgm`.
 
@@ -877,7 +949,9 @@ slot_time: time | null — время суток серии при заданн�
 | `invites` (used, revoked, expired) | 365 дней | retention job. |
 | `audit_events` | 365 дней | retention job. |
 
-Purge удаляет связанные подзадачи, теги, события и черновики. Отменить
+Purge удаляет связанные подзадачи, теги, события, черновики и сохранённые
+виды (`ON DELETE CASCADE`). Личные `saved_views` удаляются физически сразу в
+транзакции `members::detach` при выходе или удалении участника. Отменить
 удаление после истечения срока нельзя: данные удалены физически.
 
 ## 11. Транзакции
@@ -887,7 +961,7 @@ Purge удаляет связанные подзадачи, теги, событ
 | Применение черновика | Все элементы + события + outbox. |
 | Завершение задачи | Статус + событие + следующий срок. |
 | Очистка выполненных | Все выбранные элементы + события. |
-| Удаление участника | Назначения + приглашения + доступ. |
+| Удаление участника | Назначения + приглашения + доступ + личные `saved_views`. |
 | Подтверждение приглашения | Использование кода + создание пользователя. |
 | Создание household | Household + owner + три списка. |
 | Отправка уведомления | `notification_deliveries` + outbox. |
@@ -944,16 +1018,27 @@ CREATE INDEX outbox_chat_message_idx
 -- events
 CREATE INDEX item_events_item_created_idx
   ON item_events (item_id, created_at DESC);
+
+-- saved_views (0030)
+CREATE UNIQUE INDEX saved_views_household_name_uq
+  ON saved_views (household_id, lower(name))
+  WHERE scope = 'household';
+CREATE UNIQUE INDEX saved_views_personal_name_uq
+  ON saved_views (household_id, owner_user_id, lower(name))
+  WHERE scope = 'personal';
+CREATE INDEX saved_views_household_scope_idx
+  ON saved_views (household_id, scope, owner_user_id, created_at, id);
 ```
 
 ## 13. Миграции
 
 - Инструмент: `sqlx migrate`.
-- Имена: `0001_init.sql`, `0002_indexes.sql`, `0003_identity.sql` и далее по
-  номеру.
+- Имена: `0001_init.sql`, `0002_indexes.sql`, `0003_identity.sql`, …,
+  `0030_saved_views.sql`.
 - Применяются при старте под `pg_advisory_lock` или командой `tasklerq migrate`.
 - Схема expand/contract: добавление → двойная запись/чтение → удаление в
-  следующем релизе.
+  следующем релизе. Например, `0030_saved_views.sql` строго аддитивна и
+  позволяет откатить образ на `v0.3.2` (`MIGRATOR.set_ignore_missing(true)`).
 - Откат приложения — на предыдущий образ; схема остаётся совместимой.
 - Разрушительные изменения не выполняются в одном релизе с кодом, который
   перестаёт использовать старые поля.

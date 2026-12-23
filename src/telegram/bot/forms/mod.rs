@@ -28,8 +28,8 @@ pub use actions::{on_action, on_text};
 pub use editor::screen as editor_screen;
 pub use view::view;
 
+pub(super) use crate::domain::search::MAX_QUERY;
 pub(super) use crate::domain::validation::MAX_INPUT_QUANTITY;
-pub(super) const MAX_QUERY: usize = 100;
 
 // ---------------------------------------------------------------------
 // Хранение формы
@@ -235,19 +235,32 @@ async fn default_tasks_list(ctx: &mut Ctx<'_>) -> Result<List, Fail> {
 }
 
 /// Показать результаты нового поиска. `on_error` — экран, на котором остаётся
-/// пользователь, если запрос слишком длинный.
+/// пользователь, если запрос невалиден.
 pub async fn search(ctx: &mut Ctx<'_>, text: &str, on_error: Screen) -> Result<(), Fail> {
+    if text.contains('\0') {
+        ctx.banner("Запрос содержит недопустимый символ.");
+        return ctx.present(on_error).await;
+    }
     if text.chars().count() > MAX_QUERY {
         ctx.banner(format!(
             "Запрос слишком длинный: не больше {MAX_QUERY} символов."
         ));
         return ctx.present(on_error).await;
     }
+    let (status, filter) = match on_error {
+        Screen::Results { status, filter, .. } => {
+            let next_filter = filter
+                .map(|spec| Box::new(super::model::results_filter(text, status, Some(&spec))));
+            (status, next_filter)
+        }
+        _ => (super::model::StatusFilter::Open, None),
+    };
     clear(ctx).await?;
     ctx.present(Screen::Results {
         query: text.to_owned(),
-        status: super::model::StatusFilter::Open,
+        status,
         page: 0,
+        filter,
     })
     .await
 }

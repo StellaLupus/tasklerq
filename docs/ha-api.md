@@ -33,7 +33,13 @@
 | `POST` | `/api/v1/items/{id}/undo` | `ha:write` | Отменить последнее действие над позицией. |
 | `GET` | `/api/v1/snapshot` | `ha:read` | Инкрементальный снапшот для координатора. |
 | `GET` | `/api/v1/calendar` | `ha:read` | Вхождения за интервал (включая `mine_for`). |
-| `GET` | `/api/v1/search` | `ha:read` | Поиск и фильтры позиций (включая `mine_for`). |
+| `GET` | `/api/v1/search` | `ha:read` | Поиск и расширенная фильтрация позиций (включая `mine_for`, `due`, `sort`). |
+| `GET` | `/api/v1/views` | `ha:read` | Список сохранённых видов (`household` и при `?user_id=` — `personal`). |
+| `POST` | `/api/v1/views` | `ha:write` | Создать сохранённый вид (`household` или `personal`). |
+| `GET` | `/api/v1/views/{id}` | `ha:read` | Получить сохранённый вид. |
+| `PATCH` | `/api/v1/views/{id}` | `ha:write` | Переименовать и/или обновить `filter` сохранённого вида. |
+| `DELETE` | `/api/v1/views/{id}` | `ha:write` | Удалить сохранённый вид. |
+| `GET` | `/api/v1/views/{id}/items` | `ha:read` | Выполнить сохранённый вид (курсорная пагинация). |
 | `POST` | `/api/v1/capture` | `capture:write` | Внешний capture текста. |
 | `POST` | `/api/v1/captures/{id}/confirm` | `capture:write` | Подтвердить черновик. |
 | `POST` | `/api/v1/captures/{id}/cancel` | `capture:write` | Отменить черновик. |
@@ -63,9 +69,9 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 | Scope | Что разрешает |
 | --- | --- |
-| `ha:read` | `GET /household`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`, `GET /search`. |
-| `ha:write` | `POST/PATCH/DELETE` списков и позиций, `complete`, `reopen`, `undo` позиции. |
-| `capture:write` | Все `/capture` и `/captures/*`. Не даёт доступа к спискам и позициям. |
+| `ha:read` | `GET /household`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`, `GET /search`, `GET /views`, `GET /views/{id}`, `GET /views/{id}/items`. |
+| `ha:write` | `POST/PATCH/DELETE` списков, позиций и сохранённых видов (`/views*`), `complete`, `reopen`, `undo` позиции. |
+| `capture:write` | Все `/capture` и `/captures/*`. Не даёт доступа к спискам, позициям и видам. |
 
 Компоненту нужен токен со всеми тремя scope, если он использует capture;
 для read-only дашборда достаточно `ha:read`.
@@ -75,7 +81,7 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | Заголовок | Где обязателен | Правила |
 | --- | --- | --- |
 | `Authorization` | Всегда | `Bearer <token>`. |
-| `Content-Type` | Тела с JSON (`POST /lists`, `PATCH /lists/{id}`, `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /capture`), а также непустые тела `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`, `POST /captures/undo-last`) | Для обязательного JSON — `application/json` (параметры вроде `charset` допускаются axum). Для эндпоинтов с `OptionalApiJson`: пустое или состоящее только из ASCII-пробелов тело принимается при любом `Content-Type` или без него как отсутствие тела; непустое тело требует `application/json` или `application/<tchar>+json` (регистронезависимо, параметры вроде `charset` допустимы), иначе `415`. |
+| `Content-Type` | Тела с JSON (`POST /lists`, `PATCH /lists/{id}`, `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /views`, `PATCH /views/{id}`, `POST /capture`), а также непустые тела `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`, `POST /captures/undo-last`) | Для обязательного JSON — `application/json` (параметры вроде `charset` допускаются axum). Для эндпоинтов с `OptionalApiJson`: пустое или состоящее только из ASCII-пробелов тело принимается при любом `Content-Type` или без него как отсутствие тела; непустое тело требует `application/json` или `application/<tchar>+json` (регистронезависимо, параметры вроде `charset` допустимы), иначе `415`. |
 | `Idempotency-Key` | Нет; только `POST /capture` | 1..128 видимых ASCII-символов (`0x21..0x7E`, без пробелов). Пустой = без ключа. Несколько заголовков → `422`. |
 | `X-Request-Id` | Нет | 1..128 символов `[A-Za-z0-9._:-]`. Валидное значение возвращается в ответе; невалидное заменяется сгенерированным UUIDv7. |
 
@@ -151,18 +157,21 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 - битый JSON или неверные типы в теле `POST /lists`, `PATCH /lists/{id}`,
   `POST /lists/{id}/items`, `PATCH /items/{id}` → `400`/`415`/`422` с
   текстовым телом axum (`Json` rejection), без конверта;
-- на `POST /capture` (`ApiJson`) и на эндпоинтах с `OptionalApiJson`
-  (`POST /captures/undo-last`, `DELETE /items/{id}`,
-  `POST /items/{id}/{complete,reopen,undo}`) отказы тела перехвачены и
-  всегда отдают единый JSON-конверт `{"error": ...}`:
+- на `POST /capture`, `POST /views`, `PATCH /views/{id}` (`ApiJson`) и на
+  эндпоинтах с `OptionalApiJson` (`POST /captures/undo-last`,
+  `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`) отказы тела
+  перехвачены и всегда отдают единый JSON-конверт `{"error": ...}`:
   - битый JSON, невалидный тип/UUID или неизвестное поле (там, где включён
-    `deny_unknown_fields`: `CaptureRequest` и `UndoLastRequest`) →
-    `422 validation_error`;
+    `deny_unknown_fields`: `CaptureRequest`, `UndoLastRequest` и
+    `UpdateSavedViewRequest`) → `422 validation_error`;
   - непустое тело без `application/json` (или `application/<tchar>+json`
     для `OptionalApiJson`) → `415 unsupported_media_type`;
   - превышение лимита тела (`16 КиБ` на `POST /capture` и
     `POST /captures/undo-last`; стандартный лимит axum `2 МиБ` на
-    `/items/{id}/*`) → `413 payload_too_large`.
+    `/items/{id}/*` и `/views*`) → `413 payload_too_large`.
+- на маршрутах `/api/v1/views/{id}` и `/api/v1/views/{id}/items` невалидный
+  UUID в пути `{id}` тоже разбирается вручную и отдаёт JSON-конверт
+  `422 validation_error`, а не `400` с текстовым телом.
 
 Клиенту стоит обрабатывать оба варианта: наличие `error.code` и «сырой»
 текст с 4xx.
@@ -1757,23 +1766,64 @@ Scope: `capture:write` (проверяется через `CaptureAuth` **до**
 
 Scope: `ha:read`.
 
-Поиск и фильтрация позиций по всем неудалённым и неархивным спискам household
-с курсорной пагинацией.
+Поиск и расширенная фильтрация позиций по всем неудалённым и неархивным спискам
+household с курсорной пагинацией. Параметры строки запроса разбираются через
+`RawQuery` + `url::form_urlencoded`:
+
+- **Повторяющиеся ключи:** `tag` и `priority` можно передавать несколько раз
+  (`?tag=дом&tag=срочно&priority=urgent&priority=high`).
+- **Дубликаты одиночных ключей** (`q`, `status`, `list_kind`, `list_id`,
+  `assignee_user_id`, `mine_for`, `unassigned`, `due`, `due_from`, `due_to`,
+  `sort`, `limit`, `cursor`) отклоняются с `422 validation_error`.
+- **Неизвестные query-ключи** игнорируются (обратная совместимость).
 
 Query-параметры (все необязательны):
 
 | Параметр | Тип | Описание |
 | --- | --- | --- |
-| `q` | string | Текстовый запрос: ищет по `title`, `notes`, именам тегов и заголовкам подзадач. Пустая или пробельная строка игнорируется. |
+| `q` | string | Текстовый запрос (до `200` символов после `trim`, NUL-символ запрещён): ищет по `title`, `notes`, именам тегов и заголовкам подзадач без учёта регистра. Пустая или пробельная строка игнорируется. Длиннее 200 символов → `422`. |
 | `status` | string | `open` (по умолчанию), `done` или `all`. Любое другое значение → `422`. |
+| `list_kind` | string | Тип списка: `tasks`, `shopping`, `checklist` или `events`. Нельзя комбинировать `mine_for` с `list_kind != tasks` (`422`). |
 | `list_id` | uuid | Фильтр по конкретному списку. Невалидный UUID → `422`. |
-| `assignee_user_id` | uuid | Буквальный фильтр по исполнителю (`assignee_user_id = <uuid>`). Нельзя передавать одновременно с `mine_for` (`422`). Невалидный UUID → `422`. |
-| `mine_for` | uuid | Персональная выборка «мои задачи» активного участника: позиции с `assignee_user_id = mine_for` или `assignee_user_id = null` только в неархивных списках вида `tasks` (покупки, чек-листы и события не попадают). Нельзя комбинировать с `assignee_user_id` (`422`, `mine_for and assignee_user_id cannot be combined`). Невалидный, чужой, удалённый или несуществующий UUID → `422`. |
-| `tag` | string | Точное совпадение имени тега без учёта регистра. Пустая или пробельная строка игнорируется. |
-| `due_from` | string | Включающее начало диапазона сроков: RFC 3339 (точный момент) или `YYYY-MM-DD` (локальная полночь в timezone household). |
-| `due_to` | string | Исключающий конец диапазона сроков: RFC 3339 (точный момент) или `YYYY-MM-DD` (локальная полночь следующего дня в timezone household, т.е. указанная дата включается целиком). |
+| `assignee_user_id` | uuid | Буквальный фильтр по исполнителю (`assignee_user_id = <uuid>`). Нельзя комбинировать с `mine_for` или `unassigned=true` (`422`). Невалидный UUID → `422`. |
+| `mine_for` | uuid | Персональная выборка «мои задачи» активного участника: позиции с `assignee_user_id = mine_for` или `assignee_user_id = null` только в неархивных списках вида `tasks` (покупки, чек-листы и события не попадают). Нельзя комбинировать с `assignee_user_id`, `unassigned=true` и `list_kind != tasks` (`422`). Невалидный, чужой, удалённый или несуществующий UUID → `422`. При `mine_for` для расчёта `due`, `due_from`/`due_to` и `sort_due` используется личный часовой пояс участника (`users.timezone`) с fallback на `household.timezone`. |
+| `unassigned` | string | `true` — только общие позиции без исполнителя (`assignee_user_id IS NULL`); `false` — без эффекта (no-op); любое другое значение → `422`. `unassigned=true` нельзя комбинировать с `assignee_user_id` или `mine_for` (`422`). |
+| `priority` | string (повторяемый) | Фильтр по приоритету: `low`, `normal`, `high`, `urgent`. При повторении срабатывает логика `OR` (дубликаты игнорируются). Неизвестное значение → `422`. |
+| `tag` | string (повторяемый) | Точное совпадение имени тега без учёта регистра; при повторении применяется логика `AND` (позиция должна иметь все перечисленные теги). Не более 10 тегов (проверяется до дедупликации), каждый 1..32 символа без управляющих символов. Пустые и пробельные значения `?tag=` игнорируются для обратной совместимости. |
+| `due` | string | Относительный пресет срока: `overdue`, `today`, `tomorrow`, `next_7_days`, `no_due`, `has_due`. Нельзя комбинировать с `due_from` или `due_to` (`422`). |
+| `due_from` | string | Включающее начало диапазона сроков: RFC 3339 (точный момент) или `YYYY-MM-DD` (локальная полночь в целевом часовом поясе). |
+| `due_to` | string | Исключающий конец диапазона сроков: RFC 3339 (точный момент) или `YYYY-MM-DD` (локальная полночь следующего дня в целевом часовом поясе, т.е. указанная дата включается целиком). `due_from >= due_to` допускается и возвращает пустую выдачу (`200`). |
+| `sort` | string | Режим сортировки: `default` (по умолчанию), `due_asc`, `priority_desc`, `created_desc`, `updated_desc`. |
 | `limit` | integer | Размер страницы `1..50`, по умолчанию `20`. Не целое или вне диапазона → `422`. |
-| `cursor` | string | Непрозрачный base64url-курсор из `next_cursor` предыдущей страницы. Невалидный курсор → `422`. |
+| `cursor` | string | Непрозрачный base64url-курсор из `next_cursor` предыдущей страницы. Невалидный или несовместимый с текущим `sort` / наличием `q` курсор → `422`. |
+
+Семантика относительных пресетов `due` (раздельное сравнение `due_at` и `due_date` в целевом часовом поясе — личном при `mine_for`, иначе `household.timezone`; для вседневных событий «сегодня» считается в `household.timezone`):
+
+- `overdue` — просроченные задачи (`due_at < now` или `due_date < today`);
+  **всегда исключает** события (`list_kind = events`) и вседневные задачи на
+  сегодня (`due_date = today`).
+- `today` — весь локальный календарный день `[today_start, tomorrow_start)`
+  (включая сегодняшние задачи со временем до `now` и вседневные задачи на
+  `today`) и не прошедшие события, пересекающие сегодняшний день.
+- `tomorrow` — завтрашний локальный день `[tomorrow_start, day_after_start)` и
+  не прошедшие события, пересекающие завтрашний день.
+- `next_7_days` — 7 календарных дней начиная с сегодняшнего
+  `[today_start, plus_7_start)` (`due_date IN [today, today + 6]`) и не
+  прошедшие события, начинающиеся до конца окна.
+- `no_due` — позиции без срока (`due_at IS NULL AND due_date IS NULL`).
+- `has_due` — позиции с любым сроком (`due_at IS NOT NULL OR due_date IS NOT NULL`).
+
+Режимы сортировки `sort` (во всех режимах `rank` продолжает вычисляться и
+возвращаться в `SearchItemResponse.rank`; для элементов без срока `sort_due`
+равен `9999-12-31`, для `due_date` — локальная полночь в целевом часовом поясе):
+
+| Значение `sort` | Порядок |
+| --- | --- |
+| `default` | При непустом `q`: `rank DESC, sort_due ASC, id ASC`; без `q`: `sort_due ASC, id ASC`. |
+| `due_asc` | `sort_due ASC, priority DESC, id ASC`. |
+| `priority_desc` | `priority DESC, sort_due ASC, id ASC` (`urgent` → `high` → `normal` → `low`). |
+| `created_desc` | `created_at DESC, id DESC`. |
+| `updated_desc` | `updated_at DESC, id DESC`. |
 
 Ответ `200` (`SearchResponse`):
 
@@ -1782,22 +1832,22 @@ Query-параметры (все необязательны):
 | `items` | array | нет | Массив `SearchItemResponse`: все поля `ItemResponse` (см. §4) плюс `list_name`, `list_kind`, `rank`. |
 | `items[].list_name` | string | нет | Название списка позиции. |
 | `items[].list_kind` | string | нет | Тип списка: `tasks`, `shopping`, `checklist`, `events`. |
-| `items[].rank` | number | нет | Релевантность совпадения. |
-| `next_cursor` | string | да | Курсор следующей страницы (`null`, если элементов меньше `limit`). |
+| `items[].rank` | number | нет | Релевантность совпадения (`0.0` без `q`). |
+| `next_cursor` | string | да | Курсор следующей страницы (`null`, если элементов меньше `limit`; при `items.len() == limit` всегда возвращается `Some`). |
 
 Правила:
 
 - Мягко удалённые позиции, удалённые и архивные списки в выдачу не попадают.
-- Порядок выдачи: `rank DESC`, затем срок по возрастанию (позиции без срока —
-  в конце), затем `id ASC`.
-- `next_cursor` возвращается, когда число найденных позиций достигло `limit`;
-  для следующей страницы передавайте его в параметре `cursor` с теми же
-  фильтрами.
+- `next_cursor` кодирует `sort`, `has_query` (признак наличия `q`) и якоря
+  выбранной сортировки. Передача курсора от другого `sort` или от запроса с
+  другим режимом `q` в `sort=default` отклоняется с `422`. Legacy-курсоры
+  `v0.3.2` (`{"rank":...,"due":...,"id":...}` без `sort` и `has_query`)
+  сохраняют совместимость в режиме `sort=default`.
 
 Пример запроса:
 
 ```http
-GET /api/v1/search?mine_for=019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f&status=open&limit=20
+GET /api/v1/search?list_kind=tasks&priority=urgent&priority=high&tag=%D0%B4%D0%BE%D0%BC&tag=%D1%81%D1%80%D0%BE%D1%87%D0%BD%D0%BE&due=next_7_days&sort=priority_desc&limit=20
 ```
 
 Пример ответа:
@@ -1812,7 +1862,7 @@ GET /api/v1/search?mine_for=019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f&status=open&lim
       "title": "Оплатить интернет",
       "notes": null,
       "status": "open",
-      "priority": "normal",
+      "priority": "urgent",
       "due_at": null,
       "due_date": "2026-11-05",
       "end_at": null,
@@ -1843,12 +1893,234 @@ GET /api/v1/search?mine_for=019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f&status=open&lim
 }
 ```
 
-Коды: `200`; `401`; `403`; `422` (неверный `status`/`limit`/`cursor`/
-`due_from`/`due_to`, невалидный UUID в `list_id`/`assignee_user_id`/`mine_for`,
-одновременные `mine_for` и `assignee_user_id`, чужой/удалённый/несуществующий
-`mine_for`); `500`.
+Коды: `200`; `401`; `403`; `422` (дубликат одиночного ключа, `q` > 200 или с
+NUL, > 10 тегов или невалидный тег, неверные `status`/`list_kind`/`priority`/
+`unassigned`/`due`/`sort`/`limit`/`cursor`/`due_from`/`due_to`, несовместимый
+курсор, невалидный UUID в `list_id`/`assignee_user_id`/`mine_for`, конфликты
+`due` + `due_from`/`due_to`, `mine_for` + `assignee_user_id`, `unassigned=true`
++ `assignee_user_id`/`mine_for`, `mine_for` + `list_kind != tasks`,
+чужой/удалённый/несуществующий `mine_for`); `500`.
 
-## 9. Чего в API нет
+## 9. Saved Views
+
+Сохранённые виды хранят именованную спецификацию фильтра `FilterSpec` в одной
+из двух областей видимости:
+
+- `household` — семейный вид (`owner_user_id = null`), видимый и редактируемый
+  всеми активными участниками и интеграцией;
+- `personal` — личный вид участника (`owner_user_id = <uuid>`), видимый и
+  редактируемый только при переданном совпадающем `?user_id=<owner_user_id>`.
+
+Общие правила:
+
+- Лимит: **не более 20 видов** в области `household` и **не более 20 личных
+  видов** на каждого участника. Превышение лимита и дубликат `lower(name)` в
+  той же области возвращают `409 conflict`.
+- `scope` и `owner_user_id` **неизменяемы** после создания.
+- На всех маршрутах с параметром `{id}` невалидный UUID в пути возвращает
+  JSON-конверт `422 validation_error`.
+- Единый опциональный query-параметр `?user_id=<uuid>` используется для
+  доступа к личным видам, вычисления динамического фильтра `assignee = "mine"`
+  и выбора личного часового пояса в `/items`. Неизвестные query-ключи
+  игнорируются; дубликат `user_id` → `422`.
+- **Строгий порядок проверок** (исключает утечку факта существования чужого
+  личного вида):
+  1. Проверка scope (`ha:read` / `ha:write` → `403`). Для `POST` и `PATCH`
+     scope проверяется в `FromRequestParts` **до** разбора тела `ApiJson`,
+     поэтому `403` всегда предшествует `422`/`415`/`413`.
+  2. Синтаксис `{id}`, `user_id`, `limit`, `cursor` → `422`.
+  3. Если передан `user_id` — проверка, что это активный участник household →
+     `422`.
+  4. Загрузка вида по `(household_id, id)` и проверка видимости `personal`
+     (`scope == "personal" => user_id == owner_user_id`): при несовпадении,
+     отсутствии `user_id` или чужом household — немедленный **`404`** (*до*
+     проверки `mine`).
+  5. Только для `GET /views/{id}/items`: если `filter.assignee == "mine"` и
+     `user_id` не передан → **`422`**.
+- **Мягкая деградация:** если сохранённый `filter` ссылается на позже
+  архивированный/удалённый список или ушедшего участника, `GET /views/{id}` и
+  `GET /views/{id}/items` работают без `500`/`422` (возвращают пустую выдачу),
+  а переименование через `PATCH` без поля `filter` остаётся доступным.
+
+### Объекты `SavedView` и `FilterSpec`
+
+`SavedView`:
+
+| Поле | Тип | Nullable | Описание |
+| --- | --- | --- | --- |
+| `id` | uuid | нет | Идентификатор вида. |
+| `household_id` | uuid | нет | Household. |
+| `scope` | string | нет | `household` или `personal`. |
+| `owner_user_id` | uuid | да | Владелец для `personal`; `null` для `household`. |
+| `name` | string | нет | Название (1..64 символа после нормализации). |
+| `filter` | object | нет | Спецификация `FilterSpec`. |
+| `created_at` | string | нет | RFC 3339 UTC. |
+| `updated_at` | string | нет | RFC 3339 UTC. |
+
+`FilterSpec` (все поля опциональны на входе; при сериализации `None` и пустые
+массивы опускаются):
+
+| Поле | Тип | По умолчанию | Описание |
+| --- | --- | --- | --- |
+| `q` | string | `null` | Поисковый запрос (до 200 символов, без NUL). |
+| `status` | string | `"open"` | `StatusQuery`: `"open"`, `"done"`, `"all"`. |
+| `list_kind` | string | `null` | `ListKind`: `"tasks"`, `"shopping"`, `"checklist"`, `"events"`. |
+| `list_id` | uuid | `null` | Конкретный список household (при записи проверяется видимость и совпадение с `list_kind`). |
+| `assignee` | string \| object | `"any"` | `AssigneeFilter`: `"any"`, `"mine"`, `"unassigned"` или `{"user": "<uuid>"}`. |
+| `priorities` | array[string] | `[]` | Массив `ItemPriority` (`"low"`, `"normal"`, `"high"`, `"urgent"`), дедуплицируется. |
+| `tags` | array[string] | `[]` | До 10 тегов (1..32 символа, без пустых и управляющих символов; приводятся к нижнему регистру, дедуплицируются; логика `AND`). |
+| `due` | string | `null` | `DuePreset`: `"overdue"`, `"today"`, `"tomorrow"`, `"next_7_days"`, `"no_due"`, `"has_due"`. Несовместим с `due_from`/`due_to`. |
+| `due_from` | string | `null` | RFC 3339 UTC, включающее начало диапазона. |
+| `due_to` | string | `null` | RFC 3339 UTC, исключающий конец диапазона. |
+| `sort` | string | `"default"` | `SearchSort`: `"default"`, `"due_asc"`, `"priority_desc"`, `"created_desc"`, `"updated_desc"`. |
+
+### 9.1 `GET /api/v1/views`
+
+Scope: `ha:read`. Опциональный `?user_id=<uuid>`.
+
+- Без `user_id`: возвращает только `household`-виды.
+- С `user_id`: проверяет активного участника (`422` иначе) и возвращает
+  `household`-виды + `personal`-виды этого участника.
+
+Ответ `200` (`SavedViewsResponse`):
+
+```json
+{
+  "views": [
+    {
+      "id": "019a1b2c-8e9f-7a0b-9c1d-4d5e6f708192",
+      "household_id": "019a1b2c-3d4e-7f60-8a9b-0c1d2e3f4a5b",
+      "scope": "household",
+      "owner_user_id": null,
+      "name": "Горящее",
+      "filter": {
+        "status": "open",
+        "list_kind": "tasks",
+        "assignee": "any",
+        "priorities": ["urgent", "high"],
+        "due": "next_7_days",
+        "sort": "priority_desc"
+      },
+      "created_at": "2026-11-01T10:00:00Z",
+      "updated_at": "2026-11-01T10:00:00Z"
+    }
+  ]
+}
+```
+
+Коды: `200`; `401`; `403`; `422` (невалидный/дублирующийся/чужой/удалённый
+`user_id`); `500`.
+
+### 9.2 `POST /api/v1/views`
+
+Scope: `ha:write` (проверяется до тела). `Content-Type: application/json`
+(`ApiJson`).
+
+Тело (`CreateSavedViewRequest`):
+
+| Поле | Тип | Обязательно | Ограничения |
+| --- | --- | --- | --- |
+| `name` | string | да | 1..64 символа после нормализации; уникально в области без учёта регистра. |
+| `scope` | string | да | `"household"` или `"personal"`. |
+| `owner_user_id` | uuid | для `personal` | Обязательно и должно быть активным участником при `scope = "personal"`; запрещено (должно быть `null`/опущено) при `scope = "household"` (`422`). |
+| `filter` | object | да | `FilterSpec`. Проверяется валидность, видимость `list_id` (неархивный, не удалённый, совпадает с `list_kind`), активность `assignee.user`, теги (без пустых). |
+
+Пример запроса:
+
+```json
+{
+  "name": "Мои срочные",
+  "scope": "personal",
+  "owner_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f",
+  "filter": {
+    "status": "open",
+    "assignee": "mine",
+    "priorities": ["urgent"],
+    "due": "today",
+    "sort": "due_asc"
+  }
+}
+```
+
+Ответ `201` — созданный `SavedView`.
+
+Коды: `201`; `401`; `403`; `409` (дубликат `lower(name)` в области или лимит
+20 видов); `413`; `415`; `422` (битый JSON, невалидный `filter`, пустой тег,
+`personal` без `owner_user_id`, `household` с `owner_user_id`, неактивный
+участник/список); `500`.
+
+### 9.3 `GET /api/v1/views/{id}`
+
+Scope: `ha:read`. Опциональный `?user_id=<uuid>`.
+
+Ответ `200` — объект `SavedView`.
+
+Коды: `200`; `401`; `403`; `404` (вид не найден, чужой household или чужой
+`personal`-вид без совпадающего `user_id`); `422` (невалидный `{id}` или
+невалидный/неактивный `user_id`); `500`.
+
+### 9.4 `PATCH /api/v1/views/{id}`
+
+Scope: `ha:write` (проверяется до тела). `Content-Type: application/json`
+(`ApiJson`). Опциональный `?user_id=<uuid>` (обязателен для `personal`).
+
+Тело (`UpdateSavedViewRequest`, **`#[serde(deny_unknown_fields)]`** — передача
+`scope`, `owner_user_id` или любого неизвестного поля возвращает `422` в
+стандартном JSON-конверте ошибок):
+
+| Поле | Тип | Обязательно | Описание |
+| --- | --- | --- | --- |
+| `name` | string | нет | Новое название (1..64, уникально в области без учёта регистра). |
+| `filter` | object | нет | Новая спецификация `FilterSpec`. Если поле опущено или `null`, текущий `filter` не перевалидируется (переименование вида с устаревшей ссылкой работает). |
+
+Пример запроса (переименование без изменения `filter`):
+
+```json
+{"name": "Срочное на неделю"}
+```
+
+Ответ `200` — обновлённый `SavedView`.
+
+Коды: `200`; `401`; `403`; `404` (нет вида или чужой `personal`); `409`
+(дубликат `lower(name)` в области); `413`; `415`; `422` (неизвестное поле,
+включая `scope`/`owner_user_id`, невалидный `{id}`/`user_id`/`name`/`filter`);
+`500`.
+
+### 9.5 `DELETE /api/v1/views/{id}`
+
+Scope: `ha:write`. Тела нет. Опциональный `?user_id=<uuid>` (обязателен для
+`personal`).
+
+Ответ `204` без тела.
+
+Коды: `204`; `401`; `403`; `404` (нет вида, уже удалён или чужой `personal`);
+`422` (невалидный `{id}` или `user_id`); `500`.
+
+### 9.6 `GET /api/v1/views/{id}/items`
+
+Scope: `ha:read`.
+
+Query-параметры (все необязательны; неизвестные игнорируются, дубликаты → `422`):
+
+| Параметр | Тип | Описание |
+| --- | --- | --- |
+| `user_id` | uuid | Активный участник household. Обязателен для `personal`-вида (иначе `404`) и для видов с `filter.assignee = "mine"` (иначе `422` после проверки видимости). При передаче используется личный часовой пояс участника (`users.timezone`, fallback `household.timezone`). |
+| `limit` | integer | Размер страницы `1..50`, по умолчанию `20`. |
+| `cursor` | string | Курсор из `next_cursor` предыдущей страницы. |
+
+Ответ `200` — `SearchResponse` (та же схема, что `GET /api/v1/search`).
+
+Пример запроса:
+
+```http
+GET /api/v1/views/019a1b2c-8e9f-7a0b-9c1d-4d5e6f708192/items?user_id=019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f&limit=20
+```
+
+Коды: `200`; `401`; `403`; `404` (вид не найден или чужой `personal` —
+проверяется до `mine`); `422` (невалидный `{id}`/`user_id`/`limit`/`cursor`,
+вид с `assignee = "mine"` без `user_id`); `500`.
+
+## 10. Чего в API нет
 
 Чтобы клиент не изобретал несуществующие вызовы:
 
@@ -1865,7 +2137,7 @@ GET /api/v1/search?mine_for=019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f&status=open&lim
 | Отдельный заголовок версии API | Версия зашита в путь `/api/v1`. |
 | `Retry-After` на успешных ответах | Только на `429` и `409` с занятым ключом. |
 
-## 10. Минимальный сценарий клиента
+## 11. Минимальный сценарий клиента
 
 1. `GET /household` — получить timezone и `household.id` для `unique_id`.
 2. `GET /snapshot?calendar_end=<today+horizon>` без `since` — полная
