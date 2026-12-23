@@ -3,8 +3,14 @@
 use crate::support;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use axum::Router;
+use axum::http::{Method, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use serde_json::{Value, json};
 use support::TestHousehold;
 use support::telegram::{Harness, buttons};
 use tasklerq::domain::error::DomainError;
@@ -12,7 +18,9 @@ use tasklerq::domain::models::{Actor, ItemPriority, ListKind, UserRole};
 use tasklerq::domain::search::{
     AssigneeFilter, DuePreset, FilterSpec, SearchFilters, SearchSort, StatusQuery, decode_cursor,
 };
-use tasklerq::storage::repositories::items;
+use tasklerq::http::router::{AppState, build_router};
+use tasklerq::security_audit::Audit;
+use tasklerq::storage::repositories::{items, lists};
 use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1008,7 +1016,7 @@ async fn search_finds_an_event_by_title() {
     assert_eq!(hits[0].list_kind, ListKind::Events);
 }
 
-// 0009-events 8.4: строка события в результатах поиска без отметки выполнения.
+// 0009-events 8.4 / 0024 5.1: строка события в результатах поиска без отметки выполнения и без количества.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn event_row_in_search_results_has_no_completion_mark() {
     let db = support::db().await;
@@ -1032,17 +1040,40 @@ async fn event_row_in_search_results_has_no_completion_mark() {
     )
     .await;
 
+    // Для контраста: покупка с количеством получает суффикс количества в строке поиска.
+    let mut shopping = support::new_item(household.shopping_list_id, "Чай на собрание");
+    shopping.quantity = Some(2.0);
+    shopping.unit = Some("шт".into());
+    support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        shopping,
+    )
+    .await;
+
     bot.press("Поиск").await;
     bot.text("собрание").await;
-    let labels: Vec<String> = buttons(&bot.screen())
+    let all_labels: Vec<String> = buttons(&bot.screen())
         .into_iter()
         .map(|(label, _)| label)
+        .collect();
+    let event_labels: Vec<String> = all_labels
+        .iter()
         .filter(|label| label.contains("Родительское собрание"))
+        .cloned()
         .collect();
     assert_eq!(
-        labels,
+        event_labels,
         vec!["Родительское собрание · Календарь".to_owned()],
-        "an event row must not carry the open-task or done mark: {labels:?}"
+        "an event row must not carry completion mark or quantity: {event_labels:?}"
+    );
+    assert!(
+        all_labels
+            .iter()
+            .any(|label| label == "Чай на собрание · Покупки · 2 шт"),
+        "shopping row should still include quantity for contrast: {all_labels:?}"
     );
 }
 
@@ -1348,6 +1379,44 @@ async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezone
     )
     .await;
 
+    // F1: вседневное событие на 2026-11-02 (без end_date) — различает bounds.household_today и bounds.today.
+    let mut today_all_day_event =
+        support::new_item(household.events_list_id, "Вседневное событие сегодня");
+    today_all_day_event.due_date = NaiveDate::from_ymd_opt(2026, 11, 2);
+    let today_all_day_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        today_all_day_event,
+    )
+    .await;
+
+    // F1: timed-событие через полночь (2026-11-02 23:30 MSK = 20:30 UTC, без end_at -> +1ч до 00:30 MSK 3 ноя).
+    let mut midnight_event =
+        support::new_item(household.events_list_id, "Позднее событие через полночь");
+    midnight_event.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 20, 30, 0).unwrap());
+    let midnight_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        midnight_event,
+    )
+    .await;
+
+    // F1: событие на 2026-11-09 — за границей next_7_days для 2026-11-02.
+    let mut day7_event = support::new_item(household.events_list_id, "Событие через 7 дней");
+    day7_event.due_date = NaiveDate::from_ymd_opt(2026, 11, 9);
+    let day7_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        day7_event,
+    )
+    .await;
+
     let mut conn = db.pool.acquire().await.expect("connection");
     let run_preset = |preset: DuePreset| SearchFilters {
         spec: FilterSpec {
@@ -1372,7 +1441,7 @@ async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezone
     let ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
     assert_eq!(ids, HashSet::from([yesterday_all_day.id, today_morning.id]));
 
-    // Today: все сегодняшние задачи (09:00, 18:00, вседневная) + продолжающееся многодневное событие; без завершившегося утром.
+    // Today: все сегодняшние задачи (09:00, 18:00, вседневная) + сегодняшние/продолжающиеся события; без завершившегося утром.
     let (hits, _) = items::search(
         &mut conn,
         household.household_id,
@@ -1391,10 +1460,12 @@ async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezone
             today_morning.id,
             today_evening.id,
             multiday_event.id,
+            today_all_day_event.id,
+            midnight_event.id,
         ])
     );
 
-    // Tomorrow: завтрашняя задача + многодневное событие (идёт и завтра) + завтрашнее событие.
+    // Tomorrow: завтрашняя задача + многодневное событие + завтрашнее событие + событие через полночь (COALESCE(end_at, due_at + 1h) > tomorrow_start).
     let (hits, _) = items::search(
         &mut conn,
         household.household_id,
@@ -1408,10 +1479,15 @@ async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezone
     let ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
     assert_eq!(
         ids,
-        HashSet::from([tomorrow_all_day.id, multiday_event.id, tomorrow_event.id])
+        HashSet::from([
+            tomorrow_all_day.id,
+            multiday_event.id,
+            tomorrow_event.id,
+            midnight_event.id,
+        ])
     );
 
-    // Next7Days: [2026-11-02..2026-11-09) + непрошедшие события до 2026-11-09; без yesterday_all_day, day7, past_morning_event, yesterday_event.
+    // Next7Days: [2026-11-02..2026-11-09) + непрошедшие события до 2026-11-09; без yesterday_all_day, day7, day7_event, past_morning_event, yesterday_event.
     let (hits, _) = items::search(
         &mut conn,
         household.household_id,
@@ -1433,6 +1509,8 @@ async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezone
             day6.id,
             multiday_event.id,
             tomorrow_event.id,
+            today_all_day_event.id,
+            midnight_event.id,
         ])
     );
 
@@ -1478,6 +1556,9 @@ async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezone
             past_morning_event.id,
             multiday_event.id,
             tomorrow_event.id,
+            today_all_day_event.id,
+            midnight_event.id,
+            day7_event.id,
         ])
     );
 
@@ -1505,6 +1586,10 @@ async fn search_due_presets_handle_tasks_events_and_viewer_vs_household_timezone
     assert!(
         vlat_today_ids.contains(&multiday_event.id),
         "multiday event ending 2026-11-03 is still active"
+    );
+    assert!(
+        vlat_today_ids.contains(&today_all_day_event.id),
+        "all-day event on 2026-11-02 is still not past in household tz (Europe/Moscow = 2026-11-02)"
     );
 
     let (vlat_overdue, _) = items::search(
@@ -1551,13 +1636,22 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
     // Без срока -> sort_due = 9999-12-31.
     let d = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, d).await;
 
-    // Задаём детерминированные created_at / updated_at.
+    // F2: дополнительный элемент с равными created_at (с c), updated_at (с b),
+    // а также due_at/priority (с c), чтобы все tie-breaker ветки пересекали границу страниц.
+    let mut e = support::new_item(household.tasks_list_id, "Убрать на кухне");
+    e.notes = Some("свежее молоко".into());
+    e.priority = ItemPriority::High;
+    e.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap());
+    let e = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, e).await;
+
+    // Задаём детерминированные created_at / updated_at (c и e имеют равный created_at, b и e — равный updated_at).
     let mut conn = db.pool.acquire().await.expect("connection");
     let timestamps = [
         (a.id, 1_i64, 4_i64),
         (b.id, 2_i64, 2_i64),
         (c.id, 3_i64, 1_i64),
         (d.id, 4_i64, 3_i64),
+        (e.id, 3_i64, 2_i64),
     ];
     for (id, created_min, updated_min) in timestamps {
         sqlx::query("UPDATE items SET created_at = $2, updated_at = $3 WHERE id = $1")
@@ -1569,7 +1663,7 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
             .expect("update timestamps");
     }
 
-    // Хелпер: собрать все страницы с limit = 2.
+    // Хелпер: собрать все страницы с limit = 1 (F2: каждый переход пересекает границу страниц).
     async fn collect_all(
         conn: &mut sqlx::PgConnection,
         household_id: Uuid,
@@ -1579,12 +1673,12 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
         let mut filters = SearchFilters {
             spec,
             viewer_user_id: None,
-            limit: 2,
+            limit: 1,
             cursor: None,
         };
         let mut all = Vec::new();
         let mut first_cursor = None;
-        for _ in 0..10 {
+        for _ in 0..20 {
             let (hits, next) = items::search(
                 conn,
                 household_id,
@@ -1609,7 +1703,7 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
         (all, first_cursor)
     }
 
-    // 1. Default без q: sort_due ASC, id ASC -> b/c (Nov 3, id ASC), a (Nov 5), d (no due).
+    // 1. Default без q: sort_due ASC, id ASC -> b/c/e (Nov 3, id ASC), a (Nov 5), d (no due).
     let (hits, default_no_q_cursor) = collect_all(
         &mut conn,
         household.household_id,
@@ -1620,15 +1714,15 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
         },
     )
     .await;
-    let mut nov3 = [b.id, c.id];
+    let mut nov3 = [b.id, c.id, e.id];
     nov3.sort();
     assert_eq!(
         hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
-        vec![nov3[0], nov3[1], a.id, d.id]
+        vec![nov3[0], nov3[1], nov3[2], a.id, d.id]
     );
     assert!(hits.iter().all(|h| h.rank == 0.0));
 
-    // 2. Default с q: title matches (b, a) раньше notes-only (c, d).
+    // 2. Default с q: title matches (b, a) раньше notes-only (c, d, e).
     let (hits, default_with_q_cursor) = collect_all(
         &mut conn,
         household.household_id,
@@ -1640,12 +1734,14 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
         },
     )
     .await;
-    assert_eq!(hits.len(), 4);
+    assert_eq!(hits.len(), 5);
     assert!(hits[0].rank > hits[2].rank);
     let top2: HashSet<Uuid> = hits[..2].iter().map(|h| h.item.id).collect();
     assert_eq!(top2, HashSet::from([a.id, b.id]));
+    let all_ids: HashSet<Uuid> = hits.iter().map(|h| h.item.id).collect();
+    assert_eq!(all_ids, HashSet::from([a.id, b.id, c.id, d.id, e.id]));
 
-    // 3. DueAsc: sort_due ASC, priority DESC, id ASC -> b (Nov 3, Urgent), c (Nov 3, High), a (Nov 5, Low), d (no due, Urgent).
+    // 3. DueAsc: sort_due ASC, priority DESC, id ASC -> b (Nov 3, Urgent), c/e (Nov 3, High, id ASC), a (Nov 5, Low), d (no due, Urgent).
     let (hits, due_asc_cursor) = collect_all(
         &mut conn,
         household.household_id,
@@ -1657,14 +1753,16 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
         },
     )
     .await;
+    let mut ce_asc = [c.id, e.id];
+    ce_asc.sort();
     assert_eq!(
         hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
-        vec![b.id, c.id, a.id, d.id]
+        vec![b.id, ce_asc[0], ce_asc[1], a.id, d.id]
     );
     // rank сохраняется даже при не-Default сортировке.
     assert!(hits.iter().all(|h| h.rank > 0.0));
 
-    // 4. PriorityDesc: priority DESC, sort_due ASC, id ASC -> b (Urgent, Nov 3), d (Urgent, no due), c (High, Nov 3), a (Low, Nov 5).
+    // 4. PriorityDesc: priority DESC, sort_due ASC, id ASC -> b (Urgent, Nov 3), d (Urgent, no due), c/e (High, Nov 3, id ASC), a (Low, Nov 5).
     let (hits, _) = collect_all(
         &mut conn,
         household.household_id,
@@ -1677,10 +1775,10 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
     .await;
     assert_eq!(
         hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
-        vec![b.id, d.id, c.id, a.id]
+        vec![b.id, d.id, ce_asc[0], ce_asc[1], a.id]
     );
 
-    // 5. CreatedDesc: d (4), c (3), b (2), a (1).
+    // 5. CreatedDesc: d (4), c/e (3, id DESC), b (2), a (1).
     let (hits, _) = collect_all(
         &mut conn,
         household.household_id,
@@ -1691,12 +1789,15 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
         },
     )
     .await;
+    let mut ce_desc = [c.id, e.id];
+    ce_desc.sort();
+    ce_desc.reverse();
     assert_eq!(
         hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
-        vec![d.id, c.id, b.id, a.id]
+        vec![d.id, ce_desc[0], ce_desc[1], b.id, a.id]
     );
 
-    // 6. UpdatedDesc: a (4), d (3), b (2), c (1).
+    // 6. UpdatedDesc: a (4), d (3), b/e (2, id DESC), c (1).
     let (hits, _) = collect_all(
         &mut conn,
         household.household_id,
@@ -1707,9 +1808,12 @@ async fn search_all_five_sorts_cursor_pagination_and_rank_preservation() {
         },
     )
     .await;
+    let mut be_desc = [b.id, e.id];
+    be_desc.sort();
+    be_desc.reverse();
     assert_eq!(
         hits.iter().map(|h| h.item.id).collect::<Vec<_>>(),
-        vec![a.id, d.id, b.id, c.id]
+        vec![a.id, d.id, be_desc[0], be_desc[1], c.id]
     );
 
     // Несовместимый курсор: другой sort и другой has_query -> Validation.
@@ -1785,8 +1889,10 @@ async fn list_filtered_page_handles_over_50_items_and_clamps_page() {
     let owner = household.owner();
     let now = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
 
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let mut created_ids = Vec::with_capacity(55);
     for idx in 0..55_u32 {
-        support::create_item(
+        let item = support::create_item(
             &db.pool,
             &household,
             household.tasks_list_id,
@@ -1794,68 +1900,86 @@ async fn list_filtered_page_handles_over_50_items_and_clamps_page() {
             support::new_item(household.tasks_list_id, &format!("Пункт списка {idx:02}")),
         )
         .await;
+        sqlx::query("UPDATE items SET created_at = $2 WHERE id = $1")
+            .bind(item.id)
+            .bind(now + Duration::seconds(i64::from(idx)))
+            .execute(&mut *conn)
+            .await
+            .expect("deterministic created_at");
+        created_ids.push(item.id);
     }
+    // Ожидаемый порядок CreatedDesc: от idx=54 к idx=0.
+    let expected_desc: Vec<Uuid> = created_ids.into_iter().rev().collect();
 
-    let mut conn = db.pool.acquire().await.expect("connection");
-    let spec = FilterSpec {
-        q: Some("Пункт списка".into()),
-        sort: SearchSort::CreatedDesc,
-        ..FilterSpec::default()
-    };
+    // F3: проверяем и с q (CTE candidates), и с q: None (без CTE candidates).
+    for q in [Some("Пункт списка".to_owned()), None] {
+        let spec = FilterSpec {
+            q,
+            sort: SearchSort::CreatedDesc,
+            ..FilterSpec::default()
+        };
 
-    // Первая страница.
-    let first = items::list_filtered_page(
-        &mut conn,
-        household.household_id,
-        "Europe/Moscow",
-        "Europe/Moscow",
-        now,
-        &spec,
-        None,
-        0,
-        8,
-    )
-    .await
-    .expect("first page");
-    assert_eq!(first.total, 55);
-    assert_eq!(first.page, 0);
-    assert_eq!(first.hits.len(), 8);
+        // Первая страница.
+        let first = items::list_filtered_page(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &spec,
+            None,
+            0,
+            8,
+        )
+        .await
+        .expect("first page");
+        assert_eq!(first.total, 55);
+        assert_eq!(first.page, 0);
+        let first_ids: Vec<Uuid> = first.hits.iter().map(|h| h.item.id).collect();
+        assert_eq!(first_ids, expected_desc[0..8]);
 
-    // Последняя страница (7-я, индекс 6): 55 - 48 = 7 элементов (без потолка 50).
-    let last = items::list_filtered_page(
-        &mut conn,
-        household.household_id,
-        "Europe/Moscow",
-        "Europe/Moscow",
-        now,
-        &spec,
-        None,
-        6,
-        8,
-    )
-    .await
-    .expect("last page");
-    assert_eq!(last.total, 55);
-    assert_eq!(last.page, 6);
-    assert_eq!(last.hits.len(), 7);
+        // Последняя страница (7-я, индекс 6): 55 - 48 = 7 элементов (без потолка 50).
+        let last = items::list_filtered_page(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &spec,
+            None,
+            6,
+            8,
+        )
+        .await
+        .expect("last page");
+        assert_eq!(last.total, 55);
+        assert_eq!(last.page, 6);
+        let last_ids: Vec<Uuid> = last.hits.iter().map(|h| h.item.id).collect();
+        assert_eq!(last_ids, expected_desc[48..55]);
+        assert!(
+            first_ids.iter().all(|id| !last_ids.contains(id)),
+            "first and last pages must be disjoint"
+        );
 
-    // Запрос за пределами числа страниц clamp-ится к последней странице.
-    let clamped = items::list_filtered_page(
-        &mut conn,
-        household.household_id,
-        "Europe/Moscow",
-        "Europe/Moscow",
-        now,
-        &spec,
-        None,
-        99,
-        8,
-    )
-    .await
-    .expect("clamped page");
-    assert_eq!(clamped.total, 55);
-    assert_eq!(clamped.page, 6);
-    assert_eq!(clamped.hits.len(), 7);
+        // Запрос за пределами числа страниц clamp-ится к последней странице.
+        let clamped = items::list_filtered_page(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &spec,
+            None,
+            99,
+            8,
+        )
+        .await
+        .expect("clamped page");
+        assert_eq!(clamped.total, 55);
+        assert_eq!(clamped.page, 6);
+        let clamped_ids: Vec<Uuid> = clamped.hits.iter().map(|h| h.item.id).collect();
+        assert_eq!(clamped_ids, last_ids);
+    }
 
     // Пустая выборка -> total = 0, page = 0.
     let empty_spec = FilterSpec {
@@ -1880,6 +2004,11 @@ async fn list_filtered_page_handles_over_50_items_and_clamps_page() {
     assert!(empty.hits.is_empty());
 
     // page_size == 0 -> Validation.
+    let invalid_spec = FilterSpec {
+        q: Some("Пункт списка".into()),
+        sort: SearchSort::CreatedDesc,
+        ..FilterSpec::default()
+    };
     assert!(matches!(
         items::list_filtered_page(
             &mut conn,
@@ -1887,7 +2016,7 @@ async fn list_filtered_page_handles_over_50_items_and_clamps_page() {
             "Europe/Moscow",
             "Europe/Moscow",
             now,
-            &spec,
+            &invalid_spec,
             None,
             0,
             0,
@@ -1926,4 +2055,835 @@ async fn telegram_household(pool: &sqlx::PgPool, telegram_id: i64) -> TestHouseh
         shopping_list_id: list("shopping").await,
         events_list_id: list("events").await,
     }
+}
+
+fn app_with_clock(pool: &sqlx::PgPool, now: chrono::DateTime<Utc>) -> Router {
+    build_router(
+        AppState::new(pool.clone(), Audit::new(pool.clone())).with_clock(Arc::new(move || now)),
+    )
+}
+
+fn response_ids(body: &Value) -> Vec<Uuid> {
+    body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|entry| {
+            Uuid::parse_str(entry["id"].as_str().expect("id string")).expect("valid item uuid")
+        })
+        .collect()
+}
+
+fn assert_validation_error(status: StatusCode, body: &Value, context: &str) {
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422 for {context}, got {status} with body {body}"
+    );
+    assert_eq!(
+        body["error"]["code"], "validation_error",
+        "expected validation_error envelope for {context}, got {body}"
+    );
+    assert!(
+        body["error"]["message"].is_string(),
+        "expected string error.message for {context}, got {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_search_due_presets_with_fixed_clock() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+
+    // 2026-11-02 10:00 MSK = 2026-11-02 07:00 UTC.
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 7, 0, 0).unwrap();
+    let app = app_with_clock(&db.pool, now);
+
+    let mut yesterday_all_day = support::new_item(household.tasks_list_id, "Вчерашняя вседневная");
+    yesterday_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 1);
+    let yesterday_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        yesterday_all_day,
+    )
+    .await;
+
+    let mut today_all_day = support::new_item(household.tasks_list_id, "Сегодняшняя вседневная");
+    today_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 2);
+    let today_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        today_all_day,
+    )
+    .await;
+
+    // 09:00 MSK = 06:00 UTC (до now).
+    let mut today_morning = support::new_item(household.tasks_list_id, "Сегодня 09:00");
+    today_morning.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 6, 0, 0).unwrap());
+    let today_morning = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        today_morning,
+    )
+    .await;
+
+    // 18:00 MSK = 15:00 UTC (после now).
+    let mut today_evening = support::new_item(household.tasks_list_id, "Сегодня 18:00");
+    today_evening.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap());
+    let today_evening = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        today_evening,
+    )
+    .await;
+
+    let mut tomorrow_all_day = support::new_item(household.tasks_list_id, "Завтрашняя");
+    tomorrow_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 3);
+    let tomorrow_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        tomorrow_all_day,
+    )
+    .await;
+
+    let mut day6 = support::new_item(household.tasks_list_id, "Через 6 дней");
+    day6.due_date = NaiveDate::from_ymd_opt(2026, 11, 8);
+    let day6 =
+        support::create_item(&db.pool, &household, household.tasks_list_id, &owner, day6).await;
+
+    let mut day7 = support::new_item(household.tasks_list_id, "Через 7 дней");
+    day7.due_date = NaiveDate::from_ymd_opt(2026, 11, 9);
+    let day7 =
+        support::create_item(&db.pool, &household, household.tasks_list_id, &owner, day7).await;
+
+    let no_due = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        support::new_item(household.tasks_list_id, "Без срока"),
+    )
+    .await;
+
+    let mut yesterday_event = support::new_item(household.events_list_id, "Вчерашнее событие");
+    yesterday_event.due_date = NaiveDate::from_ymd_opt(2026, 11, 1);
+    let yesterday_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        yesterday_event,
+    )
+    .await;
+
+    // 08:00–09:00 MSK = 05:00–06:00 UTC (уже завершилось к 10:00 MSK).
+    let mut past_morning_event =
+        support::new_item(household.events_list_id, "Завершившееся утром событие");
+    past_morning_event.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 5, 0, 0).unwrap());
+    past_morning_event.end_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 6, 0, 0).unwrap());
+    let past_morning_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        past_morning_event,
+    )
+    .await;
+
+    let mut multiday_event = support::new_item(household.events_list_id, "Многодневное событие");
+    multiday_event.due_date = NaiveDate::from_ymd_opt(2026, 11, 1);
+    multiday_event.end_date = NaiveDate::from_ymd_opt(2026, 11, 3);
+    let multiday_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        multiday_event,
+    )
+    .await;
+
+    let mut tomorrow_event = support::new_item(household.events_list_id, "Завтрашнее событие");
+    tomorrow_event.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap());
+    let tomorrow_event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        tomorrow_event,
+    )
+    .await;
+
+    let get_ids = |preset: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let (status, body) = support::request(
+                &app,
+                Method::GET,
+                &format!("/api/v1/search?due={preset}&limit=50"),
+                Some(&token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "due={preset} failed: {body}");
+            response_ids(&body).into_iter().collect::<HashSet<_>>()
+        }
+    };
+
+    assert_eq!(
+        get_ids("overdue").await,
+        HashSet::from([yesterday_all_day.id, today_morning.id])
+    );
+    assert_eq!(
+        get_ids("today").await,
+        HashSet::from([
+            today_all_day.id,
+            today_morning.id,
+            today_evening.id,
+            multiday_event.id,
+        ])
+    );
+    assert_eq!(
+        get_ids("tomorrow").await,
+        HashSet::from([tomorrow_all_day.id, multiday_event.id, tomorrow_event.id])
+    );
+    assert_eq!(
+        get_ids("next_7_days").await,
+        HashSet::from([
+            today_all_day.id,
+            today_morning.id,
+            today_evening.id,
+            tomorrow_all_day.id,
+            day6.id,
+            multiday_event.id,
+            tomorrow_event.id,
+        ])
+    );
+    assert_eq!(get_ids("no_due").await, HashSet::from([no_due.id]));
+    assert_eq!(
+        get_ids("has_due").await,
+        HashSet::from([
+            yesterday_all_day.id,
+            today_all_day.id,
+            today_morning.id,
+            today_evening.id,
+            tomorrow_all_day.id,
+            day6.id,
+            day7.id,
+            yesterday_event.id,
+            past_morning_event.id,
+            multiday_event.id,
+            tomorrow_event.id,
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_search_multi_filters_unassigned_list_kind_and_compat() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 7, 0, 0).unwrap();
+    let app = app_with_clock(&db.pool, now);
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let checklist_list = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Checklist,
+        "Сборы",
+        now,
+    )
+    .await
+    .expect("checklist list");
+
+    let mut task_urgent_unassigned =
+        support::new_item(household.tasks_list_id, "Срочная общая задача");
+    task_urgent_unassigned.priority = ItemPriority::Urgent;
+    task_urgent_unassigned.tags = vec!["Дом".into(), "Срочно".into()];
+    let task_urgent_unassigned = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        task_urgent_unassigned,
+    )
+    .await;
+
+    let mut task_high_assigned =
+        support::new_item(household.tasks_list_id, "Важная назначенная задача");
+    task_high_assigned.priority = ItemPriority::High;
+    task_high_assigned.assignee_user_id = Some(household.member_id);
+    task_high_assigned.tags = vec!["дом".into(), "срочно".into()];
+    let task_high_assigned = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        task_high_assigned,
+    )
+    .await;
+
+    let mut task_one_tag = support::new_item(household.tasks_list_id, "Задача с одним тегом");
+    task_one_tag.priority = ItemPriority::Urgent;
+    task_one_tag.tags = vec!["дом".into()];
+    let task_one_tag = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        task_one_tag,
+    )
+    .await;
+
+    let mut shopping_item = support::new_item(household.shopping_list_id, "Молоко");
+    shopping_item.priority = ItemPriority::Urgent;
+    shopping_item.tags = vec!["дом".into(), "срочно".into()];
+    let shopping_item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &owner,
+        shopping_item,
+    )
+    .await;
+
+    let checklist_item = support::create_item(
+        &db.pool,
+        &household,
+        checklist_list.id,
+        &owner,
+        support::new_item(checklist_list.id, "Взять паспорт"),
+    )
+    .await;
+
+    let mut event_item = support::new_item(household.events_list_id, "Встреча");
+    event_item.due_at = Some(now + Duration::hours(3));
+    let event_item = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &owner,
+        event_item,
+    )
+    .await;
+
+    // Мульти-tag (AND), мульти-priority, list_kind=tasks.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?list_kind=tasks&priority=urgent&priority=high&tag=%D0%B4%D0%BE%D0%BC&tag=%D1%81%D1%80%D0%BE%D1%87%D0%BD%D0%BE",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        response_ids(&body).into_iter().collect::<HashSet<_>>(),
+        HashSet::from([task_urgent_unassigned.id, task_high_assigned.id])
+    );
+
+    // Пустой ?tag=, unassigned=false (no-op) и неизвестные query-ключи -> 200.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?tag=&tag=%20%20&unassigned=false&unknown=1&extra=foo&limit=50",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        response_ids(&body).into_iter().collect::<HashSet<_>>(),
+        HashSet::from([
+            task_urgent_unassigned.id,
+            task_high_assigned.id,
+            task_one_tag.id,
+            shopping_item.id,
+            checklist_item.id,
+            event_item.id,
+        ])
+    );
+
+    // unassigned=true -> только элементы без исполнителя.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?list_kind=tasks&unassigned=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        response_ids(&body).into_iter().collect::<HashSet<_>>(),
+        HashSet::from([task_urgent_unassigned.id, task_one_tag.id])
+    );
+
+    // Все 4 значения list_kind: tasks, shopping, checklist, events.
+    for (kind, expected) in [
+        (
+            "tasks",
+            HashSet::from([
+                task_urgent_unassigned.id,
+                task_high_assigned.id,
+                task_one_tag.id,
+            ]),
+        ),
+        ("shopping", HashSet::from([shopping_item.id])),
+        ("checklist", HashSet::from([checklist_item.id])),
+        ("events", HashSet::from([event_item.id])),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/search?list_kind={kind}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "list_kind={kind}: {body}");
+        assert_eq!(
+            response_ids(&body).into_iter().collect::<HashSet<_>>(),
+            expected,
+            "list_kind={kind}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_search_sorts_rank_legacy_cursor_and_cursor_validation() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
+    let app = app_with_clock(&db.pool, now);
+
+    let mut a = support::new_item(household.tasks_list_id, "Купить молоко");
+    a.priority = ItemPriority::Low;
+    a.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 5, 10, 0, 0).unwrap());
+    let a = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, a).await;
+
+    let mut b = support::new_item(household.tasks_list_id, "Молоко и хлеб");
+    b.priority = ItemPriority::Urgent;
+    b.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap());
+    let b = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, b).await;
+
+    let mut c = support::new_item(household.tasks_list_id, "Проверить холодильник");
+    c.notes = Some("Есть ли молоко".into());
+    c.priority = ItemPriority::High;
+    c.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap());
+    let c = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, c).await;
+
+    let mut d = support::new_item(household.tasks_list_id, "Заказ продуктов");
+    d.notes = Some("молоко 2 литра".into());
+    d.priority = ItemPriority::Urgent;
+    let d = support::create_item(&db.pool, &household, household.tasks_list_id, &owner, d).await;
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    for (id, created_min, updated_min) in [
+        (a.id, 1_i64, 4_i64),
+        (b.id, 2_i64, 2_i64),
+        (c.id, 3_i64, 1_i64),
+        (d.id, 4_i64, 3_i64),
+    ] {
+        sqlx::query("UPDATE items SET created_at = $2, updated_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(now + Duration::minutes(created_min))
+            .bind(now + Duration::minutes(updated_min))
+            .execute(&mut *conn)
+            .await
+            .expect("update timestamps");
+    }
+
+    let q_milk = "%D0%BC%D0%BE%D0%BB%D0%BE%D0%BA%D0%BE";
+
+    // 1. default без q: sort_due ASC, id ASC; rank == 0.0.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?sort=default",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut nov3 = [b.id, c.id];
+    nov3.sort();
+    assert_eq!(response_ids(&body), vec![nov3[0], nov3[1], a.id, d.id]);
+    assert!(
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["rank"].as_f64() == Some(0.0))
+    );
+
+    // 2. default с q: title-совпадения (a, b) выше notes-only (c, d); rank > 0.0.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?q={q_milk}&sort=default"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let default_q_ids = response_ids(&body);
+    assert_eq!(default_q_ids.len(), 4);
+    assert_eq!(
+        default_q_ids[..2].iter().copied().collect::<HashSet<_>>(),
+        HashSet::from([a.id, b.id])
+    );
+    let items_arr = body["items"].as_array().unwrap();
+    assert!(items_arr[0]["rank"].as_f64().unwrap() > items_arr[2]["rank"].as_f64().unwrap());
+
+    // 3–6. Остальные 4 сортировки с q (rank > 0.0) и без q (rank == 0.0).
+    let expected_sorts = [
+        ("due_asc", vec![b.id, c.id, a.id, d.id]),
+        ("priority_desc", vec![b.id, d.id, c.id, a.id]),
+        ("created_desc", vec![d.id, c.id, b.id, a.id]),
+        ("updated_desc", vec![a.id, d.id, b.id, c.id]),
+    ];
+    for (sort, expected) in expected_sorts {
+        let (status, with_q) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/search?q={q_milk}&sort={sort}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "sort={sort} with q: {with_q}");
+        assert_eq!(response_ids(&with_q), expected, "sort={sort} with q");
+        assert!(
+            with_q["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["rank"].as_f64().unwrap_or(0.0) > 0.0),
+            "rank must be > 0.0 for sort={sort} with q"
+        );
+
+        let (status, without_q) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/search?sort={sort}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "sort={sort} without q: {without_q}");
+        assert_eq!(response_ids(&without_q), expected, "sort={sort} without q");
+        assert!(
+            without_q["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["rank"].as_f64() == Some(0.0)),
+            "rank must be 0.0 for sort={sort} without q"
+        );
+    }
+
+    // Контракт next_cursor на полной странице (items.len() == limit -> next_cursor.is_some()).
+    let (status, page1) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?sort=priority_desc&limit=2",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    assert_eq!(response_ids(&page1), vec![b.id, d.id]);
+    let cursor1 = page1["next_cursor"]
+        .as_str()
+        .expect("full page must return next_cursor")
+        .to_owned();
+
+    let (status, page2) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?sort=priority_desc&limit=2&cursor={cursor1}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    assert_eq!(response_ids(&page2), vec![c.id, a.id]);
+    let cursor2 = page2["next_cursor"]
+        .as_str()
+        .expect("exact full final page must still return next_cursor")
+        .to_owned();
+
+    let (status, page3) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?sort=priority_desc&limit=2&cursor={cursor2}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page3}");
+    assert!(response_ids(&page3).is_empty());
+    assert!(page3["next_cursor"].is_null());
+
+    // Legacy-курсор v0.3.2 (только {"rank","due","id"}, без sort и has_query) принимается в sort=default.
+    let legacy_cursor = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "rank": 0.0,
+            "due": "2026-11-03T10:00:00Z",
+            "id": nov3[1],
+        }))
+        .expect("legacy json"),
+    );
+    let (status, after_legacy) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?sort=default&cursor={legacy_cursor}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "legacy cursor failed: {after_legacy}"
+    );
+    assert_eq!(response_ids(&after_legacy), vec![a.id, d.id]);
+
+    // Несовместимые курсоры -> 422 в JSON-конверте.
+    // 1) sort не совпадает (priority_desc -> created_desc).
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?sort=created_desc&cursor={cursor1}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_validation_error(status, &body, "mismatched cursor sort");
+
+    // 2) has_query не совпадает: курсор от q=...&sort=default передан без q.
+    let (status, q_page1) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?q={q_milk}&sort=default&limit=2"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{q_page1}");
+    let q_cursor = q_page1["next_cursor"].as_str().expect("q cursor");
+
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?sort=default&cursor={q_cursor}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_validation_error(status, &body, "cursor with q used without q");
+
+    // 3) has_query не совпадает в обратную сторону: курсор от sort=default без q передан с q.
+    let (status, no_q_page1) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?sort=default&limit=2",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{no_q_page1}");
+    let no_q_cursor = no_q_page1["next_cursor"].as_str().expect("no_q cursor");
+
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?q={q_milk}&sort=default&cursor={no_q_cursor}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_validation_error(status, &body, "cursor without q used with q");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_search_rejects_incompatible_and_invalid_params_with_422() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap();
+    let app = app_with_clock(&db.pool, now);
+
+    let uid = household.owner_id;
+    let long_q = "a".repeat(201);
+    let eleven_tags = (1..=11)
+        .map(|i| format!("tag=t{i}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let invalid_queries = [
+        "due=today&due_from=2026-12-01".to_owned(),
+        "due=today&due_to=2026-12-02".to_owned(),
+        format!("unassigned=true&assignee_user_id={uid}"),
+        format!("mine_for={uid}&unassigned=true"),
+        format!("mine_for={uid}&assignee_user_id={uid}"),
+        format!("mine_for={uid}&list_kind=shopping"),
+        "unassigned=yes".to_owned(),
+        format!("q={long_q}"),
+        eleven_tags,
+        "sort=due_asc&sort=created_desc".to_owned(),
+        "limit=5&limit=10".to_owned(),
+        "list_kind=tasks&list_kind=shopping".to_owned(),
+    ];
+
+    for query in invalid_queries {
+        let (status, body) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/search?{query}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_validation_error(status, &body, &query);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_search_mine_for_uses_member_timezone() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let owner = household.owner();
+    let token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+
+    // У household пояс Europe/Moscow, у member — Asia/Vladivostok.
+    sqlx::query("UPDATE users SET timezone = 'Asia/Vladivostok' WHERE id = $1")
+        .bind(household.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("set member timezone");
+
+    // 2026-11-02 18:00 UTC = 21:00 MSK (2 ноя) и 04:00 VLAT (3 ноя).
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 18, 0, 0).unwrap();
+    let app = app_with_clock(&db.pool, now);
+
+    // Вседневная задача на 2 ноя: в Москве сегодня, во Владивостоке уже вчера.
+    let mut nov2_all_day = support::new_item(household.tasks_list_id, "Задача на 2 ноября");
+    nov2_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 2);
+    nov2_all_day.assignee_user_id = Some(household.member_id);
+    let nov2_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        nov2_all_day,
+    )
+    .await;
+
+    // Вседневная задача на 3 ноя: во Владивостоке сегодня (sort_due = 2026-11-02 14:00 UTC),
+    // в Москве завтра (sort_due = 2026-11-02 21:00 UTC).
+    let mut nov3_all_day = support::new_item(household.tasks_list_id, "Задача на 3 ноября");
+    nov3_all_day.due_date = NaiveDate::from_ymd_opt(2026, 11, 3);
+    nov3_all_day.assignee_user_id = Some(household.member_id);
+    let nov3_all_day = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        nov3_all_day,
+    )
+    .await;
+
+    // Задача со временем 16:00 UTC (19:00 MSK 2 ноя / 02:00 VLAT 3 ноя):
+    // в VLAT sort_due(nov3_all_day) = 14:00 UTC < 16:00 UTC, поэтому nov3_all_day идёт ПЕРВОЙ;
+    // в MSK sort_due(nov3_all_day) = 21:00 UTC > 16:00 UTC.
+    let mut nov2_late_utc = support::new_item(household.tasks_list_id, "Задача в 16:00 UTC");
+    nov2_late_utc.due_at = Some(Utc.with_ymd_and_hms(2026, 11, 2, 16, 0, 0).unwrap());
+    let nov2_late_utc = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        nov2_late_utc,
+    )
+    .await;
+
+    let member_id = household.member_id;
+
+    // mine_for + due=today: границы today и sort_due вычисляются в Asia/Vladivostok.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?mine_for={member_id}&due=today"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        response_ids(&body),
+        vec![nov3_all_day.id, nov2_late_utc.id],
+        "expected VLAT today bounds and VLAT sort_due ordering (nov3_all_day before nov2_late_utc)"
+    );
+
+    // Без mine_for используется пояс household (Europe/Moscow).
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?due=today",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        response_ids(&body),
+        vec![nov2_all_day.id, nov2_late_utc.id],
+        "without mine_for household Europe/Moscow bounds must be used"
+    );
+
+    // mine_for + due_from/due_to (YYYY-MM-DD): 2026-11-03 в VLAT = [2026-11-02 14:00Z, 2026-11-03 14:00Z).
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?mine_for={member_id}&due_from=2026-11-03&due_to=2026-11-03"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        response_ids(&body),
+        vec![nov3_all_day.id, nov2_late_utc.id],
+        "due_from/due_to with mine_for must be interpreted in Asia/Vladivostok"
+    );
+
+    // Без mine_for: 2026-11-03 в MSK = [2026-11-02 21:00Z, 2026-11-03 21:00Z) -> только nov3_all_day.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/search?due_from=2026-11-03&due_to=2026-11-03",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(response_ids(&body), vec![nov3_all_day.id]);
 }
