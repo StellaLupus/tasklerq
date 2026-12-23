@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::row::{ITEM_COLUMNS, ItemRow, hydrate_many};
 use crate::domain::error::DomainError;
 use crate::domain::models::{Item, ItemStatus, ListKind};
-use crate::domain::search::{SearchCursor, SearchFilters};
+use crate::domain::search::{SearchCursor, SearchFilters, SearchSort};
 
 /// Результат поиска.
 #[derive(Debug, Clone)]
@@ -142,15 +142,19 @@ pub async fn search(
 ) -> Result<(Vec<SearchHit>, Option<String>), DomainError> {
     filters.validate()?;
 
-    let (cursor_rank, cursor_due, cursor_id) = match &filters.cursor {
-        Some(cursor) => (Some(cursor.rank), Some(cursor.due), Some(cursor.id)),
-        None => (None, None, None),
-    };
     let query = filters
         .q
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty());
+    if let Some(cursor) = &filters.cursor {
+        cursor.validate_for(SearchSort::Default, query.is_some())?;
+    }
+
+    let (cursor_rank, cursor_due, cursor_id) = match &filters.cursor {
+        Some(cursor) => (Some(cursor.rank), cursor.due, Some(cursor.id)),
+        None => (None, None, None),
+    };
     let tag = filters
         .tag
         .as_deref()
@@ -224,8 +228,13 @@ pub async fn search(
         rows.last()
             .map(|row| {
                 crate::domain::search::encode_cursor(&SearchCursor {
+                    sort: SearchSort::Default,
+                    has_query: Some(query.is_some()),
                     rank: row.rank,
-                    due: row.sort_due,
+                    due: Some(row.sort_due),
+                    priority: None,
+                    created_at: None,
+                    updated_at: None,
                     id: row.id,
                 })
             })
