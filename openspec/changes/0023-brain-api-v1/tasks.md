@@ -14,8 +14,8 @@
 
 ## 3. Документация и итоговая проверка
 
-- [ ] 3.1 Обновить `docs/ha-api.md` (поля `author_user_id`, `assignee_user_id`, `actor_user_id`, `source`, тело и ошибки `undo-last`, обновлённые правила пустого/непустого тела в §1.4, §4.5–§4.8, §7.5, параметры `mine_for` в `/search` и `/calendar`, отдельный раздел `GET /api/v1/search`) и `docs/roadmap.md` (зафиксировать перенос основного голосового оркестратора в `services/brain` и актуальность задела `user_identities`/`user_aliases`).
-- [ ] 3.2 Прогнать `bash scripts/check.sh` и `openspec validate 0023-brain-api-v1 --strict` — все проверки проходят без ошибок.
+- [x] 3.1 Обновить `docs/ha-api.md` (поля `author_user_id`, `assignee_user_id`, `actor_user_id`, `source`, тело и ошибки `undo-last`, обновлённые правила пустого/непустого тела в §1.4, §4.5–§4.8, §7.5, параметры `mine_for` в `/search` и `/calendar`, отдельный раздел `GET /api/v1/search`) и `docs/roadmap.md` (зафиксировать перенос основного голосового оркестратора в `services/brain` и актуальность задела `user_identities`/`user_aliases`).
+- [x] 3.2 Прогнать `bash scripts/check.sh` и `openspec validate 0023-brain-api-v1 --strict` — все проверки проходят без ошибок.
 
 ## Workflow follow-up
 
