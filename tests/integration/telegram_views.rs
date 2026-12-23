@@ -150,6 +150,16 @@ async fn menu_has_views_button_next_to_settings_and_four_built_in_presets_filter
     )
     .await;
 
+    let shopping_no_due = new_item(hh.shopping_list_id, "Хлеб без срока");
+    create_item(
+        &db.pool,
+        &hh,
+        hh.shopping_list_id,
+        &hh.owner(),
+        shopping_no_due,
+    )
+    .await;
+
     let mut done_urgent = new_item(hh.tasks_list_id, "Выполненная срочная");
     done_urgent.priority = ItemPriority::Urgent;
     let done_urgent = create_item(&db.pool, &hh, hh.tasks_list_id, &hh.owner(), done_urgent).await;
@@ -202,11 +212,13 @@ async fn menu_has_views_button_next_to_settings_and_four_built_in_presets_filter
     assert!(!screen.contains("Обычное дело"), "{screen}");
     bot.press("⬅️ Назад").await;
 
-    // 6. «📅 Без срока»: только открытая задача без срока (без покупок и событий).
+    // 6. «📅 Без срока»: только открытая задача без срока (без покупок, событий и выполненных).
     bot.press("📅 Без срока").await;
     let screen = bot.screen();
     assert!(screen.contains("Задача без срока"), "{screen}");
     assert!(!screen.contains("Молоко из покупок"), "{screen}");
+    assert!(!screen.contains("Хлеб без срока"), "{screen}");
+    assert!(!screen.contains("Выполненная срочная"), "{screen}");
     assert!(!screen.contains("Прошедший созвон"), "{screen}");
     assert!(!screen.contains("Обычное дело"), "{screen}");
 }
@@ -366,8 +378,8 @@ async fn saved_views_crud_isolation_breadcrumbs_and_stale_archived_list() {
     );
 
     // 3. Со 2-й страницы «Горящее» открыть карточку -> проверить крошки и [⬅️ Назад]/[🏠 Меню]
-    // -> открыть «📅 Срок» (крошки с «Горящее») -> открыть «✏️ Править» (крошки с «Горящее»)
-    // -> вернуться «⬅️ Назад» на 2-ю страницу «Горящее».
+    // -> открыть «📅 Срок» (крошки с «Горящее») -> открыть «🗑 Удалить» (крошки с «Горящее»)
+    // -> открыть «✏️ Править» (крошки с «Горящее») -> вернуться «⬅️ Назад» на 2-ю страницу «Горящее».
     petya.press("Горящее").await;
     petya.press("→").await;
     petya.assert_screen_contains("Страница 2 из 2");
@@ -378,16 +390,20 @@ async fn saved_views_crud_isolation_breadcrumbs_and_stale_archived_list() {
         .expect("task on page 2")
         .0;
     petya.press(&item_btn).await;
-    petya.assert_screen_contains("Горящее");
+    petya.assert_screen_contains("<h3>Виды › Горящее ›");
     petya.assert_has_button("⬅️ Назад");
     petya.assert_has_button("🏠 Меню");
 
     petya.press("📅 Срок").await;
-    petya.assert_screen_contains("Горящее");
+    petya.assert_screen_contains("<h3>Виды › Горящее ›");
+    petya.press("⬅️ Назад").await;
+
+    petya.press("🗑 Удалить").await;
+    petya.assert_screen_contains("<h3>Виды › Горящее ›");
     petya.press("⬅️ Назад").await;
 
     petya.press("✏️ Править").await;
-    petya.assert_screen_contains("Горящее");
+    petya.assert_screen_contains("<h3>Виды › Горящее ›");
     petya.press("✖ Отмена").await;
 
     petya.press("⬅️ Назад").await;

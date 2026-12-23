@@ -1021,9 +1021,14 @@ async fn admin_export_includes_saved_views_without_secrets_or_deleted_user_orpha
 
     let json = serde_json::to_value(&export).expect("serialize export");
     let serialized = serde_json::to_string(&json).expect("json string");
+    let token_hash = tasklerq::auth::tokens::hash_token(&raw_token);
     assert!(
         !serialized.contains(&raw_token),
         "export must not contain raw token"
+    );
+    assert!(
+        !serialized.contains(&token_hash),
+        "export must not contain token hash"
     );
     assert!(
         !serialized.contains("token_hash"),
