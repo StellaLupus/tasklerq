@@ -5518,3 +5518,181 @@ async fn rescheduling_a_multi_day_event_occurrence_keeps_its_length() {
     assert_eq!(moved.due_date, Some(date(2027, 3, 10)));
     assert_eq!(moved.end_date, Some(date(2027, 3, 12)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_cannot_delete_or_undo_another_members_voice_attributed_action() {
+    use tasklerq::domain::models::{Actor, ActorType, ItemSource, UserRole};
+    use tasklerq::http::api::integration_actor_for;
+    use uuid::Uuid;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+
+    // Второй участник с ролью member (A), помимо household.member (B) и owner.
+    let member_a_id = Uuid::now_v7();
+    let tg_id = support::next_telegram_id();
+    sqlx::query(
+        "INSERT INTO users (
+             id, household_id, telegram_user_id, telegram_chat_id, display_name,
+             role, settings, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $3, 'Member A', 'member', '{}'::jsonb, $4, $4)",
+    )
+    .bind(member_a_id)
+    .bind(household.household_id)
+    .bind(tg_id)
+    .bind(now)
+    .execute(&db.pool)
+    .await
+    .expect("insert member A");
+
+    let member_a = Actor::user(member_a_id, UserRole::Member);
+    let member_b = household.member();
+    let voice_a = integration_actor_for(ItemSource::HaVoice, Some(member_a_id));
+    let voice_integration = integration_actor_for(ItemSource::HaVoice, None);
+
+    let mut input = support::new_item(household.tasks_list_id, "Голосовая задача A");
+    input.source = ItemSource::HaVoice;
+    let created = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &voice_a,
+        input,
+    )
+    .await;
+    assert_eq!(created.created_by_user_id, Some(member_a_id));
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    // 1. Участник B (member) не может удалить голосовую задачу, созданную с created_by_user_id = A.
+    let delete_err = items::soft_delete(
+        &mut conn,
+        household.household_id,
+        &member_b,
+        created.id,
+        now,
+    )
+    .await
+    .expect_err("member B must not delete A's voice task");
+    assert!(
+        matches!(delete_err, DomainError::Forbidden(_)),
+        "expected Forbidden, got {delete_err:?}"
+    );
+    let still_open = items::get(&mut conn, household.household_id, created.id)
+        .await
+        .expect("task stays accessible");
+    assert!(still_open.deleted_at.is_none());
+
+    // 2. Голосовое завершение от имени A: member B получает can_undo = false и 403.
+    let action_at = Utc::now() + Duration::seconds(1);
+    let completed = items::complete(
+        &mut conn,
+        household.household_id,
+        &voice_a,
+        created.id,
+        None,
+        "Europe/Moscow",
+        action_at,
+    )
+    .await
+    .expect("voice complete");
+    assert_eq!(completed.completed_by_user_id, Some(member_a_id));
+
+    let latest = events::latest(&mut conn, household.household_id, created.id)
+        .await
+        .expect("latest event")
+        .expect("event exists");
+    assert_eq!(latest.event_type, EventType::Completed);
+    assert_eq!(latest.actor_user_id, Some(member_a_id));
+    assert_eq!(latest.actor_type, ActorType::Voice);
+
+    assert!(!items::can_undo(
+        latest.actor_user_id,
+        household.member_id,
+        UserRole::Member
+    ));
+    assert!(items::can_undo(
+        latest.actor_user_id,
+        member_a_id,
+        UserRole::Member
+    ));
+    assert!(items::can_undo(
+        latest.actor_user_id,
+        household.owner_id,
+        UserRole::Owner
+    ));
+
+    let undo_err = items::undo_last(
+        &mut conn,
+        household.household_id,
+        &member_b,
+        created.id,
+        action_at + Duration::seconds(1),
+    )
+    .await
+    .expect_err("member B must not undo A's voice completion");
+    assert!(
+        matches!(undo_err, DomainError::Forbidden(_)),
+        "expected Forbidden, got {undo_err:?}"
+    );
+
+    // Сам A может отменить своё голосовое действие.
+    let undone_by_a = items::undo_last(
+        &mut conn,
+        household.household_id,
+        &member_a,
+        created.id,
+        action_at + Duration::seconds(2),
+    )
+    .await
+    .expect("member A can undo their own voice completion");
+    assert_eq!(undone_by_a.status, ItemStatus::Open);
+
+    // Owner может отменить голосовое действие A.
+    let _ = items::complete(
+        &mut conn,
+        household.household_id,
+        &voice_a,
+        created.id,
+        None,
+        "Europe/Moscow",
+        action_at + Duration::seconds(3),
+    )
+    .await
+    .expect("second voice complete");
+    let undone_by_owner = items::undo_last(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        created.id,
+        action_at + Duration::seconds(4),
+    )
+    .await
+    .expect("owner can undo A's voice completion");
+    assert_eq!(undone_by_owner.status, ItemStatus::Open);
+
+    // Интеграционный актор может отменить голосовое действие A.
+    let _ = items::complete(
+        &mut conn,
+        household.household_id,
+        &voice_a,
+        created.id,
+        None,
+        "Europe/Moscow",
+        action_at + Duration::seconds(5),
+    )
+    .await
+    .expect("third voice complete");
+    let undone_by_integration = items::undo_last(
+        &mut conn,
+        household.household_id,
+        &voice_integration,
+        created.id,
+        action_at + Duration::seconds(6),
+    )
+    .await
+    .expect("integration actor can undo A's voice completion");
+    assert_eq!(undone_by_integration.status, ItemStatus::Open);
+}

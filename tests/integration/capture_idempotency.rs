@@ -1199,3 +1199,152 @@ async fn a_dropped_request_releases_the_key() {
     assert_eq!(ai.calls(), 2);
     assert_eq!(item_count(&db.pool, household.household_id).await, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_author_releases_idempotency_key_reservation() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Ok(shopping("молоко"))]);
+    let app = app(&db.pool, ai.clone());
+    let key = Uuid::now_v7().to_string();
+
+    let mut bad_payload = keyed(body("купить молоко", "ha_voice", "auto"), &key);
+    bad_payload["author_user_id"] = json!(foreign.owner_id);
+    let (status, _, json) = call_with_key(&app, &token, &key, bad_payload).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_validation(&json);
+    assert_eq!(ai.calls(), 0);
+    assert_eq!(request_count(&db.pool, household.household_id).await, 0);
+
+    let mut valid_payload = keyed(body("купить молоко", "ha_voice", "auto"), &key);
+    valid_payload["author_user_id"] = json!(household.member_id);
+    let (status, _, json) = call_with_key(&app, &token, &key, valid_payload).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["status"], "applied");
+    assert_eq!(ai.calls(), 1);
+    assert_eq!(item_count(&db.pool, household.household_id).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_key_with_different_author_or_missing_author_is_rejected() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Ok(shopping("молоко"))]);
+    let app = app(&db.pool, ai.clone());
+    let key = Uuid::now_v7().to_string();
+
+    let mut first_payload = keyed(body("купить молоко", "ha_voice", "auto"), &key);
+    first_payload["author_user_id"] = json!(household.owner_id);
+    let (status, _, first) = call_with_key(&app, &token, &key, first_payload).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+
+    let mut other_author = keyed(body("купить молоко", "ha_voice", "auto"), &key);
+    other_author["author_user_id"] = json!(household.member_id);
+    let (status, _, json) = call_with_key(&app, &token, &key, other_author).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_validation(&json);
+
+    let without_author = keyed(body("купить молоко", "ha_voice", "auto"), &key);
+    let (status, _, json) = call_with_key(&app, &token, &key, without_author).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_validation(&json);
+
+    assert_eq!(ai.calls(), 1);
+    assert_eq!(item_count(&db.pool, household.household_id).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_repeat_replays_after_author_is_deleted() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Ok(shopping("молоко"))]);
+    let app = app(&db.pool, ai.clone());
+    let key = Uuid::now_v7().to_string();
+
+    let mut payload = keyed(body("купить молоко", "ha_voice", "auto"), &key);
+    payload["author_user_id"] = json!(household.member_id);
+    let (status, _, first) = call_with_key(&app, &token, &key, payload.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+
+    sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+        .bind(household.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete author");
+
+    let (status, _, repeat) = call_with_key(&app, &token, &key, payload).await;
+    assert_eq!(status, StatusCode::OK, "{repeat}");
+    assert_eq!(
+        repeat, first,
+        "completed replay must succeed even after the author is deleted"
+    );
+    assert_eq!(ai.calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_of_legacy_response_without_assignee_user_id_defaults_to_null() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Ok(shopping("молоко"))]);
+    let app = app(&db.pool, ai.clone());
+    let key = Uuid::now_v7().to_string();
+    let capture_id = Uuid::now_v7();
+    let item_id = Uuid::now_v7();
+
+    let legacy_response = json!({
+        "capture_id": capture_id,
+        "status": "applied",
+        "fallback": false,
+        "speech": "Добавил покупку: молоко.",
+        "items": [{
+            "id": item_id,
+            "title": "молоко",
+            "list_id": household.shopping_list_id,
+            "kind": "shopping",
+            "due_date": null,
+            "due_at": null,
+            "end_date": null,
+            "end_at": null
+        }],
+        "draft_id": null,
+        "expires_at": null,
+        "clarifications": []
+    });
+
+    sqlx::query(
+        "INSERT INTO capture_requests (
+             household_id, source, idempotency_key, request_hash, capture_id,
+             response, created_at, completed_at
+         )
+         VALUES ($1, 'ha_voice', $2, $3, $4, $5, now(), now())",
+    )
+    .bind(household.household_id)
+    .bind(&key)
+    .bind(capture_request_hash("купить молоко", "ha_voice", "auto"))
+    .bind(capture_id)
+    .bind(&legacy_response)
+    .execute(&db.pool)
+    .await
+    .expect("insert legacy capture_requests row");
+
+    let payload = keyed(body("купить молоко", "ha_voice", "auto"), &key);
+    let (status, _, replayed) = call_with_key(&app, &token, &key, payload).await;
+
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["capture_id"], capture_id.to_string());
+    assert_eq!(replayed["items"][0]["id"], item_id.to_string());
+    assert!(
+        replayed["items"][0]
+            .as_object()
+            .expect("item object")
+            .contains_key("assignee_user_id"),
+        "replayed response must expose assignee_user_id: {replayed}"
+    );
+    assert_eq!(replayed["items"][0]["assignee_user_id"], Value::Null);
+    assert_eq!(ai.calls(), 0, "replay must not invoke LLM");
+}

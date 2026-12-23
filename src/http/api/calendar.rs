@@ -13,7 +13,7 @@ use crate::storage::repositories::{households, items};
 use super::super::error::ApiError;
 use super::super::router::AppState;
 use super::dto::CalendarResponse;
-use super::{connection, require_read};
+use super::{connection, ensure_active_member, parse_uuid, require_read};
 
 /// Параметры интервала.
 #[derive(Debug, Deserialize)]
@@ -22,6 +22,8 @@ pub struct CalendarQuery {
     pub start: Option<String>,
     /// Конец интервала, `YYYY-MM-DD` (исключающий).
     pub end: Option<String>,
+    /// Персональный фильтр по активному участнику.
+    pub mine_for: Option<String>,
 }
 
 /// `GET /api/v1/calendar`.
@@ -35,14 +37,22 @@ pub async fn calendar(
     let start = parse_date(query.start.as_deref(), "start")?;
     let end = parse_date(query.end.as_deref(), "end")?;
     calendar::validate_range(start, end)?;
+    let mine_for = parse_uuid(query.mine_for.as_deref(), "mine_for")?;
 
     let mut conn = connection(&state).await?;
+    if let Some(uid) = mine_for {
+        ensure_active_member(&mut conn, auth.household_id, uid, "mine_for").await?;
+    }
     let household = households::get(&mut conn, auth.household_id).await?;
     let timezone = parse_timezone(&household.timezone)?;
     let items = items::calendar_items(&mut conn, auth.household_id).await?;
 
     let mut events = Vec::new();
-    for item in &items {
+    for item in items.iter().filter(|entry| {
+        mine_for.is_none_or(|uid| {
+            entry.item.assignee_user_id.is_none() || entry.item.assignee_user_id == Some(uid)
+        })
+    }) {
         events.extend(calendar::expand_item(item, start, end, timezone)?);
     }
     if events.len() > MAX_CALENDAR_OCCURRENCES {

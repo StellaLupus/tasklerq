@@ -2,14 +2,19 @@
 
 use std::time::Duration;
 
+use axum::Json;
 use axum::Router;
 use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, Request, StatusCode};
+use axum::routing::post;
 use chrono::{DateTime, TimeZone, Utc};
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tasklerq::domain::models::{Item, ItemPriority, ItemSource, ItemStatus};
+use tasklerq::http::api::OptionalApiJson;
 use tasklerq::http::api::dto::ItemResponse;
 use tasklerq::http::router::{AppState, build_router};
 use tasklerq::security_audit::Audit;
@@ -201,4 +206,151 @@ fn item_object_exposes_event_end_fields() {
             .contains_key("end_date"),
         "the Item object must always expose end_date"
     );
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionalPayload {
+    #[serde(default)]
+    author_user_id: Option<Uuid>,
+}
+
+fn optional_json_app(limit: usize) -> Router {
+    async fn handler(OptionalApiJson(body): OptionalApiJson<OptionalPayload>) -> Json<Value> {
+        match body {
+            Some(payload) => Json(json!({
+                "present": true,
+                "author_user_id": payload.author_user_id,
+            })),
+            None => Json(json!({ "present": false })),
+        }
+    }
+
+    Router::new().route(
+        "/optional",
+        post(handler).layer(DefaultBodyLimit::max(limit)),
+    )
+}
+
+async fn send_optional(
+    app: &Router,
+    content_type: Option<&str>,
+    body: impl Into<Body>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method("POST").uri("/optional");
+    if let Some(ct) = content_type {
+        builder = builder.header("content-type", ct);
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(body.into()).expect("request should build"))
+        .await
+        .expect("router should respond");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body should be readable")
+        .to_bytes();
+    let json = serde_json::from_slice(&bytes).expect("response should be JSON");
+    (status, json)
+}
+
+#[tokio::test]
+async fn optional_api_json_accepts_empty_and_whitespace_bodies_with_any_content_type() {
+    let app = optional_json_app(1024);
+
+    for content_type in [None, Some("application/json"), Some("text/plain")] {
+        for payload in ["", "   \t\r\n "] {
+            let (status, json) = send_optional(&app, content_type, payload).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "ct={content_type:?} payload={payload:?}: {json}"
+            );
+            assert_eq!(json["present"], false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn optional_api_json_parses_json_media_types() {
+    let app = optional_json_app(1024);
+    let user_id = Uuid::now_v7();
+    let payload = json!({ "author_user_id": user_id }).to_string();
+
+    for content_type in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "APPLICATION/PROBLEM+JSON",
+        "application/problem+json; charset=utf-8",
+    ] {
+        let (status, json) = send_optional(&app, Some(content_type), payload.clone()).await;
+        assert_eq!(status, StatusCode::OK, "ct={content_type}: {json}");
+        assert_eq!(json["present"], true);
+        assert_eq!(json["author_user_id"], user_id.to_string());
+    }
+}
+
+#[tokio::test]
+async fn optional_api_json_rejects_non_empty_body_without_json_content_type() {
+    let app = optional_json_app(1024);
+    let payload = r#"{"author_user_id":null}"#;
+
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/+json"),
+        Some("application/+json; charset=utf-8"),
+        Some("application/ +json"),
+        Some("application/foo bar+json"),
+        Some("application/foo/bar+json"),
+        Some("text/problem+json"),
+    ] {
+        let (status, json) = send_optional(&app, content_type, payload).await;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "ct={content_type:?}: {json}"
+        );
+        assert_eq!(json["error"]["code"], "unsupported_media_type");
+        assert!(json["error"]["message"].is_string());
+        assert!(json["error"]["details"].is_object());
+    }
+}
+
+#[tokio::test]
+async fn optional_api_json_rejects_invalid_json_uuid_and_unknown_fields() {
+    let app = optional_json_app(1024);
+
+    for payload in [
+        "{not json",
+        r#"{"author_user_id":"not-a-uuid"}"#,
+        r#"{"unknown":true}"#,
+    ] {
+        let (status, json) = send_optional(&app, Some("application/json"), payload).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "payload={payload}: {json}"
+        );
+        assert_eq!(json["error"]["code"], "validation_error");
+        assert!(json["error"]["message"].is_string());
+        assert!(json["error"]["details"].is_object());
+    }
+}
+
+#[tokio::test]
+async fn optional_api_json_rejects_payload_over_body_limit_with_413() {
+    let app = optional_json_app(32);
+    let payload = format!(r#"{{"author_user_id":"{}"}}"#, Uuid::now_v7());
+    assert!(payload.len() > 32);
+
+    let (status, json) = send_optional(&app, Some("application/json"), payload).await;
+
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
+    assert_eq!(json["error"]["code"], "payload_too_large");
+    assert!(json["error"]["message"].is_string());
+    assert!(json["error"]["details"].is_object());
 }

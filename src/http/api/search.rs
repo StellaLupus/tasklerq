@@ -3,7 +3,6 @@
 use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
-use uuid::Uuid;
 
 use crate::auth::tokens::AuthContext;
 use crate::domain::models::ItemStatus;
@@ -16,7 +15,7 @@ use crate::storage::repositories::{households, items};
 use super::super::error::ApiError;
 use super::super::router::AppState;
 use super::dto::{ItemResponse, SearchItemResponse, SearchResponse};
-use super::{connection, require_read};
+use super::{connection, ensure_active_member, parse_uuid, require_read};
 
 /// Параметры строки запроса.
 #[derive(Debug, Deserialize)]
@@ -29,6 +28,8 @@ pub struct SearchQuery {
     pub list_id: Option<String>,
     /// Исполнитель.
     pub assignee_user_id: Option<String>,
+    /// Персональная выборка «мои задачи».
+    pub mine_for: Option<String>,
     /// Тег.
     pub tag: Option<String>,
     /// Начало диапазона сроков.
@@ -67,7 +68,18 @@ pub async fn search(
         None => DEFAULT_LIMIT,
     };
 
+    let assignee_user_id = parse_uuid(query.assignee_user_id.as_deref(), "assignee_user_id")?;
+    let mine_for = parse_uuid(query.mine_for.as_deref(), "mine_for")?;
+    if mine_for.is_some() && assignee_user_id.is_some() {
+        return Err(ApiError::validation(
+            "mine_for and assignee_user_id cannot be combined",
+        ));
+    }
+
     let mut conn = connection(&state).await?;
+    if let Some(uid) = mine_for {
+        ensure_active_member(&mut conn, auth.household_id, uid, "mine_for").await?;
+    }
     let household = households::get(&mut conn, auth.household_id).await?;
     let timezone = parse_timezone(&household.timezone)?;
 
@@ -76,10 +88,8 @@ pub async fn search(
         status,
         all_status,
         list_id: parse_uuid(query.list_id.as_deref(), "list_id")?,
-        assignee_user_id: parse_uuid(query.assignee_user_id.as_deref(), "assignee_user_id")?,
-        // HTTP API не выставляет фильтр «мои задачи»: только буквальный
-        // исполнитель (0018-shared-tasks, пункт 2.1).
-        mine_for: None,
+        assignee_user_id,
+        mine_for,
         tag: query.tag,
         // Даты разбираются в часовом поясе household, интервал полуоткрытый.
         due_from: parse_due_bound(query.due_from.as_deref(), DueBound::From, timezone)?,
@@ -104,13 +114,4 @@ pub async fn search(
             .collect(),
         next_cursor,
     }))
-}
-
-fn parse_uuid(value: Option<&str>, field: &str) -> Result<Option<Uuid>, ApiError> {
-    value
-        .map(|value| {
-            Uuid::parse_str(value)
-                .map_err(|_| ApiError::validation(format!("{field} must be a UUID")))
-        })
-        .transpose()
 }

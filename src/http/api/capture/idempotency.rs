@@ -76,14 +76,20 @@ pub(super) fn request_hash(
     mode: CaptureMode,
     hint: Option<RequestHint>,
     list_id: Option<Uuid>,
+    author_user_id: Option<Uuid>,
 ) -> String {
-    let canonical = json!({
+    let mut canonical = json!({
         "text": text,
         "source": source_name(source),
         "mode": mode_name(mode),
         "hint": hint.map(hint_name),
         "list_id": list_id,
     });
+    if let Some(user_id) = author_user_id
+        && let Some(map) = canonical.as_object_mut()
+    {
+        map.insert("author_user_id".to_owned(), json!(user_id));
+    }
     sha256_hex(canonical.to_string().as_bytes())
 }
 
@@ -165,5 +171,58 @@ async fn release_reservation(pool: PgPool, mut reservation: capture_requests::Re
         Err(error) => {
             tracing::error!(?error, "could not acquire a connection to release the key");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_hash_omits_author_user_id_when_none_and_distinguishes_authors() {
+        let list_id = Some(Uuid::now_v7());
+        let legacy_canonical = json!({
+            "text": "купить молоко",
+            "source": "ha_voice",
+            "mode": "auto",
+            "hint": "shopping",
+            "list_id": list_id,
+        });
+        let legacy_hash = sha256_hex(legacy_canonical.to_string().as_bytes());
+
+        let none_hash = request_hash(
+            "купить молоко",
+            CaptureSource::HaVoice,
+            CaptureMode::Auto,
+            Some(RequestHint::Shopping),
+            list_id,
+            None,
+        );
+        assert_eq!(
+            none_hash, legacy_hash,
+            "None author_user_id must produce the exact legacy SHA-256 hash"
+        );
+
+        let author_a = Uuid::now_v7();
+        let author_b = Uuid::now_v7();
+        let hash_a = request_hash(
+            "купить молоко",
+            CaptureSource::HaVoice,
+            CaptureMode::Auto,
+            Some(RequestHint::Shopping),
+            list_id,
+            Some(author_a),
+        );
+        let hash_b = request_hash(
+            "купить молоко",
+            CaptureSource::HaVoice,
+            CaptureMode::Auto,
+            Some(RequestHint::Shopping),
+            list_id,
+            Some(author_b),
+        );
+
+        assert_ne!(hash_a, none_hash);
+        assert_ne!(hash_a, hash_b);
     }
 }

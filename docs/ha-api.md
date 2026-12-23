@@ -6,7 +6,7 @@
 - **Версия API:** `v1` (префикс пути `/api/v1`).
 - **Базовый путь:** `/api/v1`; health-эндпоинты (`/health/live`,
   `/health/ready`) находятся вне него и клиенту не нужны.
-- Сверено с кодом на коммите bd2504e.
+- Сверено с кодом на коммите 5769ad2.
 - **Источник правды:** `src/http/router.rs`, `src/http/api/*.rs`,
   `src/http/error.rs`, `src/http/middleware.rs`, `src/auth/*.rs` и тесты
   `tests/api.rs`, `tests/http_contract.rs`, `tests/capture_api.rs`,
@@ -32,14 +32,13 @@
 | `POST` | `/api/v1/items/{id}/reopen` | `ha:write` | Открыть завершённую. |
 | `POST` | `/api/v1/items/{id}/undo` | `ha:write` | Отменить последнее действие над позицией. |
 | `GET` | `/api/v1/snapshot` | `ha:read` | Инкрементальный снапшот для координатора. |
-| `GET` | `/api/v1/calendar` | `ha:read` | Вхождения за интервал. |
+| `GET` | `/api/v1/calendar` | `ha:read` | Вхождения за интервал (включая `mine_for`). |
+| `GET` | `/api/v1/search` | `ha:read` | Поиск и фильтры позиций (включая `mine_for`). |
 | `POST` | `/api/v1/capture` | `capture:write` | Внешний capture текста. |
 | `POST` | `/api/v1/captures/{id}/confirm` | `capture:write` | Подтвердить черновик. |
 | `POST` | `/api/v1/captures/{id}/cancel` | `capture:write` | Отменить черновик. |
 | `POST` | `/api/v1/captures/{id}/undo` | `capture:write` | Отменить применённый capture. |
 | `POST` | `/api/v1/captures/undo-last` | `capture:write` | Отменить последний голосовой capture. |
-
-`GET /api/v1/search` в коде есть, но компоненту не нужен и здесь не описан.
 
 ## 1. Общие соглашения
 
@@ -64,7 +63,7 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 | Scope | Что разрешает |
 | --- | --- |
-| `ha:read` | `GET /household`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`. |
+| `ha:read` | `GET /household`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`, `GET /search`. |
 | `ha:write` | `POST/PATCH/DELETE` списков и позиций, `complete`, `reopen`, `undo` позиции. |
 | `capture:write` | Все `/capture` и `/captures/*`. Не даёт доступа к спискам и позициям. |
 
@@ -76,7 +75,7 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | Заголовок | Где обязателен | Правила |
 | --- | --- | --- |
 | `Authorization` | Всегда | `Bearer <token>`. |
-| `Content-Type` | Тела с JSON (`POST`, `PATCH`, `POST /capture`) | Должен быть `application/json` (параметры charset допускаются axum). |
+| `Content-Type` | Тела с JSON (`POST /lists`, `PATCH /lists/{id}`, `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /capture`), а также непустые тела `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`, `POST /captures/undo-last`) | Для обязательного JSON — `application/json` (параметры вроде `charset` допускаются axum). Для эндпоинтов с `OptionalApiJson`: пустое или состоящее только из ASCII-пробелов тело принимается при любом `Content-Type` или без него как отсутствие тела; непустое тело требует `application/json` или `application/<tchar>+json` (регистронезависимо, параметры вроде `charset` допустимы), иначе `415`. |
 | `Idempotency-Key` | Нет; только `POST /capture` | 1..128 видимых ASCII-символов (`0x21..0x7E`, без пробелов). Пустой = без ключа. Несколько заголовков → `422`. |
 | `X-Request-Id` | Нет | 1..128 символов `[A-Za-z0-9._:-]`. Валидное значение возвращается в ответе; невалидное заменяется сгенерированным UUIDv7. |
 
@@ -123,7 +122,7 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 | `code` | HTTP | Когда |
 | --- | --- | --- |
-| `validation_error` | `422` | Некорректные поля, даты, перечисления, UUID в теле capture, `version`; невалидные элементы черновика; конфликт `Idempotency-Key`. |
+| `validation_error` | `422` | Некорректные поля, даты, перечисления, UUID в теле capture/`OptionalApiJson` и query-параметрах, `version`, `actor_user_id`/`author_user_id`/`mine_for`, конфликт `mine_for` + `assignee_user_id`; невалидные элементы черновика; конфликт `Idempotency-Key`. |
 | `unauthorized` | `401` | Нет токена, токен неизвестен/отозван/истёк. |
 | `forbidden` | `403` | У токена нет требуемого scope. |
 | `not_found` | `404` | Нет ресурса, чужой household, архивный список там, где он скрыт, выключенный capture, неизвестный маршрут. |
@@ -132,8 +131,8 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | `rate_limited` | `429` | Лимит частоты capture или исчерпанная суточная квота LLM в режиме `draft`. |
 | `internal_error` | `500` | Ошибка БД/внутренняя ошибка. |
 | `service_unavailable` | `503` | LLM не настроена/недоступна, предохранитель открыт, квота исчерпана там, где fallback запрещён. |
-| `payload_too_large` | `413` | Тело `POST /capture` больше 16 КиБ. |
-| `unsupported_media_type` | `415` | Нет `Content-Type: application/json` или он неверен (на `POST /capture`). |
+| `payload_too_large` | `413` | Тело `POST /capture` или `POST /captures/undo-last` больше 16 КиБ, либо тело эндпоинта с `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`) больше стандартного лимита axum (2 МиБ). |
+| `unsupported_media_type` | `415` | Нет `Content-Type: application/json` (или `application/<tchar>+json` для `OptionalApiJson`) либо он неверен — на `POST /capture` и при непустом теле `POST /captures/undo-last`, `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`. |
 | `method_not_allowed` | `405` | Метод не поддерживается маршрутом. |
 
 Детали `409`, значимые для клиента:
@@ -149,12 +148,21 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 - невалидный UUID в пути (`/items/not-a-uuid`) → `400` с текстовым телом
   (axum `Path` rejection), без `error.code`;
-- битый JSON или неверные типы в теле `POST/PATCH` списков и позиций →
-  `400`/`415`/`422` с текстовым телом axum (`Json` rejection), без конверта;
-- на `POST /capture` те же отказы перехвачены и всегда отдают конверт:
-  битый JSON и неизвестные поля → `422 validation_error`, нет
-  `Content-Type` → `415 unsupported_media_type`, большое тело →
-  `413 payload_too_large`.
+- битый JSON или неверные типы в теле `POST /lists`, `PATCH /lists/{id}`,
+  `POST /lists/{id}/items`, `PATCH /items/{id}` → `400`/`415`/`422` с
+  текстовым телом axum (`Json` rejection), без конверта;
+- на `POST /capture` (`ApiJson`) и на эндпоинтах с `OptionalApiJson`
+  (`POST /captures/undo-last`, `DELETE /items/{id}`,
+  `POST /items/{id}/{complete,reopen,undo}`) отказы тела перехвачены и
+  всегда отдают единый JSON-конверт `{"error": ...}`:
+  - битый JSON, невалидный тип/UUID или неизвестное поле (там, где включён
+    `deny_unknown_fields`: `CaptureRequest` и `UndoLastRequest`) →
+    `422 validation_error`;
+  - непустое тело без `application/json` (или `application/<tchar>+json`
+    для `OptionalApiJson`) → `415 unsupported_media_type`;
+  - превышение лимита тела (`16 КиБ` на `POST /capture` и
+    `POST /captures/undo-last`; стандартный лимит axum `2 МиБ` на
+    `/items/{id}/*`) → `413 payload_too_large`.
 
 Клиенту стоит обрабатывать оба варианта: наличие `error.code` и «сырой»
 текст с 4xx.
@@ -213,9 +221,12 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 - Все id — UUID в строковом виде (в коде генерируются UUIDv7). Регистр в
   ответах — нижний.
 - Невалидный UUID в пути даёт `400` (текстовое тело axum), а не `404`.
-- Невалидный UUID в теле `POST /capture` (`list_id`) даёт
-  `422 validation_error`; в телах списков и позиций (`assignee_user_id`,
-  `list_id`) — `422` от axum без конверта (см. §1.4).
+- Невалидный UUID в теле `POST /capture`, `POST /captures/undo-last`,
+  `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}` и в
+  query-параметрах `GET /search`, `GET /calendar` даёт `422 validation_error`
+  в JSON-конверте; в телах `POST /lists/{id}/items` и `PATCH /items/{id}`
+  (`assignee_user_id`, `actor_user_id`, `list_id`) — `422` от axum без
+  конверта (см. §1.4).
 
 ### 1.8 Перечисления и общие ограничения
 
@@ -244,9 +255,13 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | Списков в household | Не более 20 (включая списки по умолчанию и архивные). |
 | `text` capture | 1..`CAPTURE_MAX_TEXT_CHARS` (по умолчанию 2000; конфиг допускает 100..2000). |
 
-Неизвестные поля в теле `POST/PATCH` списков и позиций **игнорируются**
-(структуры без `deny_unknown_fields`). В теле `POST /capture` неизвестное поле
-даёт `422`.
+Неизвестные поля в теле `POST/PATCH` списков и позиций, а также
+`DELETE /items/{id}` и `POST /items/{id}/{complete,reopen,undo}`
+(`VersionRequest`, `ActorRequest`) **игнорируются** `serde` без ошибки
+(структуры без `deny_unknown_fields`). В теле `POST /capture`
+(`CaptureRequest`) и `POST /captures/undo-last` (`UndoLastRequest`) включён
+`#[serde(deny_unknown_fields)]`: любое неизвестное поле даёт
+`422 validation_error`.
 
 ## 2. Household
 
@@ -502,11 +517,11 @@ Scope: `ha:write`. Тела нет.
 | `end_at` | string | да | RFC 3339 UTC, конец события со временем. Только для `events`, у остальных `null`. |
 | `end_date` | string | да | `YYYY-MM-DD`, последний день вседневного события **включительно**. Только для `events`, у остальных `null`. В ответе календаря превращается в исключающий конец (см. §6). |
 | `assignee_user_id` | uuid | да | Активный участник household. |
-| `created_by_user_id` | uuid | да | Автор; у внешнего API/HA — `null`. |
+| `created_by_user_id` | uuid | да | Автор; заполняется при передаче `actor_user_id` в `POST /lists/{id}/items` или `author_user_id` в `POST /capture`, иначе `null`. |
 | `source` | string | нет | `telegram`, `ha_todo`, `ha_voice`, `ha_automation`, `api`, `import`. |
 | `capture_id` | uuid | да | Capture, создавший позицию. |
 | `completed_at` | string | да | RFC 3339 UTC. |
-| `completed_by_user_id` | uuid | да | Кто завершил. |
+| `completed_by_user_id` | uuid | да | Кто завершил; заполняется при передаче `actor_user_id` в `complete`, иначе `null`. |
 | `quantity` | number | да | Количество; только для `shopping`/`checklist`, иначе `null`. |
 | `unit` | string | да | Единица; только для `shopping`/`checklist`, иначе `null`. |
 | `position` | integer | нет | Порядок в списке. |
@@ -646,7 +661,8 @@ Scope: `ha:write`. `Content-Type: application/json`.
 | `tags` | array[string] | нет | До 10 тегов, каждый 1..32; приводится к нижнему регистру, дубликаты удаляются. По умолчанию `[]`. |
 | `subtasks` | array[object] | нет | До 50; элемент `{"title": string 1..200, "status"?: "open"\|"done"}`; `status` по умолчанию `open`. У события непустой список отклоняется (`422`). |
 | `recurrence` | object | нет | Только для списков `tasks` и `events`; поля — как у `recurrence` в ответе, но `interval`, `byweekday`, `until`, `timezone`, `anchor_date`, `month_rule` необязательны. |
-| `source` | string | нет | `ItemSource`; по умолчанию `api`. Компонент для `todo`-сущности передаёт `ha_todo`. |
+| `source` | string | нет | `ItemSource`; по умолчанию `api`. Компонент для `todo`-сущности передаёт `ha_todo`. Записывается в `items.source`, а также задаёт `actor_type` события: `ha_voice` → `voice`, все прочие значения → `home_assistant` (даже при `actor_user_id = null`). |
+| `actor_user_id` | uuid | нет | Активный участник household, от имени которого создаётся позиция (записывается в `created_by_user_id` и `item_events.actor_user_id`). Проверяется через `ensure_active_member`: чужой, удалённый или несуществующий UUID → `422`. |
 
 Правила `recurrence` на входе:
 
@@ -742,6 +758,14 @@ Scope: `ha:write`. `Content-Type: application/json`.
 }
 ```
 
+При передаче `actor_user_id` (здесь и на всех мутациях §4.4–§4.8) роль
+интеграционного актора остаётся `owner` (доверенный API-токен не получает
+`403`), но записанные `created_by_user_id`/`completed_by_user_id` и
+`item_events.actor_user_id` влияют на права удаления и `can_undo` для
+участников с ролью `member` в Telegram: удалить чужую позицию или отменить
+чужое действие другой `member` в Telegram не может (только сам участник или
+`owner`).
+
 Ответ `201` — созданный `ItemResponse`.
 
 Коды: `201`; `400` (невалидный UUID в пути); `401`; `403`; `404` (список не
@@ -763,6 +787,7 @@ Scope: `ha:write`. `Content-Type: application/json`.
 | Повторение в `shopping`/`checklist` | `recurrence is only allowed for task and event lists` |
 | `due_at` и `due_date` сразу | `due_at and due_date are mutually exclusive` |
 | Чужой исполнитель | `assignee must be an active member of the household` |
+| Чужой/удалённый `actor_user_id` | `actor_user_id is not an active household member` |
 | Пустое название | `title must not be empty` |
 
 ### 4.3 `GET /api/v1/items/{id}`
@@ -798,6 +823,8 @@ Scope: `ha:write`. `Content-Type: application/json`.
 | `subtasks` | array[object] | да | Заменяет весь набор подзадач. `null` игнорируется; у события непустой набор отклоняется. |
 | `recurrence` | object | да | `null` удаляет повторение; объект заменяет правило. Только для `tasks` и `events`. |
 | `list_id` | uuid | да | Перенос в другой список того же `kind`; целевой список должен быть неудалённым и неархивным. `null` игнорируется. |
+| `actor_user_id` | uuid | да | Активный участник household, от имени которого выполняется изменение (записывается в `item_events.actor_user_id`). `null` или отсутствие — системный актор без участника. Проверяется через `ensure_active_member` **до** поиска позиции и проверки `version` (чужой/удалённый/несуществующий UUID → `422`). |
+| `source` | string | да | `ItemSource`. Задаёт только `actor_type` события (`ha_voice` → `voice`, все прочие значения или отсутствие → `home_assistant`, даже при `actor_user_id = null`) и **не меняет** сохранённый `items.source`. |
 
 Важные правила:
 
@@ -845,42 +872,81 @@ Scope: `ha:write`. `Content-Type: application/json`.
 Коды: `200`; `400` (невалидный UUID); `401`; `403`; `404` (нет, чужой,
 удалён или список архивный); `409` (несовпадение `version`, см. §1.4);
 `422` (валидация, оба срока, `end_*` вне события или не того вида, чужой
-исполнитель, перенос в список другого `kind`); `500`.
+исполнитель, чужой/удалённый `actor_user_id`, перенос в список другого
+`kind`); `500`.
 
 ### 4.5 `DELETE /api/v1/items/{id}`
 
-Scope: `ha:write`. Тела нет.
+Scope: `ha:write`. Тело необязательно (`OptionalApiJson<ActorRequest>`):
+
+```json
+{"actor_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f", "source": "ha_voice"}
+```
+
+Правила тела (`OptionalApiJson`, см. §1.2 и §1.4):
+
+- пустое или состоящее только из ASCII-пробелов тело принимается при любом
+  `Content-Type` или без него как отсутствие тела;
+- непустое тело требует `Content-Type: application/json` или
+  `application/<tchar>+json` (иначе `415 unsupported_media_type` в
+  JSON-конверте) и валидного JSON (иначе `422 validation_error` в
+  JSON-конверте); превышение стандартного лимита тела axum (2 МиБ) →
+  `413 payload_too_large` в JSON-конверте;
+- `ActorRequest` **не использует** `#[serde(deny_unknown_fields)]`:
+  неизвестные поля (например, ошибочное `author_user_id` вместо
+  `actor_user_id`) игнорируются `serde` без ошибки (в отличие от
+  `CaptureRequest` в §7.1 и `UndoLastRequest` в §7.5);
+- проверка scope `ha:write` выполняется **после** извлечения тела
+  `OptionalApiJson`, поэтому токен только с `ha:read` при битом теле,
+  неверном `Content-Type` или превышении лимита получит `422`/`415`/`413`
+  вместо `403` (в отличие от `POST /captures/undo-last`, где `CaptureAuth`
+  проверяется до чтения тела).
+
+| Поле | Тип | Обязательно | Описание |
+| --- | --- | --- | --- |
+| `actor_user_id` | uuid | нет | Активный участник household (`item_events.actor_user_id`). Проверяется через `ensure_active_member` **до** поиска позиции (чужой/удалённый/несуществующий UUID → `422`). |
+| `source` | string | нет | `ItemSource`. Задаёт только `actor_type` (`ha_voice` → `voice`, все прочие значения или отсутствие → `home_assistant`, даже при `actor_user_id = null`) и **не меняет** `items.source`. |
 
 Мягко удаляет позицию: `deleted_at = updated_at = now`, `version += 1`.
-Ответ `204` без тела. Повторный вызов для уже удалённой позиции тоже `204`
-(идемпотентно).
+Роль интеграционного актора остаётся `owner` (API-токен не получает `403`),
+а записанный `item_events.actor_user_id` влияет на `can_undo` для `member`
+в Telegram. Ответ `204` без тела. Повторный вызов для уже удалённой позиции
+тоже `204` (идемпотентно).
 
-Коды: `204`; `400` (невалидный UUID); `401`; `403`; `404` (нет/чужой);
-`500`.
+Коды: `204`; `400` (невалидный UUID в пути); `401`; `403`; `404`
+(нет/чужой); `413` (тело > 2 МиБ); `415` (непустое тело без
+`application/json`); `422` (битый JSON, невалидный/чужой/удалённый
+`actor_user_id`); `500`.
 
 После удаления `GET /items/{id}`, `PATCH`, `complete`, `reopen` дают `404`;
 `undo` ещё может восстановить позицию.
 
 ### 4.6 `POST /api/v1/items/{id}/complete`
 
-Scope: `ha:write`. Тело необязательно:
+Scope: `ha:write`. Тело необязательно (`OptionalApiJson<VersionRequest>`):
 
 ```json
-{"version": 2}
+{"version": 2, "actor_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f", "source": "ha_voice"}
 ```
 
-Либо тело отсутствует (лучше без `Content-Type`), либо это валидный
-JSON-объект, например `{}`. Если передан `Content-Type: application/json` с
-пустым телом, axum отвечает `400` текстом без конверта (см. §1.4).
+Правила пустого и непустого тела, конверта ошибок `413`/`415`/`422`,
+отсутствия `#[serde(deny_unknown_fields)]` (неизвестные поля, например
+`author_user_id`, игнорируются `serde` без ошибки) и порядка проверки scope
+`ha:write` после `OptionalApiJson` — те же, что в §4.5.
 
 | Поле | Тип | Обязательно | Описание |
 | --- | --- | --- | --- |
 | `version` | integer | нет | Если передана и не совпала — `409`. |
+| `actor_user_id` | uuid | нет | Активный участник household (`completed_by_user_id` и `item_events.actor_user_id`). Проверяется через `ensure_active_member` **до** поиска позиции и проверки `version` (чужой/удалённый/несуществующий UUID → `422`). |
+| `source` | string | нет | `ItemSource`. Задаёт только `actor_type` (`ha_voice` → `voice`, все прочие значения или отсутствие → `home_assistant`, даже при `actor_user_id = null`) и **не меняет** `items.source`. |
 
 Поведение:
 
 - Обычная позиция: `status = done`, `completed_at = now`,
-  `completed_by_user_id = null` (актор API без пользователя), `version += 1`.
+  `completed_by_user_id = actor_user_id` (или `null`, если не передан),
+  `version += 1`. Роль интеграционного актора остаётся `owner` (API-токен
+  не получает `403`), а записанные `completed_by_user_id` и
+  `item_events.actor_user_id` влияют на `can_undo` для `member` в Telegram.
 - Уже завершённая: `200` с текущей позицией, `version` не меняется
   (идемпотентно).
 - Повторяющаяся: завершение не ставит `done`, а переносит срок на следующее
@@ -892,14 +958,18 @@ JSON-объект, например `{}`. Если передан `Content-Type:
 Ответ `200` — `ItemResponse`.
 
 Коды: `200`; `400`; `401`; `403`; `404` (нет/чужой/удалён); `409`
-(несовпадение `version`; `details` — как в §1.4); `422` (событие); `500`.
+(несовпадение `version`; `details` — как в §1.4); `413` (тело > 2 МиБ);
+`415` (непустое тело без `application/json`); `422` (событие, битый JSON,
+невалидный/чужой/удалённый `actor_user_id`); `500`.
 
 ### 4.7 `POST /api/v1/items/{id}/reopen`
 
-Scope: `ha:write`. Тело необязательно, то же `{"version"?: int}`. Либо тело
-отсутствует (лучше без `Content-Type`), либо это валидный JSON-объект, например
-`{}`; с `Content-Type: application/json` и пустым телом axum отвечает `400`
-текстом без конверта.
+Scope: `ha:write`. Тело необязательно (`OptionalApiJson<VersionRequest>`):
+те же поля `version`, `actor_user_id`, `source`, правила пустого/непустого
+тела, конверт ошибок `413`/`415`/`422`, отсутствие `deny_unknown_fields`,
+порядок проверки `actor_user_id` до поиска позиции и конфликта `version`,
+неизменность `items.source`, роль `owner` и проверка scope `ha:write` после
+`OptionalApiJson`, что в §4.5–§4.6.
 
 Открывает завершённую позицию: `status = open`, восстанавливает `due_at` /
 `due_date` из снимка последнего завершения (если он есть), очищает
@@ -910,11 +980,18 @@ Scope: `ha:write`. Тело необязательно, то же `{"version"?: 
 Ответ `200` — `ItemResponse`.
 
 Коды: `200`; `400`; `401`; `403`; `404`; `409` (несовпадение `version`;
-`details` — как в §1.4); `422` (событие); `500`.
+`details` — как в §1.4); `413` (тело > 2 МиБ); `415` (непустое тело без
+`application/json`); `422` (событие, битый JSON, невалидный/чужой/удалённый
+`actor_user_id`); `500`.
 
 ### 4.8 `POST /api/v1/items/{id}/undo`
 
-Scope: `ha:write`. Тела нет.
+Scope: `ha:write`. Тело необязательно (`OptionalApiJson<ActorRequest>`):
+те же поля `actor_user_id`, `source`, правила пустого/непустого тела,
+конверт ошибок `413`/`415`/`422`, отсутствие `deny_unknown_fields`, проверка
+`actor_user_id` до поиска позиции и проверки окна, неизменность
+`items.source`, роль `owner` и проверка scope `ha:write` после
+`OptionalApiJson`, что в §4.5.
 
 Отменяет последнее действие над позицией в течение 10 минут:
 
@@ -928,7 +1005,9 @@ Scope: `ha:write`. Тела нет.
 
 Ответ `200` — `ItemResponse` (может иметь `deleted_at != null`).
 
-Коды: `200`; `400`; `401`; `403`; `404`; `409`; `500`.
+Коды: `200`; `400`; `401`; `403`; `404`; `409`; `413` (тело > 2 МиБ);
+`415` (непустое тело без `application/json`); `422` (битый JSON,
+невалидный/чужой/удалённый `actor_user_id`); `500`.
 
 ## 5. Snapshot
 
@@ -1094,10 +1173,10 @@ household. Если `calendar_end <= сегодня`, ответ успешен,
 `GET /calendar` (но и там лимит 1000 вхождений — см. §6).
 
 `calendar_events` — те же объекты `CalendarEvent`, что в §6: поле `kind`
-(`tasks` или `events`) и настоящий конец события (`end_at`/`end_date`, для
-вседневного — исключающий). Развёртка общая с `GET /calendar`, поэтому
-многодневное событие, начавшееся до сегодня, попадает в снапшот со своими
-началом и концом.
+(`tasks` или `events`), `assignee_user_id` (`uuid | null`) и настоящий конец
+события (`end_at`/`end_date`, для вседневного — исключающий). Развёртка общая
+с `GET /calendar`, поэтому многодневное событие, начавшееся до сегодня,
+попадает в снапшот со своими началом и концом.
 
 ### 5.5 Когда обязательна полная синхронизация
 
@@ -1125,12 +1204,13 @@ household. Если `calendar_end <= сегодня`, ответ успешен,
 
 Scope: `ha:read`.
 
-Query-параметры (оба обязательны):
+Query-параметры:
 
-| Параметр | Тип | Описание |
-| --- | --- | --- |
-| `start` | string | `YYYY-MM-DD`, начало интервала включительно. |
-| `end` | string | `YYYY-MM-DD`, конец интервала **исключающий**. Должен быть строго больше `start`; интервал не больше 366 дней. |
+| Параметр | Тип | Обязателен | Описание |
+| --- | --- | --- | --- |
+| `start` | string | да | `YYYY-MM-DD`, начало интервала включительно. |
+| `end` | string | да | `YYYY-MM-DD`, конец интервала **исключающий**. Должен быть строго больше `start`; интервал не больше 366 дней. |
+| `mine_for` | string | нет | UUID активного участника household. Оставляет только позиции с `assignee_user_id = mine_for` или `assignee_user_id = null` (личные и общие задачи и события). Фильтрация выполняется **до** развёртки повторений и проверки лимита 1000 вхождений (`MAX_CALENDAR_OCCURRENCES`). Невалидный, чужой, удалённый или несуществующий UUID → `422`. |
 
 Ответ `200`:
 
@@ -1153,6 +1233,7 @@ Query-параметры (оба обязательны):
 | `all_day` | boolean | нет | `true` для `due_date`, `false` для `due_at`. |
 | `title` | string | нет | Название позиции. |
 | `status` | string | нет | `open` или `done`. |
+| `assignee_user_id` | uuid | да | Исполнитель позиции; `null` для общих задач и событий без исполнителя. |
 
 Пример запроса:
 
@@ -1174,7 +1255,8 @@ GET /api/v1/calendar?start=2026-11-01&end=2027-04-01
       "end": "2026-11-11",
       "all_day": true,
       "title": "Вседневная",
-      "status": "open"
+      "status": "open",
+      "assignee_user_id": null
     },
     {
       "item_id": "019a1b2c-a1b2-7c3d-8e4f-5e6f708192a3",
@@ -1185,7 +1267,8 @@ GET /api/v1/calendar?start=2026-11-01&end=2027-04-01
       "end": "2026-11-11T12:30:00Z",
       "all_day": false,
       "title": "Маникюр",
-      "status": "open"
+      "status": "open",
+      "assignee_user_id": null
     },
     {
       "item_id": "019a1b2c-b2c3-7d4e-9f5a-6f708192a3b4",
@@ -1196,7 +1279,8 @@ GET /api/v1/calendar?start=2026-11-01&end=2027-04-01
       "end": "2027-03-11",
       "all_day": true,
       "title": "Отпуск",
-      "status": "open"
+      "status": "open",
+      "assignee_user_id": null
     }
   ]
 }
@@ -1229,7 +1313,8 @@ GET /api/v1/calendar?start=2026-11-01&end=2027-04-01
   снапшота, где календарь усекается).
 
 Коды: `200`; `401`; `403`; `422` (нет `start`/`end`, неверный формат,
-`end <= start`, интервал > 366 дней, > 1000 вхождений); `500`.
+`end <= start`, интервал > 366 дней, > 1000 вхождений, невалидный/чужой/удалённый
+`mine_for`); `500`.
 
 ## 7. Capture
 
@@ -1267,6 +1352,7 @@ Scope: `capture:write`. `Content-Type: application/json`. Лимит тела �
 | `hint` | string | нет | `tasks`, `shopping`, `checklist` — тип списка по умолчанию для всех элементов. `events` не принимается: список событий задаётся через `list_id`. |
 | `list_id` | uuid | нет | Конкретный список household; приоритетнее `hint`. Неизвестный, чужой или архивный список → `422` (`Unknown list`). Список `events` допустим: разбор создаёт события. |
 | `idempotency_key` | string | нет | 1..128 видимых ASCII (`0x21..0x7E`, без пробелов). Пустая строка = без ключа. |
+| `author_user_id` | uuid | нет | Активный участник household, от имени которого выполняется capture. Валидируется через `ensure_active_member` **после** резерва `Idempotency-Key` (при `422` резерв освобождается; уже завершённый replay продолжает отдавать сохранённый ответ даже после удаления участника). Включается в `request_hash` только при `Some(...)` (для обратной совместимости с `tasklerq-ha`). Пробрасывается в контекст `capture-v4` для разрешения «я/мне», в `llm_runs.user_id`, в аудит `llm_validation_failed`, в ветки `auto`/`draft` и `fallback`; подавляет уведомление о самоназначении. |
 
 ```json
 {
@@ -1296,6 +1382,7 @@ Scope: `capture:write`. `Content-Type: application/json`. Лимит тела �
 | `items[].due_at` | string | да | RFC 3339 UTC; у события — начало. |
 | `items[].end_date` | string | да | `YYYY-MM-DD`, последний день вседневного события включительно; у остальных `null`. |
 | `items[].end_at` | string | да | RFC 3339 UTC, конец события со временем; у остальных `null`. |
+| `items[].assignee_user_id` | uuid | да | Назначенный исполнитель (`#[serde(default)]` для совместимости при replay сохранённых ответов). В режиме `draft` заполняется при валидации исполнителя, даже если другое поле элемента невалидно. |
 | `draft_id` | uuid | да | Id черновика при `status=draft`; иначе `null`. |
 | `expires_at` | string | да | TTL черновика (15 минут) при `status=draft`; иначе `null`. |
 | `clarifications` | array[string] | нет | Вопросы модели, до 3; может быть непустым и у `applied`. |
@@ -1317,7 +1404,8 @@ Scope: `capture:write`. `Content-Type: application/json`. Лимит тела �
       "due_date": null,
       "due_at": null,
       "end_date": null,
-      "end_at": null
+      "end_at": null,
+      "assignee_user_id": null
     },
     {
       "id": "019a1b2c-d4e5-7f6a-9b7c-8192a3b4c5d6",
@@ -1327,7 +1415,8 @@ Scope: `capture:write`. `Content-Type: application/json`. Лимит тела �
       "due_date": null,
       "due_at": null,
       "end_date": null,
-      "end_at": null
+      "end_at": null,
+      "assignee_user_id": null
     }
   ],
   "draft_id": null,
@@ -1353,7 +1442,8 @@ Scope: `capture:write`. `Content-Type: application/json`. Лимит тела �
       "due_date": null,
       "due_at": null,
       "end_date": null,
-      "end_at": null
+      "end_at": null,
+      "assignee_user_id": null
     }
   ],
   "draft_id": "019a1b2c-e5f6-7a7b-8c8d-92a3b4c5d6e7",
@@ -1404,7 +1494,8 @@ Scope: `capture:write`. `Content-Type: application/json`. Лимит тела �
       "due_date": null,
       "due_at": "2026-11-12T15:30:00Z",
       "end_date": null,
-      "end_at": null
+      "end_at": null,
+      "assignee_user_id": null
     }
   ],
   "draft_id": null,
@@ -1463,7 +1554,7 @@ Fallback (`fallback=true`, `status=applied`): одна позиция из ис�
 | `409` | Тот же `Idempotency-Key` ещё обрабатывается (`Retry-After: 2`) или резерв перехвачен другим запросом (`Retry-After: 2`). |
 | `413` | Тело > 16 КиБ. |
 | `415` | Нет/неверный `Content-Type`. |
-| `422` | Битый JSON, неизвестное поле, пустой/длинный `text`, неверные `source`/`mode`/`hint`, неизвестный/чужой/архивный `list_id`, неверный `Idempotency-Key`, разные значения `Idempotency-Key` в заголовке и поле, тот же ключ с другим телом. |
+| `422` | Битый JSON, неизвестное поле, пустой/длинный `text`, неверные `source`/`mode`/`hint`, неизвестный/чужой/архивный `list_id`, чужой/удалённый/несуществующий `author_user_id`, неверный `Idempotency-Key`, разные значения `Idempotency-Key` в заголовке и поле, тот же ключ с другим телом. |
 | `429` | Больше `CAPTURE_RATE_LIMIT_PER_MIN` (по умолчанию 10) запросов в минуту на токен, либо квота LLM исчерпана в `draft`. Всегда с `Retry-After`. |
 | `500` | Внутренняя ошибка/БД. |
 | `503` | LLM не настроена, сбой/таймаут всех слотов, открыты предохранители или исчерпана квота, когда fallback запрещён. |
@@ -1479,8 +1570,14 @@ HTTP-таймаут клиента должен быть больше.
 - Ключ можно передать заголовком или полем; если заданы оба и различаются —
   `422`; если совпадают — используется это значение.
 - Повтор с тем же ключом и тем же `text`/`source`/`mode`/`hint`/`list_id`
-  возвращает сохранённый первый ответ целиком и не вызывает LLM.
-- Тот же ключ с другим телом → `422`.
+  (и тем же `author_user_id`, который включается в `request_hash` только при
+  непустом значении) возвращает сохранённый первый ответ целиком и не вызывает
+  LLM.
+- Тот же ключ с другим телом (в том числе с другим `author_user_id` или
+  `null` вместо UUID) → `422`.
+- Валидация `author_user_id` и `list_id` выполняется после резерва ключа:
+  завершённый replay работает даже после удаления участника или списка, а при
+  первичной ошибке `422` резерв освобождается.
 - Пока первый запрос обрабатывается → `409` с `Retry-After: 2`.
 - Ошибка `5xx`/`503` или обрыв клиента освобождает ключ; повтор
   обрабатывается заново.
@@ -1510,7 +1607,9 @@ Scope: `capture:write`. Тела нет (переданное тело игно�
 Подтверждает внешний черновик: все его элементы создаются одной транзакцией.
 Работает только с capture своего household и внешних источников
 (`ha_voice`, `ha_automation`, `api`, `shortcut`). Чужой, несуществующий
-capture и Telegram-черновик → `404`.
+capture и Telegram-черновик → `404`. Актор наследует `draft.user_id` в
+`actor.user_id`, если участник ещё активен (если участник удалён —
+`actor.user_id = null`, без `422`).
 
 Ответ `200` — та же форма, что `POST /capture` со `status=applied`:
 
@@ -1562,8 +1661,10 @@ Scope: `capture:write`. Тела нет.
 
 Мягко удаляет все живые элементы применённого capture (`auto` или
 подтверждённого `draft`). Работает 10 минут после применения и только пока
-элементы не менялись (`version = 1`, `status = open`). Повторный `undo` —
-`200` с `removed = 0`, более ранние добавления не трогаются.
+элементы не менялись (`version = 1`, `status = open`). Актор наследует
+`draft.user_id` в `actor.user_id`, если участник ещё активен (если участник
+удалён — `actor.user_id = null`, без `422`). Повторный `undo` — `200` с
+`removed = 0`, более ранние добавления не трогаются.
 
 Ответ `200`:
 
@@ -1588,13 +1689,36 @@ Scope: `capture:write`. Тела нет.
 
 ### 7.5 `POST /api/v1/captures/undo-last`
 
-Scope: `capture:write`. Тела нет.
+Scope: `capture:write` (проверяется через `CaptureAuth` **до** чтения тела).
+Лимит тела — 16 КиБ (`413 payload_too_large`). Тело необязательно
+(`OptionalApiJson<UndoLastRequest>`, `#[serde(deny_unknown_fields)]`):
 
-Отменяет последний применённый capture household с `source=ha_voice` за
-последние 10 минут. Учитываются только `status=applied`; ожидающие черновики
-и другие источники (включая `ha_automation`, `api`, `shortcut`, Telegram) не
-считаются. Выбор — по `applied_at` (для `auto` — момент применения, для
-`draft` — момент подтверждения).
+```json
+{"author_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f"}
+```
+
+| Поле | Тип | Обязательно | Описание |
+| --- | --- | --- | --- |
+| `author_user_id` | uuid | нет | Активный участник household. Если задан — отменяется только последний применённый голосовой capture (`source=ha_voice`, `status=applied`) именно этого автора за окно 10 минут. Если `null` или тело отсутствует — последний голосовой capture всего household. Чужой, удалённый или несуществующий UUID → `422`. |
+
+Правила тела (`OptionalApiJson`, см. §1.2 и §1.4):
+
+- пустое или состоящее только из ASCII-пробелов тело принимается при любом
+  `Content-Type` или без него как отсутствие тела;
+- непустое тело без `Content-Type: application/json` (или
+  `application/<tchar>+json`) → `415 unsupported_media_type` в JSON-конверте;
+- битый JSON, невалидный UUID, неизвестное поле (`deny_unknown_fields`) или
+  неактивный/чужой `author_user_id` → `422 validation_error` в JSON-конверте;
+- тело больше 16 КиБ → `413 payload_too_large` в JSON-конверте.
+
+Отменяет последний применённый capture household (или указанного
+`author_user_id`) с `source=ha_voice` за последние 10 минут. Учитываются
+только `status=applied`; ожидающие черновики и другие источники (включая
+`ha_automation`, `api`, `shortcut`, Telegram) не считаются. Выбор — по
+`applied_at` (для `auto` — момент применения, для `draft` — момент
+подтверждения). При отмене актор наследует `draft.user_id` в `actor.user_id`,
+если участник ещё активен (если участник удалён — `actor.user_id = null`,
+без `422`).
 
 Ответ `200` (даже если отменять нечего):
 
@@ -1623,9 +1747,108 @@ Scope: `capture:write`. Тела нет.
   удаляется.
 
 Коды: `200`; `401`; `403`; `404` (capture API выключен); `409` (элементы
-изменены/завершены); `500`.
+изменены/завершены); `413` (тело > 16 КиБ); `415` (непустое тело без
+`application/json`); `422` (битый JSON, неизвестное поле, невалидный или
+неактивный/чужой `author_user_id`); `500`.
 
-## 8. Чего в API нет
+## 8. Search
+
+### `GET /api/v1/search`
+
+Scope: `ha:read`.
+
+Поиск и фильтрация позиций по всем неудалённым и неархивным спискам household
+с курсорной пагинацией.
+
+Query-параметры (все необязательны):
+
+| Параметр | Тип | Описание |
+| --- | --- | --- |
+| `q` | string | Текстовый запрос: ищет по `title`, `notes`, именам тегов и заголовкам подзадач. Пустая или пробельная строка игнорируется. |
+| `status` | string | `open` (по умолчанию), `done` или `all`. Любое другое значение → `422`. |
+| `list_id` | uuid | Фильтр по конкретному списку. Невалидный UUID → `422`. |
+| `assignee_user_id` | uuid | Буквальный фильтр по исполнителю (`assignee_user_id = <uuid>`). Нельзя передавать одновременно с `mine_for` (`422`). Невалидный UUID → `422`. |
+| `mine_for` | uuid | Персональная выборка «мои задачи» активного участника: позиции с `assignee_user_id = mine_for` или `assignee_user_id = null` только в неархивных списках вида `tasks` (покупки, чек-листы и события не попадают). Нельзя комбинировать с `assignee_user_id` (`422`, `mine_for and assignee_user_id cannot be combined`). Невалидный, чужой, удалённый или несуществующий UUID → `422`. |
+| `tag` | string | Точное совпадение имени тега без учёта регистра. Пустая или пробельная строка игнорируется. |
+| `due_from` | string | Включающее начало диапазона сроков: RFC 3339 (точный момент) или `YYYY-MM-DD` (локальная полночь в timezone household). |
+| `due_to` | string | Исключающий конец диапазона сроков: RFC 3339 (точный момент) или `YYYY-MM-DD` (локальная полночь следующего дня в timezone household, т.е. указанная дата включается целиком). |
+| `limit` | integer | Размер страницы `1..50`, по умолчанию `20`. Не целое или вне диапазона → `422`. |
+| `cursor` | string | Непрозрачный base64url-курсор из `next_cursor` предыдущей страницы. Невалидный курсор → `422`. |
+
+Ответ `200` (`SearchResponse`):
+
+| Поле | Тип | Nullable | Описание |
+| --- | --- | --- | --- |
+| `items` | array | нет | Массив `SearchItemResponse`: все поля `ItemResponse` (см. §4) плюс `list_name`, `list_kind`, `rank`. |
+| `items[].list_name` | string | нет | Название списка позиции. |
+| `items[].list_kind` | string | нет | Тип списка: `tasks`, `shopping`, `checklist`, `events`. |
+| `items[].rank` | number | нет | Релевантность совпадения. |
+| `next_cursor` | string | да | Курсор следующей страницы (`null`, если элементов меньше `limit`). |
+
+Правила:
+
+- Мягко удалённые позиции, удалённые и архивные списки в выдачу не попадают.
+- Порядок выдачи: `rank DESC`, затем срок по возрастанию (позиции без срока —
+  в конце), затем `id ASC`.
+- `next_cursor` возвращается, когда число найденных позиций достигло `limit`;
+  для следующей страницы передавайте его в параметре `cursor` с теми же
+  фильтрами.
+
+Пример запроса:
+
+```http
+GET /api/v1/search?mine_for=019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f&status=open&limit=20
+```
+
+Пример ответа:
+
+```json
+{
+  "items": [
+    {
+      "id": "019a1b2c-8e9f-7a0b-9c1d-4d5e6f708192",
+      "household_id": "019a1b2c-3d4e-7f60-8a9b-0c1d2e3f4a5b",
+      "list_id": "019a1b2c-5b6c-7d8e-9f00-1a2b3c4d5e6f",
+      "title": "Оплатить интернет",
+      "notes": null,
+      "status": "open",
+      "priority": "normal",
+      "due_at": null,
+      "due_date": "2026-11-05",
+      "end_at": null,
+      "end_date": null,
+      "assignee_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f",
+      "created_by_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f",
+      "source": "ha_voice",
+      "capture_id": null,
+      "completed_at": null,
+      "completed_by_user_id": null,
+      "quantity": null,
+      "unit": null,
+      "position": 0,
+      "version": 1,
+      "recurrence": null,
+      "created_at": "2026-10-20T09:00:00Z",
+      "updated_at": "2026-10-20T09:00:00Z",
+      "deleted_at": null,
+      "tags": [],
+      "subtasks": [],
+      "subtask_progress": {"done": 0, "total": 0},
+      "list_name": "Задачи",
+      "list_kind": "tasks",
+      "rank": 0.0
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Коды: `200`; `401`; `403`; `422` (неверный `status`/`limit`/`cursor`/
+`due_from`/`due_to`, невалидный UUID в `list_id`/`assignee_user_id`/`mine_for`,
+одновременные `mine_for` и `assignee_user_id`, чужой/удалённый/несуществующий
+`mine_for`); `500`.
+
+## 9. Чего в API нет
 
 Чтобы клиент не изобретал несуществующие вызовы:
 
@@ -1642,7 +1865,7 @@ Scope: `capture:write`. Тела нет.
 | Отдельный заголовок версии API | Версия зашита в путь `/api/v1`. |
 | `Retry-After` на успешных ответах | Только на `429` и `409` с занятым ключом. |
 
-## 9. Минимальный сценарий клиента
+## 10. Минимальный сценарий клиента
 
 1. `GET /household` — получить timezone и `household.id` для `unique_id`.
 2. `GET /snapshot?calendar_end=<today+horizon>` без `since` — полная

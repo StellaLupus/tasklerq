@@ -47,7 +47,9 @@ use crate::storage::repositories::llm_runs::{
 
 use super::super::error::ApiError;
 use super::super::router::AppState;
-use super::{connection, database_error, integration_actor, require_capture};
+use super::{
+    connection, database_error, ensure_active_member, integration_actor_for, require_capture,
+};
 
 /// Предельный размер тела запроса.
 pub const BODY_LIMIT_BYTES: usize = 16 * 1024;
@@ -186,6 +188,9 @@ pub struct CaptureRequest {
     /// Если заданы оба и различаются, ответ — `422`.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Активный участник household, от имени которого выполняется capture.
+    #[serde(default)]
+    pub author_user_id: Option<Uuid>,
 }
 
 /// Статус capture в ответе.
@@ -221,6 +226,9 @@ pub struct CaptureItem {
     /// Конец события со временем.
     #[serde(default)]
     pub end_at: Option<DateTime<Utc>>,
+    /// Назначенный исполнитель.
+    #[serde(default)]
+    pub assignee_user_id: Option<Uuid>,
 }
 
 /// Ответ `POST /api/v1/capture`.
@@ -348,9 +356,16 @@ async fn capture_inner(
             return Err(error);
         }
     };
-    let request_hash = idempotency_key
-        .as_ref()
-        .map(|_| request_hash(&text, source, request.mode, request.hint, request.list_id));
+    let request_hash = idempotency_key.as_ref().map(|_| {
+        request_hash(
+            &text,
+            source,
+            request.mode,
+            request.hint,
+            request.list_id,
+            request.author_user_id,
+        )
+    });
 
     // Соединение нужно только для коротких чтений до вызова LLM: сам вызов
     // занимает до 20 секунд и не должен держать соединение пула.
@@ -423,12 +438,33 @@ async fn capture_inner(
         None => None,
     };
 
-    let context = draft::load_context_for(&mut conn, auth.household_id, None, now).await?;
+    // Автор проверяется после резерва: завершённый replay работает даже после
+    // удаления участника, а ошибка валидации освобождает резерв через guard.
+    let author_user_id = match request.author_user_id {
+        Some(user_id) => {
+            match ensure_active_member(&mut conn, auth.household_id, user_id, "author_user_id")
+                .await
+            {
+                Ok(user_id) => Some(user_id),
+                Err(error) => {
+                    if error.status() == StatusCode::UNPROCESSABLE_ENTITY {
+                        log_capture(source, "invalid", capture_id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        None => None,
+    };
+
+    let context =
+        draft::load_context_for(&mut conn, auth.household_id, author_user_id, now).await?;
 
     // Один помощник на все ветки fallback: поля запроса и контекст одинаковы,
     // различаются только причина и момент записи.
     let fallback = Fallback {
         household_id: auth.household_id,
+        user_id: author_user_id,
         capture_id,
         source,
         idempotency_key: idempotency_key.as_deref(),
@@ -494,7 +530,7 @@ async fn capture_inner(
     // перехода на слоты.
     let fields = RunFields {
         household_id: auth.household_id,
-        user_id: None,
+        user_id: author_user_id,
         source,
         mode: request.mode,
         prompt_version: Some(PROMPT_VERSION),
@@ -524,7 +560,10 @@ async fn capture_inner(
                             code,
                             prompt_version: PROMPT_VERSION,
                             household_id: auth.household_id,
-                            actor: integration_actor(draft::item_source(source)),
+                            actor: integration_actor_for(
+                                draft::item_source(source),
+                                author_user_id,
+                            ),
                             capture_id: Some(capture_id),
                             job_id: None,
                         },
@@ -615,7 +654,7 @@ async fn capture_inner(
         CaptureMode::Auto => {
             let item_kinds: Vec<ListKind> = validated.items.iter().map(|item| item.kind).collect();
             let expected_items = item_kinds.len();
-            let actor = integration_actor(item_source);
+            let actor = integration_actor_for(item_source, author_user_id);
             let kinds_for_response = item_kinds.clone();
             let clarifications = validated.clarifications.clone();
             let responder: Responder<'_, Applied> = Box::new(move |applied| {
@@ -630,7 +669,7 @@ async fn capture_inner(
                 NewCapture {
                     id: idempotency_key.as_ref().map(|_| capture_id),
                     household_id: auth.household_id,
-                    user_id: None,
+                    user_id: author_user_id,
                     chat_id: None,
                     source,
                     mode: CaptureMode::Auto,
@@ -678,7 +717,7 @@ async fn capture_inner(
                 NewCapture {
                     id: idempotency_key.as_ref().map(|_| capture_id),
                     household_id: auth.household_id,
-                    user_id: None,
+                    user_id: author_user_id,
                     chat_id: None,
                     source,
                     mode: CaptureMode::Draft,
@@ -774,6 +813,7 @@ fn llm_timeout(config: &CaptureConfig, source: CaptureSource) -> StdDuration {
 #[derive(Clone, Copy)]
 struct Fallback<'a> {
     household_id: Uuid,
+    user_id: Option<Uuid>,
     capture_id: Uuid,
     source: CaptureSource,
     idempotency_key: Option<&'a str>,
@@ -853,7 +893,7 @@ async fn apply_fallback(
         return Err(ApiError::validation("Capture text cannot be stored as is"));
     }
 
-    let actor = integration_actor(item_source);
+    let actor = integration_actor_for(item_source, input.user_id);
     let lists = &input.context.lists;
     let responder: Responder<'_, Applied> = Box::new(move |applied| {
         let list_name = fallback_list_name(applied, lists);
@@ -864,7 +904,7 @@ async fn apply_fallback(
         NewCapture {
             id: input.idempotency_key.map(|_| input.capture_id),
             household_id: input.household_id,
-            user_id: None,
+            user_id: input.user_id,
             chat_id: None,
             source: input.source,
             mode: CaptureMode::Auto,
@@ -1042,6 +1082,7 @@ pub(super) fn item_response(item: &Item, kind: ListKind) -> CaptureItem {
         due_at: item.due_at,
         end_date: item.end_date,
         end_at: item.end_at,
+        assignee_user_id: item.assignee_user_id,
     }
 }
 
@@ -1056,6 +1097,7 @@ fn draft_item_response(item: &DraftItem) -> CaptureItem {
         due_at: item.effective_due_at,
         end_date: item.item.as_ref().and_then(|item| item.end_date),
         end_at: item.item.as_ref().and_then(|item| item.end_at),
+        assignee_user_id: item.assignee_user_id,
     }
 }
 
@@ -1249,6 +1291,7 @@ mod tests {
             due_at: None,
             end_date: None,
             end_at: None,
+            assignee_user_id: None,
         };
         assert_eq!(
             applied_speech(&[item(ListKind::Shopping, "молоко")]),

@@ -15,17 +15,18 @@ use uuid::Uuid;
 
 use crate::capture::draft::{self, DraftError};
 use crate::domain::error::DomainError;
-use crate::domain::models::{CaptureSource, Item, ListKind};
+use crate::domain::models::{Actor, CaptureSource, Item, ListKind};
 use crate::storage::repositories::drafts::{self, Draft};
 use crate::storage::repositories::items;
 use crate::storage::repositories::lists;
+use crate::storage::repositories::users;
 
 use super::super::error::ApiError;
 use super::super::router::AppState;
 use super::capture::{
     CaptureAuth, CaptureResponse, Status, applied_speech, elements, fit_speech, item_response,
 };
-use super::{connection, integration_actor};
+use super::{OptionalApiJson, connection, ensure_active_member, integration_actor_for};
 
 /// Итог отмены черновика или undo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,15 @@ pub struct UndoResponse {
     pub speech: String,
 }
 
+/// Тело запроса `POST /api/v1/captures/undo-last`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoLastRequest {
+    /// Отменить последний голосовой capture указанного активного участника.
+    #[serde(default)]
+    pub author_user_id: Option<Uuid>,
+}
+
 /// Ответ `POST /api/v1/captures/undo-last`.
 ///
 /// `capture_id` пуст, если за окно не нашлось подходящего голосового capture:
@@ -86,7 +96,7 @@ pub async fn confirm(
     let auth = auth.0;
     let mut conn = connection(&state).await?;
     let draft = external_capture(&mut conn, auth.household_id, capture_id).await?;
-    let actor = integration_actor(draft::item_source(draft.source));
+    let actor = resolve_draft_actor(&mut conn, auth.household_id, &draft).await?;
 
     let confirmed = draft::confirm(&mut conn, auth.household_id, &actor, capture_id, Utc::now())
         .await
@@ -148,7 +158,7 @@ pub async fn undo(
     let auth = auth.0;
     let mut conn = connection(&state).await?;
     let draft = external_capture(&mut conn, auth.household_id, capture_id).await?;
-    let actor = integration_actor(draft::item_source(draft.source));
+    let actor = resolve_draft_actor(&mut conn, auth.household_id, &draft).await?;
 
     let removed = draft::undo(&mut conn, auth.household_id, &actor, capture_id, Utc::now())
         .await
@@ -171,12 +181,21 @@ pub async fn undo(
 pub async fn undo_last(
     State(state): State<AppState>,
     auth: CaptureAuth,
+    OptionalApiJson(body): OptionalApiJson<UndoLastRequest>,
 ) -> Result<Json<UndoLastResponse>, ApiError> {
     let auth = auth.0;
     let mut conn = connection(&state).await?;
+    let author_user_id = match body.and_then(|request| request.author_user_id) {
+        Some(uid) => {
+            Some(ensure_active_member(&mut conn, auth.household_id, uid, "author_user_id").await?)
+        }
+        None => None,
+    };
     let now = Utc::now();
     let since = now - chrono::Duration::minutes(items::UNDO_WINDOW_MINUTES);
-    let Some(draft) = drafts::last_voice_applied(&mut conn, auth.household_id, since).await? else {
+    let Some(draft) =
+        drafts::last_voice_applied(&mut conn, auth.household_id, since, author_user_id).await?
+    else {
         return Ok(Json(UndoLastResponse {
             capture_id: None,
             status: ActionStatus::Undone,
@@ -187,7 +206,7 @@ pub async fn undo_last(
             ),
         }));
     };
-    let actor = integration_actor(draft::item_source(draft.source));
+    let actor = resolve_draft_actor(&mut conn, auth.household_id, &draft).await?;
     let removed = draft::undo(&mut conn, auth.household_id, &actor, draft.id, now)
         .await
         .map_err(action_error)?;
@@ -198,6 +217,27 @@ pub async fn undo_last(
         removed: removed.len(),
         speech: undo_speech(&removed),
     }))
+}
+
+/// Определить интеграционного актора для операции над черновиком или capture.
+///
+/// Если `draft.user_id` указывает на активного участника household, наследует
+/// его; если автор не задан или уже удалён — действует с `user_id: None`.
+async fn resolve_draft_actor(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    draft: &Draft,
+) -> Result<Actor, ApiError> {
+    let source = draft::item_source(draft.source);
+    let user_id = match draft.user_id {
+        Some(uid) => match users::get(conn, household_id, uid).await {
+            Ok(_) => Some(uid),
+            Err(DomainError::NotFound) => None,
+            Err(error) => return Err(error.into()),
+        },
+        None => None,
+    };
+    Ok(integration_actor_for(source, user_id))
 }
 
 /// Capture своего household и внешнего источника; иначе — `404`.

@@ -2144,3 +2144,676 @@ async fn post_lists_accepts_events_and_enforces_the_list_limit() {
     .expect("list count");
     assert_eq!(count, 20);
 }
+
+async fn raw_request(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, Value) {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+    let request = builder
+        .body(Body::from(body.to_owned()))
+        .expect("request should build");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router should respond");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body should be readable")
+        .to_bytes();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, json)
+}
+
+async fn latest_item_event(pool: &sqlx::PgPool, item_id: Uuid) -> (String, Option<Uuid>, String) {
+    sqlx::query_as(
+        "SELECT event_type::text, actor_user_id, actor_type::text
+         FROM item_events
+         WHERE item_id = $1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1",
+    )
+    .bind(item_id)
+    .fetch_one(pool)
+    .await
+    .expect("latest item event")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_mutations_attribute_actor_and_preserve_item_source() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+    let actor_id = household.member_id;
+
+    // 1. POST /lists/{id}/items с source=ha_voice и actor_user_id=A
+    let (status, voice_item) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Голосовая задача",
+            "source": "ha_voice",
+            "actor_user_id": actor_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "voice create: {voice_item}");
+    let voice_item_id =
+        Uuid::parse_str(voice_item["id"].as_str().expect("voice item id")).expect("uuid");
+    assert_eq!(voice_item["source"], "ha_voice");
+    assert_eq!(voice_item["created_by_user_id"], actor_id.to_string());
+    let (event_type, event_actor, actor_type) = latest_item_event(&db.pool, voice_item_id).await;
+    assert_eq!(event_type, "created");
+    assert_eq!(event_actor, Some(actor_id));
+    assert_eq!(actor_type, "voice");
+
+    // 2. Задача с source=api: последующие мутации с source=ha_voice не меняют items.source
+    let (status, api_item) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({ "title": "API задача" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "api create: {api_item}");
+    let item_id = Uuid::parse_str(api_item["id"].as_str().expect("item id")).expect("uuid");
+    assert_eq!(api_item["source"], "api");
+
+    // PATCH /items/{id}
+    let (status, patched) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/items/{item_id}"),
+        Some(&token),
+        Some(json!({
+            "version": 1,
+            "title": "Обновлённая задача",
+            "source": "ha_voice",
+            "actor_user_id": actor_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "voice patch: {patched}");
+    assert_eq!(patched["source"], "api");
+    let (event_type, event_actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+    assert_eq!(event_type, "updated");
+    assert_eq!(event_actor, Some(actor_id));
+    assert_eq!(actor_type, "voice");
+
+    // POST /items/{id}/complete с source=ha_voice и actor_user_id=A
+    let (status, completed) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/items/{item_id}/complete"),
+        Some(&token),
+        Some(json!({
+            "source": "ha_voice",
+            "actor_user_id": actor_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "voice complete: {completed}");
+    assert_eq!(completed["source"], "api");
+    assert_eq!(completed["completed_by_user_id"], actor_id.to_string());
+    let (event_type, event_actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+    assert_eq!(event_type, "completed");
+    assert_eq!(event_actor, Some(actor_id));
+    assert_eq!(actor_type, "voice");
+
+    // POST /items/{id}/reopen с source=ha_voice и actor_user_id=A
+    let (status, reopened) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/items/{item_id}/reopen"),
+        Some(&token),
+        Some(json!({
+            "source": "ha_voice",
+            "actor_user_id": actor_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "voice reopen: {reopened}");
+    assert_eq!(reopened["source"], "api");
+    let (event_type, event_actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+    assert_eq!(event_type, "reopened");
+    assert_eq!(event_actor, Some(actor_id));
+    assert_eq!(actor_type, "voice");
+
+    // POST /items/{id}/complete с {"source": "ha_voice"} без actor_user_id
+    let (status, anon_completed) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/items/{item_id}/complete"),
+        Some(&token),
+        Some(json!({ "source": "ha_voice" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "anon voice complete: {anon_completed}"
+    );
+    assert_eq!(anon_completed["source"], "api");
+    assert!(anon_completed["completed_by_user_id"].is_null());
+    let (event_type, event_actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+    assert_eq!(event_type, "completed");
+    assert_eq!(event_actor, None);
+    assert_eq!(actor_type, "voice");
+
+    // POST /items/{id}/undo с source=ha_voice и actor_user_id=A
+    let (status, undone) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/items/{item_id}/undo"),
+        Some(&token),
+        Some(json!({
+            "source": "ha_voice",
+            "actor_user_id": actor_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "voice undo: {undone}");
+    assert_eq!(undone["source"], "api");
+    let (event_type, event_actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+    assert_eq!(event_type, "reopened");
+    assert_eq!(event_actor, Some(actor_id));
+    assert_eq!(actor_type, "voice");
+
+    // DELETE /items/{id} с source=ha_voice и actor_user_id=A
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/items/{item_id}"),
+        Some(&token),
+        Some(json!({
+            "source": "ha_voice",
+            "actor_user_id": actor_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let stored_source: String = sqlx::query_scalar("SELECT source::text FROM items WHERE id = $1")
+        .bind(item_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("stored source");
+    assert_eq!(stored_source, "api");
+    let (event_type, event_actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+    assert_eq!(event_type, "deleted");
+    assert_eq!(event_actor, Some(actor_id));
+    assert_eq!(actor_type, "voice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_lifecycle_mutations_accept_empty_body_with_or_without_json_content_type() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    for content_type in [None, Some("application/json")] {
+        let (status, created) = support::request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+            Some(&token),
+            Some(json!({ "title": "Пустое тело" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let item_id = Uuid::parse_str(created["id"].as_str().expect("item id")).expect("uuid");
+
+        let (status, body) = raw_request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/items/{item_id}/complete"),
+            &token,
+            content_type,
+            "",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "complete ct={content_type:?}: {body}"
+        );
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "completed");
+        assert_eq!(actor, None);
+        assert_eq!(actor_type, "home_assistant");
+
+        let (status, body) = raw_request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/items/{item_id}/reopen"),
+            &token,
+            content_type,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "reopen ct={content_type:?}: {body}");
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "reopened");
+        assert_eq!(actor, None);
+        assert_eq!(actor_type, "home_assistant");
+
+        let (status, body) = raw_request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/items/{item_id}/undo"),
+            &token,
+            content_type,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "undo ct={content_type:?}: {body}");
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "completed");
+        assert_eq!(actor, None);
+        assert_eq!(actor_type, "home_assistant");
+
+        let (status, body) = raw_request(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/items/{item_id}"),
+            &token,
+            content_type,
+            "",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "delete ct={content_type:?}: {body}"
+        );
+        let (event_type, actor, actor_type) = latest_item_event(&db.pool, item_id).await;
+        assert_eq!(event_type, "deleted");
+        assert_eq!(actor, None);
+        assert_eq!(actor_type, "home_assistant");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_lifecycle_mutations_reject_bad_content_type_and_invalid_json() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    let (status, created) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({ "title": "Проверка тела" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let item_id = Uuid::parse_str(created["id"].as_str().expect("item id")).expect("uuid");
+
+    let valid_payload = json!({ "actor_user_id": household.owner_id }).to_string();
+    let endpoints = [
+        (Method::POST, format!("/api/v1/items/{item_id}/complete")),
+        (Method::POST, format!("/api/v1/items/{item_id}/reopen")),
+        (Method::POST, format!("/api/v1/items/{item_id}/undo")),
+        (Method::DELETE, format!("/api/v1/items/{item_id}")),
+    ];
+
+    for (method, uri) in &endpoints {
+        // Непустое тело без Content-Type -> 415 в JSON-конверте
+        let (status, body) =
+            raw_request(&app, method.clone(), uri, &token, None, &valid_payload).await;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{method} {uri} missing content-type: {body}"
+        );
+        assert_eq!(body["error"]["code"], "unsupported_media_type");
+        assert!(body["error"]["request_id"].is_string());
+
+        // Битый JSON и невалидный UUID -> 422 в JSON-конверте
+        for payload in ["{not json", r#"{"actor_user_id":"not-a-uuid"}"#] {
+            let (status, body) = raw_request(
+                &app,
+                method.clone(),
+                uri,
+                &token,
+                Some("application/json"),
+                payload,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {uri} payload={payload}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "validation_error");
+            assert!(body["error"]["request_id"].is_string());
+        }
+    }
+
+    // Элемент не изменился ни одним из отклонённых запросов
+    let (status, fetched) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/items/{item_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["version"], 1);
+    assert_eq!(fetched["status"], "open");
+    assert!(fetched["deleted_at"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_mutations_reject_invalid_actor_user_id_before_lookup() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+        .bind(household.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete member");
+
+    let (status, created) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({ "title": "Неизменная задача" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let item_id = Uuid::parse_str(created["id"].as_str().expect("item id")).expect("uuid");
+    let missing_id = Uuid::now_v7();
+
+    for bad_actor in [foreign.owner_id, household.member_id, Uuid::now_v7()] {
+        let cases = [
+            (
+                Method::POST,
+                format!("/api/v1/lists/{}/items", household.tasks_list_id),
+                json!({ "title": "Не создастся", "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/lists/{missing_id}/items"),
+                json!({ "title": "Не создастся", "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::PATCH,
+                format!("/api/v1/items/{item_id}"),
+                json!({ "version": 1, "title": "Не обновится", "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::PATCH,
+                format!("/api/v1/items/{missing_id}"),
+                json!({ "version": 1, "title": "Нет", "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/items/{item_id}/complete"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/items/{missing_id}/complete"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/items/{item_id}/reopen"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/items/{missing_id}/reopen"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/items/{item_id}/undo"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/items/{missing_id}/undo"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/v1/items/{item_id}"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/v1/items/{missing_id}"),
+                json!({ "actor_user_id": bad_actor }),
+            ),
+        ];
+
+        for (method, uri, payload) in cases {
+            let (status, body) =
+                support::request(&app, method.clone(), &uri, Some(&token), Some(payload)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {uri} actor={bad_actor}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "validation_error");
+        }
+    }
+
+    let (status, fetched) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/items/{item_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["title"], "Неизменная задача");
+    assert_eq!(fetched["version"], 1);
+    assert_eq!(fetched["status"], "open");
+    assert!(fetched["deleted_at"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_mine_for_filters_personal_and_shared_tasks_and_validates_member() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    let (status, own_task) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Личная задача A",
+            "assignee_user_id": household.owner_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{own_task}");
+    let own_task_id = own_task["id"].as_str().expect("own task id").to_owned();
+
+    let (status, shared_task) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({ "title": "Общая задача" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{shared_task}");
+    let shared_task_id = shared_task["id"]
+        .as_str()
+        .expect("shared task id")
+        .to_owned();
+
+    let (status, other_task) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Задача участника B",
+            "assignee_user_id": household.member_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{other_task}");
+
+    let (status, shopping) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.shopping_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Молоко для A",
+            "assignee_user_id": household.owner_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{shopping}");
+
+    let (status, event) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.events_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Событие для A",
+            "due_date": "2026-11-20",
+            "assignee_user_id": household.owner_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{event}");
+
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?mine_for={}", household.owner_id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: HashSet<String> = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["id"].as_str().expect("item id").to_owned())
+        .collect();
+    assert_eq!(
+        ids,
+        HashSet::from([own_task_id, shared_task_id]),
+        "mine_for must include only personal and shared tasks from non-archived tasks lists: {body}"
+    );
+
+    // Одновременная передача mine_for и assignee_user_id -> 422
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/search?mine_for={}&assignee_user_id={}",
+            household.owner_id, household.owner_id
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Удалённый участник, чужой участник, несуществующий UUID, не-UUID -> 422
+    sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+        .bind(household.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete member");
+
+    for bad in [
+        foreign.owner_id.to_string(),
+        household.member_id.to_string(),
+        Uuid::now_v7().to_string(),
+        "not-a-uuid".to_owned(),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/search?mine_for={bad}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mine_for={bad}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // Архивный список tasks не попадает в mine_for
+    sqlx::query("UPDATE lists SET is_default = false, is_archived = true WHERE id = $1")
+        .bind(household.tasks_list_id)
+        .execute(&db.pool)
+        .await
+        .expect("archive tasks list");
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/search?mine_for={}", household.owner_id),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["items"].as_array().expect("items").is_empty(),
+        "archived tasks list must be excluded from mine_for: {body}"
+    );
+}
