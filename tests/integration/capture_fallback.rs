@@ -202,6 +202,62 @@ async fn llm_unavailability_in_auto_creates_one_fallback_item() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_with_author_preserves_item_draft_and_event_attribution() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Err(LlmError::Transport)]);
+    let app = app(&db.pool, ai.clone(), config());
+
+    let (status, _, json) = call(
+        &app,
+        &token,
+        json!({
+            "text": "купить молоко",
+            "source": "ha_voice",
+            "mode": "auto",
+            "author_user_id": household.member_id,
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["status"], "applied");
+    assert_eq!(json["fallback"], true);
+    let capture_id =
+        Uuid::parse_str(json["capture_id"].as_str().expect("capture_id")).expect("capture uuid");
+    let item_id =
+        Uuid::parse_str(json["items"][0]["id"].as_str().expect("item id")).expect("item uuid");
+
+    let created_by_user_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT created_by_user_id FROM items WHERE id = $1")
+            .bind(item_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("item row");
+    assert_eq!(created_by_user_id, Some(household.member_id));
+
+    let draft_user_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM capture_drafts WHERE id = $1")
+            .bind(capture_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("draft row");
+    assert_eq!(draft_user_id, Some(household.member_id));
+
+    let (actor_type, actor_user_id): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT actor_type::text, actor_user_id FROM item_events
+         WHERE item_id = $1 AND event_type = 'created'",
+    )
+    .bind(item_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("created event");
+    assert_eq!(actor_type, "voice");
+    assert_eq!(actor_user_id, Some(household.member_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shopping_hint_puts_the_fallback_item_into_the_shopping_list() {
     let db = db().await;
     let household = support::create_household(&db.pool).await;

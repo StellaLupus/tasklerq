@@ -3272,3 +3272,216 @@ async fn undo_last_reports_nothing_removed_when_the_items_are_already_deleted() 
     let speech = json["speech"].as_str().expect("speech");
     assert!(speech.contains("Отменять нечего"), "{speech}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_auto_capture_with_author_resolves_self_attributes_records_and_suppresses_self_notification()
+ {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let member_name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+        .bind(household.member_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("member display_name");
+    let ai = StubAi::new(vec![Ok(support::llm::v4::response(vec![
+        support::llm::v4::with(
+            support::llm::v4::task("оплатить свет"),
+            "assignee",
+            json!(member_name),
+        ),
+    ]))]);
+    let app = app(&db.pool, ai.clone(), config());
+
+    let (status, _, json) = call(
+        &app,
+        Method::POST,
+        "/api/v1/capture",
+        Some(&token),
+        Some(json!({
+            "text": "добавь мне задачу оплатить свет",
+            "source": "ha_voice",
+            "mode": "auto",
+            "author_user_id": household.member_id,
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["status"], "applied");
+    let prompt_text: String = ai.requests()[0]
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        prompt_text.contains(&format!("- Автор заметки: \"{member_name}\"")),
+        "capture-v4 prompt must include the author name: {prompt_text}"
+    );
+    let capture_id =
+        Uuid::parse_str(json["capture_id"].as_str().expect("capture_id")).expect("capture uuid");
+    let item_id =
+        Uuid::parse_str(json["items"][0]["id"].as_str().expect("item id")).expect("item uuid");
+
+    let (assignee_user_id, created_by_user_id): (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT assignee_user_id, created_by_user_id FROM items WHERE id = $1")
+            .bind(item_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("item row");
+    assert_eq!(assignee_user_id, Some(household.member_id));
+    assert_eq!(created_by_user_id, Some(household.member_id));
+
+    let draft_user_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM capture_drafts WHERE id = $1")
+            .bind(capture_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("draft row");
+    assert_eq!(draft_user_id, Some(household.member_id));
+
+    let (actor_type, actor_user_id): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT actor_type::text, actor_user_id FROM item_events
+         WHERE item_id = $1 AND event_type = 'created'",
+    )
+    .bind(item_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("created event");
+    assert_eq!(actor_type, "voice");
+    assert_eq!(actor_user_id, Some(household.member_id));
+
+    let run_user_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM llm_runs WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("llm run row");
+    assert_eq!(run_user_id, Some(household.member_id));
+
+    let notifications: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM notification_deliveries WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("notification deliveries count");
+    assert_eq!(
+        notifications, 0,
+        "self-assignment must not create a notification"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_capture_with_author_stores_draft_user_id() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Ok(shopping("молоко"))]);
+    let app = app(&db.pool, ai.clone(), config());
+
+    let (status, _, json) = call(
+        &app,
+        Method::POST,
+        "/api/v1/capture",
+        Some(&token),
+        Some(json!({
+            "text": "купить молоко",
+            "source": "ha_voice",
+            "mode": "draft",
+            "author_user_id": household.member_id,
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["status"], "draft");
+    let draft_id =
+        Uuid::parse_str(json["draft_id"].as_str().expect("draft_id")).expect("draft uuid");
+    let draft_user_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM capture_drafts WHERE id = $1")
+            .bind(draft_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("draft row");
+    assert_eq!(draft_user_id, Some(household.member_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_rejects_foreign_deleted_and_unknown_author_before_llm() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+
+    sqlx::query("UPDATE users SET deleted_at = now() WHERE id = $1")
+        .bind(household.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("soft-delete member");
+
+    let ai = StubAi::new(vec![Ok(shopping("молоко"))]);
+    let app = app(&db.pool, ai.clone(), config());
+
+    for bad_author in [foreign.owner_id, household.member_id, Uuid::now_v7()] {
+        let (status, _, json) = call(
+            &app,
+            Method::POST,
+            "/api/v1/capture",
+            Some(&token),
+            Some(json!({
+                "text": "купить молоко",
+                "source": "ha_voice",
+                "mode": "auto",
+                "author_user_id": bad_author,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "author={bad_author}: {json}"
+        );
+        assert_error_envelope(&json, "validation_error");
+    }
+
+    assert_eq!(ai.calls(), 0, "LLM must not be called for invalid author");
+    assert_eq!(item_count(&db.pool, household.household_id).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llm_validation_failure_with_author_records_actor_in_audit() {
+    let db = db().await;
+    let household = support::create_household(&db.pool).await;
+    let token = issue_token(&db.pool, household.household_id, &["capture:write"]).await;
+    let ai = StubAi::new(vec![Ok(json!({"unexpected": true}))]);
+    let app = app(&db.pool, ai.clone(), config());
+
+    let (status, _, json) = call(
+        &app,
+        Method::POST,
+        "/api/v1/capture",
+        Some(&token),
+        Some(json!({
+            "text": "купить молоко",
+            "source": "ha_voice",
+            "mode": "auto",
+            "author_user_id": household.member_id,
+        })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+
+    let (actor_type, actor_user_id): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT actor_type::text, actor_user_id FROM audit_events
+         WHERE household_id = $1 AND event_type = 'llm_validation_failed'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(household.household_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("llm_validation_failed audit event");
+    assert_eq!(actor_type, "voice");
+    assert_eq!(actor_user_id, Some(household.member_id));
+}

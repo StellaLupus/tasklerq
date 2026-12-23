@@ -3,7 +3,6 @@
 use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
-use uuid::Uuid;
 
 use crate::auth::tokens::AuthContext;
 use crate::domain::models::ItemStatus;
@@ -16,7 +15,7 @@ use crate::storage::repositories::{households, items};
 use super::super::error::ApiError;
 use super::super::router::AppState;
 use super::dto::{ItemResponse, SearchItemResponse, SearchResponse};
-use super::{connection, require_read};
+use super::{connection, parse_uuid, require_read};
 
 /// Параметры строки запроса.
 #[derive(Debug, Deserialize)]
@@ -104,13 +103,4 @@ pub async fn search(
             .collect(),
         next_cursor,
     }))
-}
-
-fn parse_uuid(value: Option<&str>, field: &str) -> Result<Option<Uuid>, ApiError> {
-    value
-        .map(|value| {
-            Uuid::parse_str(value)
-                .map_err(|_| ApiError::validation(format!("{field} must be a UUID")))
-        })
-        .transpose()
 }

@@ -12,14 +12,21 @@ pub mod search;
 pub mod snapshot;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, FromRequest, Request};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, patch, post};
 use chrono::Utc;
-use sqlx::Transaction;
+use serde::de::DeserializeOwned;
 use sqlx::postgres::Postgres;
+use sqlx::{PgConnection, Transaction};
+use uuid::Uuid;
 
 use crate::auth::tokens::AuthContext;
+use crate::domain::error::DomainError;
 use crate::domain::models::{Actor, ActorType, ItemSource, UserRole};
+use crate::storage::repositories::users;
 
 use super::error::ApiError;
 use super::router::AppState;
@@ -53,7 +60,10 @@ pub fn router(state: &AppState) -> Router<AppState> {
             post(capture::capture).layer(DefaultBodyLimit::max(capture::BODY_LIMIT_BYTES)),
         );
         router = router
-            .route("/captures/undo-last", post(captures::undo_last))
+            .route(
+                "/captures/undo-last",
+                post(captures::undo_last).layer(DefaultBodyLimit::max(capture::BODY_LIMIT_BYTES)),
+            )
             .route("/captures/{id}/confirm", post(captures::confirm))
             .route("/captures/{id}/cancel", post(captures::cancel))
             .route("/captures/{id}/undo", post(captures::undo));
@@ -120,18 +130,116 @@ pub async fn commit(transaction: Transaction<'static, Postgres>) -> Result<(), A
     transaction.commit().await.map_err(database_error)
 }
 
-/// Актор внешнего API. Доверенный токен действует от имени интеграции, но
-/// владелец нужен для операций со списками.
-pub fn integration_actor(source: ItemSource) -> Actor {
+/// Проверить, что `user_id` — активный участник текущего household.
+///
+/// Несуществующий, удалённый или чужой участник дают одинаковый `422`, не
+/// раскрывая существование пользователя в другом household.
+pub async fn ensure_active_member(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    user_id: Uuid,
+    field: &str,
+) -> Result<Uuid, ApiError> {
+    match users::get(conn, household_id, user_id).await {
+        Ok(_) => Ok(user_id),
+        Err(DomainError::NotFound) => Err(ApiError::validation(format!(
+            "{field} is not an active household member"
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Разобрать опциональный UUID из строкового параметра запроса.
+pub fn parse_uuid(value: Option<&str>, field: &str) -> Result<Option<Uuid>, ApiError> {
+    value
+        .map(|value| {
+            Uuid::parse_str(value)
+                .map_err(|_| ApiError::validation(format!("{field} must be a UUID")))
+        })
+        .transpose()
+}
+
+/// Опциональное JSON-тело с ошибками в общем конверте API.
+///
+/// Пустое или состоящее только из ASCII-пробелов тело возвращает `Ok(None)`
+/// независимо от `Content-Type`. Непустое тело требует `application/json` или
+/// `application/*+json` (`415`) и валидного JSON (`422`); превышение лимита
+/// тела возвращает `413`.
+pub struct OptionalApiJson<T>(pub Option<T>);
+
+impl<T, S> FromRequest<S> for OptionalApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let is_json = is_json_content_type(request.headers());
+        let bytes = Bytes::from_request(request, state)
+            .await
+            .map_err(bytes_error)?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(None));
+        }
+        if !is_json {
+            return Err(ApiError::unsupported_media_type(
+                "Content-Type must be application/json",
+            ));
+        }
+        serde_json::from_slice::<T>(&bytes)
+            .map(|value| Self(Some(value)))
+            .map_err(|_| ApiError::validation("Invalid request body"))
+    }
+}
+
+fn bytes_error(rejection: BytesRejection) -> ApiError {
+    match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::payload_too_large("Request body is too large"),
+        _ => ApiError::validation("Invalid request body"),
+    }
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    if !kind.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    let subtype = subtype.to_ascii_lowercase();
+    subtype
+        .strip_suffix("+json")
+        .is_some_and(|prefix| !prefix.is_empty())
+}
+
+/// Актор внешнего API с опциональной атрибуцией участника.
+pub fn integration_actor_for(source: ItemSource, user_id: Option<Uuid>) -> Actor {
     let actor_type = match source {
         ItemSource::HaVoice => ActorType::Voice,
         _ => ActorType::HomeAssistant,
     };
     Actor {
-        user_id: None,
+        user_id,
         role: Some(UserRole::Owner),
         actor_type,
     }
+}
+
+/// Актор внешнего API. Доверенный токен действует от имени интеграции, но
+/// владелец нужен для операций со списками.
+pub fn integration_actor(source: ItemSource) -> Actor {
+    integration_actor_for(source, None)
 }
 
 fn database_error(error: sqlx::Error) -> ApiError {
