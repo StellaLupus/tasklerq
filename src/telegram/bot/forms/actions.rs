@@ -37,6 +37,10 @@ pub async fn on_text(ctx: &mut Ctx<'_>, form: Form, text: &str) -> Result<(), Fa
         Form::FilterBuilder(builder) => {
             crate::telegram::bot::views::builder_on_text(ctx, *builder, text).await
         }
+        Form::BulkSelect(_) => {
+            ctx.banner(ru::BULK_BLOCKED_BANNER);
+            ctx.present(Screen::Form).await
+        }
         Form::Rename => rename(ctx, text).await,
         Form::DeleteHousehold => delete_household(ctx, text).await,
         Form::Lead => set_lead(ctx, text).await,
@@ -344,6 +348,10 @@ pub async fn on_action(ctx: &mut Ctx<'_>, act: FormAct) -> Result<(), Fail> {
         Form::FilterBuilder(builder) => {
             clear(ctx).await?;
             ctx.present(builder.back).await
+        }
+        Form::BulkSelect(state) => {
+            clear(ctx).await?;
+            ctx.present(state.back).await
         }
         Form::Onboarding { .. }
         | Form::Search

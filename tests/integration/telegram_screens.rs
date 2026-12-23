@@ -1529,7 +1529,11 @@ async fn search_and_my_tasks() {
     };
     assert_eq!(row("Моя задача"), "Моя задача");
     assert_eq!(row("Купить молоко домой"), "Купить молоко домой · 👥");
-    assert_eq!(rows.len(), 3, "two task rows and the back button: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        4,
+        "two task rows, the bulk select button, and the back button: {rows:?}"
+    );
 }
 
 // 0018-shared-tasks 2.2: «Мои задачи» — свои и общие задачи; общая помечена
@@ -1587,7 +1591,11 @@ async fn mine_screen_shows_own_and_shared_tasks_with_shared_marker() {
         "a task assigned to another member must not enter «Мои задачи»:\n{}",
         owner.screen()
     );
-    assert_eq!(rows.len(), 3, "two task rows and the back button: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        4,
+        "two task rows, the bulk select button, and the back button: {rows:?}"
+    );
 }
 
 // 0018-shared-tasks 2.2: назначение общей задачи другому участнику уменьшает

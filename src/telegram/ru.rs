@@ -3,6 +3,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 
+use crate::domain::bulk::{BulkDuePreset, BulkOperation};
 use crate::domain::models::ListKind;
 use crate::domain::search::{BuiltInPreset, DuePreset, SavedViewScope, SearchSort, StatusQuery};
 use crate::storage::repositories::saved_views::StaleViewRefs;
@@ -77,6 +78,11 @@ pub fn results(n: i64) -> String {
         "{n} {}",
         plural(n, "результат", "результата", "результатов")
     )
+}
+
+/// «5 элементов».
+pub fn elements(n: i64) -> String {
+    format!("{n} {}", plural(n, "элемент", "элемента", "элементов"))
 }
 
 /// Сокращённое название месяца в родительном падеже.
@@ -368,6 +374,82 @@ pub const FILTER_QUERY_HINT: &str = "Напишите запрос";
 pub const FILTER_SAVE_NAME_HINT: &str = "Напишите название вида";
 /// Баннер, когда конструктор фильтров открыт, но шаг не ждёт текста.
 pub const FILTER_BLOCKED_BANNER: &str = "Сначала примените или отмените фильтр";
+/// Баннер, когда открыт режим массового выбора и отправлен свободный текст.
+pub const BULK_BLOCKED_BANNER: &str = "Сначала завершите или отмените выбор";
+/// Кнопка входа в режим массового выбора.
+pub const BULK_SELECT_BUTTON: &str = "☑️ Выбрать";
+/// Кнопка выбора/снятия выбора со всех элементов текущей страницы.
+pub const BULK_SELECT_PAGE_BUTTON: &str = "☑️ Страницу";
+/// Кнопка сброса выбора в режиме массовых операций.
+pub const BULK_CLEAR_BUTTON: &str = "✖ Сброс";
+/// Кнопка массового переноса срока.
+pub const BULK_DUE_BUTTON: &str = "📅 Срок";
+/// Кнопка массового переноса в другой список.
+pub const BULK_MOVE_LIST_BUTTON: &str = "📋 В список";
+/// Кнопка массового назначения исполнителя.
+pub const BULK_ASSIGN_BUTTON: &str = "👤 Назначить";
+/// Кнопка массового удаления.
+pub const BULK_DELETE_BUTTON: &str = "🗑 Удалить";
+/// Кнопка отмены массовой операции в баннере.
+pub const BULK_UNDO_BUTTON: &str = "↩️ Отменить";
+/// Пресет срока: сегодня.
+pub const BULK_DUE_TODAY_BUTTON: &str = "Сегодня";
+/// Пресет срока: завтра.
+pub const BULK_DUE_TOMORROW_BUTTON: &str = "Завтра";
+/// Пресет срока: +1 неделя.
+pub const BULK_DUE_NEXT_WEEK_BUTTON: &str = "+1 неделя";
+/// Пресет срока: без срока.
+pub const BULK_DUE_CLEAR_BUTTON: &str = "Без срока";
+
+/// Подпись кнопки пресета срока в массовом переносе.
+pub const fn bulk_due_preset_label(preset: BulkDuePreset) -> &'static str {
+    match preset {
+        BulkDuePreset::Today => BULK_DUE_TODAY_BUTTON,
+        BulkDuePreset::Tomorrow => BULK_DUE_TOMORROW_BUTTON,
+        BulkDuePreset::NextWeek => BULK_DUE_NEXT_WEEK_BUTTON,
+        BulkDuePreset::Clear => BULK_DUE_CLEAR_BUTTON,
+    }
+}
+
+/// Подпись кнопки «☑️ Все (N)» в режиме массового выбора.
+pub fn bulk_select_all_button(total: i64) -> String {
+    format!("☑️ Все ({total})")
+}
+
+/// Заголовок режима массового выбора: «Выбор · Выбрано: K из N».
+pub fn bulk_heading(selected: usize, total: i64) -> String {
+    format!("Выбор · Выбрано: {selected} из {total}")
+}
+
+/// Итоговый баннер применения массовой операции.
+pub fn bulk_applied_banner(op: &BulkOperation, applied: usize, skipped: usize) -> String {
+    let verb = match op {
+        BulkOperation::Reschedule(_) => "Перенесено",
+        BulkOperation::MoveList { .. } => "Перемещено",
+        BulkOperation::Assign {
+            assignee_user_id: Some(_),
+        } => "Назначено",
+        BulkOperation::Assign {
+            assignee_user_id: None,
+        } => "Снято назначение",
+        BulkOperation::Complete => "Выполнено",
+        BulkOperation::Delete => "Удалено",
+    };
+    if skipped > 0 {
+        format!("{verb}: {applied} · пропущено: {skipped}")
+    } else {
+        format!("{verb}: {applied}")
+    }
+}
+
+/// Итоговый баннер отмены массовой операции.
+pub fn bulk_undone_banner(undone: usize, skipped: usize) -> String {
+    if skipped > 0 {
+        format!("Отменено: {undone} · пропущено: {skipped}")
+    } else {
+        format!("Отменено: {undone}")
+    }
+}
 /// Баннер, когда редактор открыт, но ни одно поле не ждёт текста.
 pub const EDITOR_DIRTY: &str = "Сначала сохраните или отмените правку.";
 
@@ -945,5 +1027,120 @@ mod tests {
         assert_eq!(parse_number("1,5"), Some(1.5));
         assert_eq!(parse_number("0"), None);
         assert_eq!(parse_number("abc"), None);
+    }
+
+    #[test]
+    fn bulk_plurals_and_banners_follow_rules_and_avoid_forbidden_word() {
+        let forms: Vec<String> = [0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 25, 101, 111]
+            .iter()
+            .map(|n| elements(*n))
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                "0 элементов",
+                "1 элемент",
+                "2 элемента",
+                "4 элемента",
+                "5 элементов",
+                "11 элементов",
+                "12 элементов",
+                "14 элементов",
+                "21 элемент",
+                "22 элемента",
+                "25 элементов",
+                "101 элемент",
+                "111 элементов",
+            ]
+        );
+
+        assert_eq!(bulk_select_all_button(12), "☑️ Все (12)");
+        assert_eq!(bulk_heading(3, 12), "Выбор · Выбрано: 3 из 12");
+        assert_eq!(bulk_due_preset_label(BulkDuePreset::Today), "Сегодня");
+        assert_eq!(bulk_due_preset_label(BulkDuePreset::Tomorrow), "Завтра");
+        assert_eq!(bulk_due_preset_label(BulkDuePreset::NextWeek), "+1 неделя");
+        assert_eq!(bulk_due_preset_label(BulkDuePreset::Clear), "Без срока");
+
+        let ops = [
+            (
+                BulkOperation::Reschedule(crate::domain::bulk::BulkReschedule::Preset(
+                    BulkDuePreset::Tomorrow,
+                )),
+                "Перенесено: 4",
+                "Перенесено: 4 · пропущено: 2",
+            ),
+            (
+                BulkOperation::MoveList {
+                    list_id: uuid::Uuid::nil(),
+                },
+                "Перемещено: 4",
+                "Перемещено: 4 · пропущено: 2",
+            ),
+            (
+                BulkOperation::Assign {
+                    assignee_user_id: Some(uuid::Uuid::nil()),
+                },
+                "Назначено: 4",
+                "Назначено: 4 · пропущено: 2",
+            ),
+            (
+                BulkOperation::Assign {
+                    assignee_user_id: None,
+                },
+                "Снято назначение: 4",
+                "Снято назначение: 4 · пропущено: 2",
+            ),
+            (
+                BulkOperation::Complete,
+                "Выполнено: 4",
+                "Выполнено: 4 · пропущено: 2",
+            ),
+            (
+                BulkOperation::Delete,
+                "Удалено: 4",
+                "Удалено: 4 · пропущено: 2",
+            ),
+        ];
+
+        let mut all_strings: Vec<String> = vec![
+            BULK_SELECT_BUTTON.to_owned(),
+            BULK_SELECT_PAGE_BUTTON.to_owned(),
+            BULK_CLEAR_BUTTON.to_owned(),
+            BULK_DUE_BUTTON.to_owned(),
+            BULK_MOVE_LIST_BUTTON.to_owned(),
+            BULK_ASSIGN_BUTTON.to_owned(),
+            BULK_DELETE_BUTTON.to_owned(),
+            BULK_UNDO_BUTTON.to_owned(),
+            BULK_DUE_TODAY_BUTTON.to_owned(),
+            BULK_DUE_TOMORROW_BUTTON.to_owned(),
+            BULK_DUE_NEXT_WEEK_BUTTON.to_owned(),
+            BULK_DUE_CLEAR_BUTTON.to_owned(),
+            BULK_BLOCKED_BANNER.to_owned(),
+            bulk_select_all_button(5),
+            bulk_heading(2, 5),
+        ];
+
+        for (op, expected_no_skip, expected_with_skip) in ops {
+            let no_skip = bulk_applied_banner(&op, 4, 0);
+            let with_skip = bulk_applied_banner(&op, 4, 2);
+            assert_eq!(no_skip, expected_no_skip);
+            assert_eq!(with_skip, expected_with_skip);
+            all_strings.push(no_skip);
+            all_strings.push(with_skip);
+        }
+
+        let undo_no_skip = bulk_undone_banner(3, 0);
+        let undo_with_skip = bulk_undone_banner(3, 1);
+        assert_eq!(undo_no_skip, "Отменено: 3");
+        assert_eq!(undo_with_skip, "Отменено: 3 · пропущено: 1");
+        all_strings.push(undo_no_skip);
+        all_strings.push(undo_with_skip);
+
+        for text in all_strings {
+            assert!(
+                !text.to_lowercase().contains("готово"),
+                "bulk UI string must not contain forbidden word: {text}"
+            );
+        }
     }
 }

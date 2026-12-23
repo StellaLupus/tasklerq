@@ -1284,6 +1284,14 @@ async fn run_action(
         } => views::open_filter(ctx, *filter, back, editing_view_id, start_save).await,
         Action::Filter { act } => views::on_filter_action(ctx, act).await,
         Action::ViewDeleteDo { view_id } => views::delete_do(ctx, view_id).await,
+        Action::BulkStart { back, .. } | Action::BulkUndo { back, .. } => {
+            ctx.banner("Массовый выбор пока недоступен.");
+            ctx.present(back).await
+        }
+        Action::Bulk(_) => {
+            ctx.banner("Массовый выбор пока недоступен.");
+            ctx.refresh().await
+        }
         Action::RenameStart => forms::start_rename(ctx).await,
         Action::LeadStart => forms::start_lead(ctx).await,
         Action::TimeStart { field } => forms::start_time(ctx, field).await,
