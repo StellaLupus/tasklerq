@@ -23,8 +23,8 @@
 
 ## 3. REST API v1 (`/api/v1/shopping/*` и обновление `/lists/{id}/items`, `/items/{id}`)
 
-- [ ] 3.1 Добавить `src/http/api/shopping.rs`, DTO в `src/http/api/dto.rs` и маршруты в `src/http/api/mod.rs` (с `AuthContext`+`require_read`/`WriteAuth`, `ApiJson` + `#[serde(deny_unknown_fields)]`, `Path<String>` + `parse_uuid`, `state.now()`): `GET/POST /api/v1/shopping/categories`, `PATCH/DELETE /api/v1/shopping/categories/{id}`, `PUT /api/v1/shopping/categories/order`, `GET/POST /api/v1/shopping/stores`, `PATCH/DELETE /api/v1/shopping/stores/{id}`, `PUT /api/v1/shopping/stores/{id}/order`.
-- [ ] 3.2 Обновить `src/http/api/items.rs` и `src/http/api/dto.rs`:
+- [x] 3.1 Добавить `src/http/api/shopping.rs`, DTO в `src/http/api/dto.rs` и маршруты в `src/http/api/mod.rs` (с `AuthContext`+`require_read`/`WriteAuth`, `ApiJson` + `#[serde(deny_unknown_fields)]`, `Path<String>` + `parse_uuid`, `state.now()`): `GET/POST /api/v1/shopping/categories`, `PATCH/DELETE /api/v1/shopping/categories/{id}`, `PUT /api/v1/shopping/categories/order`, `GET/POST /api/v1/shopping/stores`, `PATCH/DELETE /api/v1/shopping/stores/{id}`, `PUT /api/v1/shopping/stores/{id}/order`.
+- [x] 3.2 Обновить `src/http/api/items.rs` и `src/http/api/dto.rs`:
   - перевести `items::list` на `AuthContext` + `require_read` до разбора параметров, `Path<String>` + `parse_uuid` и `RawQuery` для `?sort=default|category|store` и `?store_id=<uuid>` (дефолт `sort=default` для совместимости с `tasklerq-ha`; `422` для не-`Shopping`, невалидных параметров, дубликатов одиночных ключей, `sort=store` без `store_id` и `store_id` при `sort != store`; `404` для чужого/несуществующего `store_id`);
   - перевести `items::create` и `items::update` на `WriteAuth`, `Path<String>` + `parse_uuid`, `ApiJson` (без добавления `#[serde(deny_unknown_fields)]` на существующие `CreateItemRequest`/`UpdateItemRequest`) и `state.now()` вместо `chrono::Utc::now()`;
   - добавить `#[serde(default)] pub category_id: Field<Uuid>` в `CreateItemRequest` (в `UpdateItemRequest` поле попадает через `#[serde(flatten)] pub patch: ItemPatch`, в `ItemResponse` — через `#[serde(flatten)] pub item: Item`).

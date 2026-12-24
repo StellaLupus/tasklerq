@@ -10,6 +10,7 @@ pub mod household;
 pub mod items;
 pub mod lists;
 pub mod search;
+pub mod shopping;
 pub mod snapshot;
 pub mod views;
 
@@ -20,7 +21,7 @@ use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use sqlx::postgres::Postgres;
@@ -59,7 +60,31 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/views/{id}/items", get(views::items))
         .route("/calendar", get(calendar::calendar))
-        .route("/snapshot", get(snapshot::snapshot));
+        .route("/snapshot", get(snapshot::snapshot))
+        .route(
+            "/shopping/categories",
+            get(shopping::list_categories).post(shopping::create_category),
+        )
+        .route(
+            "/shopping/categories/order",
+            put(shopping::reorder_categories),
+        )
+        .route(
+            "/shopping/categories/{id}",
+            patch(shopping::update_category).delete(shopping::delete_category),
+        )
+        .route(
+            "/shopping/stores",
+            get(shopping::list_stores).post(shopping::create_store),
+        )
+        .route(
+            "/shopping/stores/{id}",
+            patch(shopping::update_store).delete(shopping::delete_store),
+        )
+        .route(
+            "/shopping/stores/{id}/order",
+            put(shopping::set_store_order),
+        );
     // Выключенный capture выглядит как отсутствующий маршрут: 404 в общем
     // конверте, без вызова LLM и без разбора тела.
     if state
