@@ -3928,3 +3928,870 @@ async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+const EXPECTED_DEFAULT_SHOPPING_CATEGORIES: [&str; 11] = [
+    "Овощи и фрукты",
+    "Молочное и яйца",
+    "Мясо и рыба",
+    "Хлеб и выпечка",
+    "Бакалея и крупы",
+    "Заморозка",
+    "Напитки",
+    "Сладости и снеки",
+    "Бытовая химия и дом",
+    "Гигиена и уход",
+    "Аптека",
+];
+
+async fn insert_shopping_category(
+    pool: &sqlx::PgPool,
+    household_id: Uuid,
+    name: &str,
+    position: i32,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO shopping_categories (id, household_id, name, position)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(id)
+    .bind(household_id)
+    .bind(name)
+    .bind(position)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn insert_shopping_store(
+    pool: &sqlx::PgPool,
+    household_id: Uuid,
+    name: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO shopping_stores (id, household_id, name)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(id)
+    .bind(household_id)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// 0032: схема таблиц `shopping_categories` (без `builtin_key`),
+/// `shopping_stores`, `shopping_store_categories`, `shopping_category_memory`,
+/// колонка `items.category_id`, индексы, CHECK/UNIQUE/составные FK и каскады.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_categories_migration_creates_schema_indexes_and_enforces_constraints() {
+    let db = support::empty_db().await;
+    migrations::run(&db.pool)
+        .await
+        .expect("migrations should apply on a clean database");
+
+    let categories_columns = table_shape(&db.pool, "shopping_categories").await;
+    let categories_shape: Vec<(&str, &str, &str)> = categories_columns
+        .iter()
+        .map(|(name, data_type, nullable)| (name.as_str(), data_type.as_str(), nullable.as_str()))
+        .collect();
+    assert_eq!(
+        categories_shape,
+        vec![
+            ("id", "uuid", "NO"),
+            ("household_id", "uuid", "NO"),
+            ("name", "text", "NO"),
+            ("position", "integer", "NO"),
+            ("created_at", "timestamp with time zone", "NO"),
+            ("updated_at", "timestamp with time zone", "NO"),
+        ],
+        "shopping_categories must match the design schema without builtin_key"
+    );
+
+    let stores_columns = table_shape(&db.pool, "shopping_stores").await;
+    let stores_shape: Vec<(&str, &str, &str)> = stores_columns
+        .iter()
+        .map(|(name, data_type, nullable)| (name.as_str(), data_type.as_str(), nullable.as_str()))
+        .collect();
+    assert_eq!(
+        stores_shape,
+        vec![
+            ("id", "uuid", "NO"),
+            ("household_id", "uuid", "NO"),
+            ("name", "text", "NO"),
+            ("created_at", "timestamp with time zone", "NO"),
+            ("updated_at", "timestamp with time zone", "NO"),
+        ],
+        "shopping_stores must match the design schema"
+    );
+
+    let store_categories_columns = table_shape(&db.pool, "shopping_store_categories").await;
+    let store_categories_shape: Vec<(&str, &str, &str)> = store_categories_columns
+        .iter()
+        .map(|(name, data_type, nullable)| (name.as_str(), data_type.as_str(), nullable.as_str()))
+        .collect();
+    assert_eq!(
+        store_categories_shape,
+        vec![
+            ("store_id", "uuid", "NO"),
+            ("category_id", "uuid", "NO"),
+            ("household_id", "uuid", "NO"),
+            ("position", "integer", "NO"),
+        ],
+        "shopping_store_categories must match the design schema"
+    );
+
+    let memory_columns = table_shape(&db.pool, "shopping_category_memory").await;
+    let memory_shape: Vec<(&str, &str, &str)> = memory_columns
+        .iter()
+        .map(|(name, data_type, nullable)| (name.as_str(), data_type.as_str(), nullable.as_str()))
+        .collect();
+    assert_eq!(
+        memory_shape,
+        vec![
+            ("household_id", "uuid", "NO"),
+            ("normalized_title", "text", "NO"),
+            ("category_id", "uuid", "NO"),
+            ("updated_at", "timestamp with time zone", "NO"),
+        ],
+        "shopping_category_memory must match the design schema"
+    );
+
+    let items_category_col: Option<(String, String)> = sqlx::query_as(
+        "SELECT data_type, is_nullable
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'items'
+           AND column_name = 'category_id'",
+    )
+    .fetch_optional(&db.pool)
+    .await
+    .expect("items.category_id column lookup");
+    assert_eq!(
+        items_category_col,
+        Some(("uuid".to_owned(), "YES".to_owned())),
+        "items.category_id must be a nullable uuid column"
+    );
+
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname, indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND indexname IN (
+               'shopping_categories_household_name_uq',
+               'shopping_categories_household_pos_idx',
+               'shopping_stores_household_name_uq',
+               'shopping_store_categories_order_idx',
+               'shopping_category_memory_updated_idx',
+               'items_shopping_category_idx'
+           )
+         ORDER BY indexname",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("0032 indexes lookup");
+    assert_eq!(
+        indexes.len(),
+        6,
+        "0032 must create all 6 indexes: {indexes:?}"
+    );
+    let idx_def = |name: &str| -> &str {
+        indexes
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, def)| def.as_str())
+            .unwrap_or_else(|| panic!("index {name} must exist"))
+    };
+    assert!(
+        idx_def("shopping_categories_household_name_uq").contains("UNIQUE INDEX")
+            && idx_def("shopping_categories_household_name_uq")
+                .contains("(household_id, lower(name))"),
+        "unexpected shopping_categories_household_name_uq: {}",
+        idx_def("shopping_categories_household_name_uq")
+    );
+    assert!(
+        idx_def("shopping_categories_household_pos_idx")
+            .contains("(household_id, \"position\", id)")
+            || idx_def("shopping_categories_household_pos_idx")
+                .contains("(household_id, position, id)"),
+        "unexpected shopping_categories_household_pos_idx: {}",
+        idx_def("shopping_categories_household_pos_idx")
+    );
+    assert!(
+        idx_def("shopping_stores_household_name_uq").contains("UNIQUE INDEX")
+            && idx_def("shopping_stores_household_name_uq").contains("(household_id, lower(name))"),
+        "unexpected shopping_stores_household_name_uq: {}",
+        idx_def("shopping_stores_household_name_uq")
+    );
+    assert!(
+        idx_def("shopping_store_categories_order_idx")
+            .contains("(store_id, \"position\", category_id)")
+            || idx_def("shopping_store_categories_order_idx")
+                .contains("(store_id, position, category_id)"),
+        "unexpected shopping_store_categories_order_idx: {}",
+        idx_def("shopping_store_categories_order_idx")
+    );
+    assert!(
+        idx_def("shopping_category_memory_updated_idx")
+            .contains("(household_id, updated_at, normalized_title)"),
+        "unexpected shopping_category_memory_updated_idx: {}",
+        idx_def("shopping_category_memory_updated_idx")
+    );
+    assert!(
+        idx_def("items_shopping_category_idx").contains("(household_id, list_id, category_id)")
+            && idx_def("items_shopping_category_idx").contains("WHERE (deleted_at IS NULL)"),
+        "unexpected items_shopping_category_idx: {}",
+        idx_def("items_shopping_category_idx")
+    );
+
+    let household_a = support::create_household(&db.pool).await;
+    let household_b = support::create_household(&db.pool).await;
+
+    // CHECK на name для shopping_categories и shopping_stores.
+    for bad_name in ["", "   ", &"а".repeat(65)] {
+        let cat_res =
+            insert_shopping_category(&db.pool, household_a.household_id, bad_name, 0).await;
+        assert_check_violation(&cat_res, "shopping_categories_name_check");
+
+        let store_res = insert_shopping_store(&db.pool, household_a.household_id, bad_name).await;
+        assert_check_violation(&store_res, "shopping_stores_name_check");
+    }
+    let _max_cat = insert_shopping_category(&db.pool, household_a.household_id, &"а".repeat(64), 0)
+        .await
+        .expect("64-char category name must be accepted");
+    let _max_store = insert_shopping_store(&db.pool, household_a.household_id, &"а".repeat(64))
+        .await
+        .expect("64-char store name must be accepted");
+
+    // Регистронезависимая уникальность lower(name) внутри household и допустимость в другом.
+    let cat_a1 = insert_shopping_category(&db.pool, household_a.household_id, "Зоотовары", 1)
+        .await
+        .expect("category in household_a");
+    let cat_a2 = insert_shopping_category(&db.pool, household_a.household_id, "Кофе и чай", 2)
+        .await
+        .expect("second category in household_a");
+    let dup_cat =
+        insert_shopping_category(&db.pool, household_a.household_id, "зоотовары", 3).await;
+    assert_eq!(error_code(&dup_cat).as_deref(), Some("23505"));
+    assert_eq!(
+        error_constraint(&dup_cat).as_deref(),
+        Some("shopping_categories_household_name_uq")
+    );
+    let cat_b = insert_shopping_category(&db.pool, household_b.household_id, "Зоотовары", 1)
+        .await
+        .expect("same category name in household_b must be allowed");
+
+    let store_a1 = insert_shopping_store(&db.pool, household_a.household_id, "Пятёрочка")
+        .await
+        .expect("store in household_a");
+    let store_a2 = insert_shopping_store(&db.pool, household_a.household_id, "Лента")
+        .await
+        .expect("second store in household_a");
+    let dup_store = insert_shopping_store(&db.pool, household_a.household_id, "пятёрочка").await;
+    assert_eq!(error_code(&dup_store).as_deref(), Some("23505"));
+    assert_eq!(
+        error_constraint(&dup_store).as_deref(),
+        Some("shopping_stores_household_name_uq")
+    );
+    let store_b = insert_shopping_store(&db.pool, household_b.household_id, "Пятёрочка")
+        .await
+        .expect("same store name in household_b must be allowed");
+
+    // CHECK на normalized_title для shopping_category_memory.
+    for bad_title in ["", "   ", &"а".repeat(201)] {
+        let mem_res = sqlx::query(
+            "INSERT INTO shopping_category_memory (household_id, normalized_title, category_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(household_a.household_id)
+        .bind(bad_title)
+        .bind(cat_a1)
+        .execute(&db.pool)
+        .await;
+        assert_check_violation(&mem_res, "shopping_category_memory_normalized_title_check");
+    }
+    sqlx::query(
+        "INSERT INTO shopping_category_memory (household_id, normalized_title, category_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(household_a.household_id)
+    .bind("а".repeat(200))
+    .bind(cat_a2)
+    .execute(&db.pool)
+    .await
+    .expect("200-char normalized_title must be accepted");
+
+    // Запрет меж-household ссылок по составным FK.
+    let item_a = support::create_item(
+        &db.pool,
+        &household_a,
+        household_a.shopping_list_id,
+        &household_a.owner(),
+        support::new_item(household_a.shopping_list_id, "Корм для кота"),
+    )
+    .await;
+
+    let cross_item_cat = sqlx::query("UPDATE items SET category_id = $1 WHERE id = $2")
+        .bind(cat_b)
+        .bind(item_a.id)
+        .execute(&db.pool)
+        .await;
+    assert_eq!(error_code(&cross_item_cat).as_deref(), Some("23503"));
+    assert_eq!(
+        error_constraint(&cross_item_cat).as_deref(),
+        Some("items_category_household_fk")
+    );
+
+    let cross_store_cat_foreign_cat = sqlx::query(
+        "INSERT INTO shopping_store_categories (store_id, category_id, household_id, position)
+         VALUES ($1, $2, $3, 0)",
+    )
+    .bind(store_a1)
+    .bind(cat_b)
+    .bind(household_a.household_id)
+    .execute(&db.pool)
+    .await;
+    assert_eq!(
+        error_code(&cross_store_cat_foreign_cat).as_deref(),
+        Some("23503")
+    );
+    assert_eq!(
+        error_constraint(&cross_store_cat_foreign_cat).as_deref(),
+        Some("shopping_store_categories_category_fk")
+    );
+
+    let cross_store_cat_foreign_store = sqlx::query(
+        "INSERT INTO shopping_store_categories (store_id, category_id, household_id, position)
+         VALUES ($1, $2, $3, 0)",
+    )
+    .bind(store_b)
+    .bind(cat_a1)
+    .bind(household_a.household_id)
+    .execute(&db.pool)
+    .await;
+    assert_eq!(
+        error_code(&cross_store_cat_foreign_store).as_deref(),
+        Some("23503")
+    );
+    assert_eq!(
+        error_constraint(&cross_store_cat_foreign_store).as_deref(),
+        Some("shopping_store_categories_store_fk")
+    );
+
+    let cross_memory_cat = sqlx::query(
+        "INSERT INTO shopping_category_memory (household_id, normalized_title, category_id)
+         VALUES ($1, 'корм для кота', $2)",
+    )
+    .bind(household_a.household_id)
+    .bind(cat_b)
+    .execute(&db.pool)
+    .await;
+    assert_eq!(error_code(&cross_memory_cat).as_deref(), Some("23503"));
+    assert_eq!(
+        error_constraint(&cross_memory_cat).as_deref(),
+        Some("shopping_category_memory_cat_fk")
+    );
+
+    // Заполняем валидные связи для проверки каскадов.
+    sqlx::query("UPDATE items SET category_id = $1 WHERE id = $2")
+        .bind(cat_a1)
+        .bind(item_a.id)
+        .execute(&db.pool)
+        .await
+        .expect("assign same-household category to item");
+    for (store_id, cat_id, pos) in [
+        (store_a1, cat_a1, 0),
+        (store_a1, cat_a2, 1),
+        (store_a2, cat_a2, 0),
+    ] {
+        sqlx::query(
+            "INSERT INTO shopping_store_categories (store_id, category_id, household_id, position)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(store_id)
+        .bind(cat_id)
+        .bind(household_a.household_id)
+        .bind(pos)
+        .execute(&db.pool)
+        .await
+        .expect("store category order in household_a");
+    }
+    sqlx::query(
+        "INSERT INTO shopping_store_categories (store_id, category_id, household_id, position)
+         VALUES ($1, $2, $3, 0)",
+    )
+    .bind(store_b)
+    .bind(cat_b)
+    .bind(household_b.household_id)
+    .execute(&db.pool)
+    .await
+    .expect("store category order in household_b");
+
+    sqlx::query(
+        "INSERT INTO shopping_category_memory (household_id, normalized_title, category_id)
+         VALUES ($1, 'корм для кота', $2), ($3, 'корм для кота', $4)",
+    )
+    .bind(household_a.household_id)
+    .bind(cat_a1)
+    .bind(household_b.household_id)
+    .bind(cat_b)
+    .execute(&db.pool)
+    .await
+    .expect("memory entries in both households");
+
+    // 1. Удаление категории `cat_a1`:
+    //    - обнуляет только `items.category_id`, сохраняя `items.household_id` и саму строку;
+    //    - каскадно удаляет строки `shopping_store_categories` и `shopping_category_memory`.
+    sqlx::query("DELETE FROM shopping_categories WHERE id = $1")
+        .bind(cat_a1)
+        .execute(&db.pool)
+        .await
+        .expect("delete category cat_a1");
+
+    let item_after_cat_delete: (Uuid, Option<Uuid>) =
+        sqlx::query_as("SELECT household_id, category_id FROM items WHERE id = $1")
+            .bind(item_a.id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("item must survive category deletion");
+    assert_eq!(
+        item_after_cat_delete,
+        (household_a.household_id, None),
+        "deleting a category must set only items.category_id to NULL and keep household_id"
+    );
+
+    let sc_for_cat_a1: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_store_categories WHERE category_id = $1")
+            .bind(cat_a1)
+            .fetch_one(&db.pool)
+            .await
+            .expect("store categories count for deleted category");
+    assert_eq!(sc_for_cat_a1, 0);
+
+    let mem_for_cat_a1: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_category_memory WHERE category_id = $1")
+            .bind(cat_a1)
+            .fetch_one(&db.pool)
+            .await
+            .expect("memory count for deleted category");
+    assert_eq!(mem_for_cat_a1, 0);
+
+    // 2. Удаление магазина `store_a1`: каскадно удаляет его `shopping_store_categories`,
+    //    не трогая `store_a2` и `shopping_categories`.
+    sqlx::query("DELETE FROM shopping_stores WHERE id = $1")
+        .bind(store_a1)
+        .execute(&db.pool)
+        .await
+        .expect("delete store_a1");
+
+    let sc_for_store_a1: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_store_categories WHERE store_id = $1")
+            .bind(store_a1)
+            .fetch_one(&db.pool)
+            .await
+            .expect("store categories count for deleted store");
+    assert_eq!(sc_for_store_a1, 0);
+
+    let sc_for_store_a2: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_store_categories WHERE store_id = $1")
+            .bind(store_a2)
+            .fetch_one(&db.pool)
+            .await
+            .expect("store categories count for remaining store");
+    assert_eq!(sc_for_store_a2, 1);
+
+    // 3. Удаление `household_a`: привязываем `item_a` к оставшейся `cat_a2`,
+    //    чтобы одновременно проверить `ON DELETE CASCADE` (households -> items,
+    //    shopping_categories) и `ON DELETE SET NULL (category_id)` без конфликта,
+    //    и убеждаемся, что данные `household_a` удалены, а `household_b` сохранены.
+    sqlx::query("UPDATE items SET category_id = $1 WHERE id = $2")
+        .bind(cat_a2)
+        .bind(item_a.id)
+        .execute(&db.pool)
+        .await
+        .expect("assign remaining category cat_a2 to item_a before household delete");
+
+    sqlx::query("DELETE FROM households WHERE id = $1")
+        .bind(household_a.household_id)
+        .execute(&db.pool)
+        .await
+        .expect("delete household_a");
+
+    let household_a_cats: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_categories WHERE household_id = $1")
+            .bind(household_a.household_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("household_a categories after household delete");
+    assert_eq!(household_a_cats, 0);
+
+    let household_b_cats: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories WHERE household_id = $1 ORDER BY id",
+    )
+    .bind(household_b.household_id)
+    .fetch_all(&db.pool)
+    .await
+    .expect("household_b categories after household_a delete");
+    assert!(
+        household_b_cats.contains(&cat_b),
+        "household_b category must survive household_a deletion: {household_b_cats:?}"
+    );
+
+    let item_a_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM items WHERE id = $1)")
+            .bind(item_a.id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("item_a existence after household delete");
+    assert!(!item_a_exists);
+
+    let remaining_stores: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM shopping_stores ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .expect("remaining stores");
+    assert_eq!(remaining_stores, vec![store_b]);
+
+    let remaining_store_cats: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT store_id, category_id FROM shopping_store_categories")
+            .fetch_all(&db.pool)
+            .await
+            .expect("remaining store categories");
+    assert_eq!(remaining_store_cats, vec![(store_b, cat_b)]);
+
+    let remaining_memory: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT household_id, normalized_title, category_id FROM shopping_category_memory",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("remaining memory");
+    assert_eq!(
+        remaining_memory,
+        vec![(household_b.household_id, "корм для кота".to_owned(), cat_b)]
+    );
+}
+
+/// 0032 применяется поверх схемы `0001..0031` с активным и мягко удалённым
+/// household: активный получает 11 стартовых отделов (`position = 0..10`),
+/// мягко удалённый — 0; бэкфил идемпотентен; откат на `0001..0031` с
+/// `set_ignore_missing(true)` проходит без ошибок и сохраняет работоспособность
+/// списков, элементов и поиска.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_categories_migration_backfills_over_0031_and_supports_rollback() {
+    let db = support::empty_db().await;
+    let dir = std::env::temp_dir().join(format!(
+        "tasklerq-migrations-0031-shopping-categories-{}",
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("temporary migration directory");
+    copy_migrations_through(31, &dir);
+
+    let before = Migrator::new(dir.as_path())
+        .await
+        .expect("a migrator through 0031 should resolve");
+    before
+        .run(&db.pool)
+        .await
+        .context("migrations through 0031 should apply")
+        .expect("migrations through 0031");
+
+    // Активный household и его существующие элементы на схеме 0001..0031
+    // создаются прямым SQL (без репозиторных хелперов, которые опираются на 0032+).
+    let active_household_id = Uuid::now_v7();
+    let owner_id = Uuid::now_v7();
+    let member_id = Uuid::now_v7();
+    let tasks_list_id = Uuid::now_v7();
+    let shopping_list_id = Uuid::now_v7();
+    let events_list_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO households (id, name, timezone)
+         VALUES ($1, 'Активный household', 'Europe/Moscow')",
+    )
+    .bind(active_household_id)
+    .execute(&db.pool)
+    .await
+    .expect("active household on 0001..0031");
+    for (user_id, tg_id, name, role) in [
+        (owner_id, 6_600_000_001_i64, "Владелец", "owner"),
+        (member_id, 6_600_000_002_i64, "Участник", "member"),
+    ] {
+        sqlx::query(
+            "INSERT INTO users (
+                 id, household_id, telegram_user_id, telegram_chat_id, display_name,
+                 role, settings
+             )
+             VALUES ($1, $2, $3, $3, $4, $5::user_role, '{}'::jsonb)",
+        )
+        .bind(user_id)
+        .bind(active_household_id)
+        .bind(tg_id)
+        .bind(name)
+        .bind(role)
+        .execute(&db.pool)
+        .await
+        .expect("user on 0001..0031");
+    }
+    for (list_id, kind, name, position) in [
+        (tasks_list_id, "tasks", "Задачи", 0),
+        (shopping_list_id, "shopping", "Покупки", 1),
+        (events_list_id, "events", "Календарь", 2),
+    ] {
+        sqlx::query(
+            "INSERT INTO lists (
+                 id, household_id, kind, name, is_default, is_archived, position
+             )
+             VALUES ($1, $2, $3::list_kind, $4, true, false, $5)",
+        )
+        .bind(list_id)
+        .bind(active_household_id)
+        .bind(kind)
+        .bind(name)
+        .bind(position)
+        .execute(&db.pool)
+        .await
+        .expect("list on 0001..0031");
+    }
+    let milk_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source,
+             created_by_user_id, position, version
+         )
+         VALUES ($1, $2, $3, 'Купить молоко', 'open', 'normal', 'telegram', $4, 0, 1)",
+    )
+    .bind(milk_id)
+    .bind(active_household_id)
+    .bind(shopping_list_id)
+    .bind(owner_id)
+    .execute(&db.pool)
+    .await
+    .expect("shopping item on 0001..0031");
+    let flowers_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source,
+             created_by_user_id, position, version
+         )
+         VALUES ($1, $2, $3, 'Полить цветы', 'open', 'normal', 'telegram', $4, 0, 1)",
+    )
+    .bind(flowers_id)
+    .bind(active_household_id)
+    .bind(tasks_list_id)
+    .bind(member_id)
+    .execute(&db.pool)
+    .await
+    .expect("task item on 0001..0031");
+
+    // Мягко удалённый household (deleted_at IS NOT NULL) не должен получать бэкфил.
+    let deleted_household_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO households (id, name, timezone, deleted_at)
+         VALUES ($1, 'Удалённый household', 'Europe/Moscow', now())",
+    )
+    .bind(deleted_household_id)
+    .execute(&db.pool)
+    .await
+    .expect("soft-deleted household on 0001..0031");
+
+    MIGRATOR
+        .run(&db.pool)
+        .await
+        .expect("0032 must apply over existing 0001..0031 schema and data");
+
+    let applied_32: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 32 AND success)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("0032 migration record lookup");
+    assert!(applied_32, "0032 must be recorded in _sqlx_migrations");
+
+    let active_categories: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT name, position
+         FROM shopping_categories
+         WHERE household_id = $1
+         ORDER BY position, id",
+    )
+    .bind(active_household_id)
+    .fetch_all(&db.pool)
+    .await
+    .expect("backfilled categories for active household");
+    let expected_categories: Vec<(String, i32)> = EXPECTED_DEFAULT_SHOPPING_CATEGORIES
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| ((*name).to_owned(), i32::try_from(idx).expect("fits i32")))
+        .collect();
+    assert_eq!(
+        active_categories, expected_categories,
+        "active household must receive the exact 11 starter categories at positions 0..10"
+    );
+
+    let deleted_categories_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_categories WHERE household_id = $1")
+            .bind(deleted_household_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("categories count for soft-deleted household");
+    assert_eq!(
+        deleted_categories_count, 0,
+        "soft-deleted household must not receive backfilled categories"
+    );
+
+    // Повторное выполнение INSERT бэкфила из 0032 должно быть идемпотентным (ON CONFLICT DO NOTHING)
+    // и использовать gen_random_uuid() (без uuidv7() ради PG 15–17).
+    let migration_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations/0032_shopping_categories.sql");
+    let migration_sql =
+        std::fs::read_to_string(&migration_path).expect("0032_shopping_categories.sql must exist");
+    let executable_sql: String = migration_sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !executable_sql.to_ascii_lowercase().contains("uuidv7("),
+        "0032 must not call uuidv7() to stay compatible with PostgreSQL 15-17"
+    );
+    assert!(
+        executable_sql.contains("gen_random_uuid()"),
+        "0032 backfill must use gen_random_uuid()"
+    );
+    let backfill_tail = migration_sql
+        .split_once("INSERT INTO shopping_categories")
+        .expect("0032 must contain the shopping_categories backfill")
+        .1
+        .trim()
+        .trim_end_matches(';');
+    sqlx::query(&format!("INSERT INTO shopping_categories {backfill_tail}"))
+        .execute(&db.pool)
+        .await
+        .expect("backfill INSERT must be idempotent");
+    let count_after_repeat: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_categories WHERE household_id = $1")
+            .bind(active_household_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("category count after repeat backfill");
+    assert_eq!(count_after_repeat, 11);
+
+    // Проверяем, что существующие элементы имеют NULL в category_id.
+    let milk_cat: Option<Uuid> = sqlx::query_scalar("SELECT category_id FROM items WHERE id = $1")
+        .bind(milk_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("existing item category_id");
+    assert_eq!(milk_cat, None);
+
+    // Создаём данные в новых таблицах после 0032.
+    let dairy_cat_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE household_id = $1 AND name = 'Молочное и яйца'",
+    )
+    .bind(active_household_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("dairy category id");
+
+    sqlx::query("UPDATE items SET category_id = $1 WHERE id = $2")
+        .bind(dairy_cat_id)
+        .bind(milk_id)
+        .execute(&db.pool)
+        .await
+        .expect("assign category to milk");
+
+    let store_id = insert_shopping_store(&db.pool, active_household_id, "ВкусВилл")
+        .await
+        .expect("store after 0032");
+    sqlx::query(
+        "INSERT INTO shopping_store_categories (store_id, category_id, household_id, position)
+         VALUES ($1, $2, $3, 0)",
+    )
+    .bind(store_id)
+    .bind(dairy_cat_id)
+    .bind(active_household_id)
+    .execute(&db.pool)
+    .await
+    .expect("store category after 0032");
+    sqlx::query(
+        "INSERT INTO shopping_category_memory (household_id, normalized_title, category_id)
+         VALUES ($1, 'купить молоко', $2)",
+    )
+    .bind(active_household_id)
+    .bind(dairy_cat_id)
+    .execute(&db.pool)
+    .await
+    .expect("category memory after 0032");
+
+    // Имитация отката на схемы 0001..0031 с `set_ignore_missing(true)`.
+    let mut rollback = Migrator::new(dir.as_path())
+        .await
+        .expect("migrator through 0031 should resolve");
+    rollback.set_ignore_missing(true);
+    rollback
+        .run(&db.pool)
+        .await
+        .expect("0001..0031 migrator must succeed when 0032 is already applied");
+
+    let preserved_counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT count(*) FROM shopping_categories WHERE household_id = $1),
+             (SELECT count(*) FROM shopping_stores WHERE id = $2),
+             (SELECT count(*) FROM shopping_store_categories WHERE store_id = $2),
+             (SELECT count(*) FROM shopping_category_memory WHERE household_id = $1)",
+    )
+    .bind(active_household_id)
+    .bind(store_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("new table rows must remain after rollback check");
+    assert_eq!(preserved_counts, (11, 1, 1, 1));
+
+    // Существующие списки, элементы и поиск продолжают работать без ошибок.
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let visible_lists = lists::list(&mut conn, active_household_id)
+        .await
+        .expect("lists::list must succeed after rollback");
+    assert_eq!(visible_lists.len(), 3);
+
+    let shopping_items = items::list_by_list(&mut conn, active_household_id, shopping_list_id)
+        .await
+        .expect("items::list_by_list for shopping must succeed after rollback");
+    assert_eq!(
+        shopping_items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![milk_id]
+    );
+
+    let task_items = items::list_by_list(&mut conn, active_household_id, tasks_list_id)
+        .await
+        .expect("items::list_by_list for tasks must succeed after rollback");
+    assert_eq!(
+        task_items.iter().map(|i| i.id).collect::<Vec<_>>(),
+        vec![flowers_id]
+    );
+
+    let filters = SearchFilters {
+        spec: FilterSpec {
+            q: Some("молоко".into()),
+            ..FilterSpec::default()
+        },
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(
+        &mut conn,
+        active_household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        chrono::Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("items::search must succeed after rollback");
+    assert_eq!(
+        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
+        vec![milk_id],
+        "search must keep returning existing items after rollback"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
