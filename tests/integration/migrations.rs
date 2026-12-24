@@ -4030,20 +4030,6 @@ async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-const EXPECTED_DEFAULT_SHOPPING_CATEGORIES: [&str; 11] = [
-    "Овощи и фрукты",
-    "Молочное и яйца",
-    "Мясо и рыба",
-    "Хлеб и выпечка",
-    "Бакалея и крупы",
-    "Заморозка",
-    "Напитки",
-    "Сладости и снеки",
-    "Бытовая химия и дом",
-    "Гигиена и уход",
-    "Аптека",
-];
-
 async fn insert_shopping_category(
     pool: &sqlx::PgPool,
     household_id: Uuid,
@@ -4718,11 +4704,12 @@ async fn shopping_categories_migration_backfills_over_0031_and_supports_rollback
     .fetch_all(&db.pool)
     .await
     .expect("backfilled categories for active household");
-    let expected_categories: Vec<(String, i32)> = EXPECTED_DEFAULT_SHOPPING_CATEGORIES
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| ((*name).to_owned(), i32::try_from(idx).expect("fits i32")))
-        .collect();
+    let expected_categories: Vec<(String, i32)> =
+        tasklerq::domain::shopping::DEFAULT_SHOPPING_CATEGORIES
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| ((*name).to_owned(), i32::try_from(idx).expect("fits i32")))
+            .collect();
     assert_eq!(
         active_categories, expected_categories,
         "active household must receive the exact 11 starter categories at positions 0..10"

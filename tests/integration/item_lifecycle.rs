@@ -5836,3 +5836,528 @@ async fn shopping_category_is_preserved_on_reopen_and_restored_or_degraded_on_un
     assert!(restored_b.deleted_at.is_none());
     assert_eq!(restored_b.category_id, None);
 }
+
+async fn wait_for_backend_lock(pool: &sqlx::PgPool, pid: i32) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let wait_event_type: Option<String> =
+            sqlx::query_scalar("SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1")
+                .bind(pid)
+                .fetch_optional(pool)
+                .await
+                .expect("pg_stat_activity query")
+                .flatten();
+        if wait_event_type.as_deref() == Some("Lock") {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for backend pid {pid} to block on a lock (last wait_event_type={wait_event_type:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_category_and_item_update_do_not_deadlock() {
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now().trunc_subsecs(0);
+
+    let mut setup_conn = db.pool.acquire().await.expect("setup connection");
+    let cat = shopping::create_category(
+        &mut setup_conn,
+        household.household_id,
+        "Отдел deadlock update",
+        now,
+    )
+    .await
+    .expect("create category");
+    drop(setup_conn);
+
+    let mut new_item = support::new_item(household.shopping_list_id, "Молоко");
+    new_item.category_id = Field::Value(cat.id);
+    let item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        new_item,
+    )
+    .await;
+    let now = item.created_at;
+
+    // T1 удерживает FOR UPDATE на shopping_categories(C), как первый шаг delete_category.
+    let mut tx1 = db.pool.begin().await.expect("tx1");
+    let locked: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE id = $1 AND household_id = $2
+         FOR UPDATE",
+    )
+    .bind(cat.id)
+    .bind(household.household_id)
+    .fetch_optional(&mut *tx1)
+    .await
+    .expect("lock category in tx1");
+    assert_eq!(locked, Some(cat.id));
+
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+    let pool2 = db.pool.clone();
+    let household_id = household.household_id;
+    let actor2 = actor.clone();
+    let item_id = item.id;
+    let item_version = item.version;
+    let cat_id = cat.id;
+
+    let t2 = tokio::spawn(async move {
+        let mut tx2 = pool2.begin().await.expect("tx2");
+        let pid2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx2)
+            .await
+            .expect("pid2");
+        let _ = pid_tx.send(pid2);
+
+        let res = items::update(
+            &mut tx2,
+            household_id,
+            &actor2,
+            item_id,
+            item_version,
+            ItemPatch {
+                title: Some("Молоко свежее".into()),
+                category_id: Field::Value(cat_id),
+                ..ItemPatch::default()
+            },
+            "Europe/Moscow",
+            now + Duration::seconds(1),
+        )
+        .await;
+        if res.is_ok() {
+            tx2.commit().await.expect("tx2 commit");
+        } else {
+            let _ = tx2.rollback().await;
+        }
+        res
+    });
+
+    let pid2 = pid_rx.await.expect("receive pid2");
+    wait_for_backend_lock(&db.pool, pid2).await;
+
+    shopping::delete_category(
+        &mut tx1,
+        household.household_id,
+        cat.id,
+        now + Duration::seconds(2),
+    )
+    .await
+    .expect("delete_category in T1 must complete without 40P01 deadlock");
+    tx1.commit().await.expect("tx1 commit");
+
+    let t2_res = t2.await.expect("t2 join");
+    assert!(
+        matches!(t2_res, Err(DomainError::Validation(_))),
+        "expected DomainError::Validation after concurrent delete_category, got {t2_res:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_category_and_undo_last_do_not_deadlock() {
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now().trunc_subsecs(0);
+
+    let mut setup_conn = db.pool.acquire().await.expect("setup connection");
+    let cat = shopping::create_category(
+        &mut setup_conn,
+        household.household_id,
+        "Отдел deadlock undo",
+        now,
+    )
+    .await
+    .expect("create category");
+
+    let mut new_item = support::new_item(household.shopping_list_id, "Кефир");
+    new_item.category_id = Field::Value(cat.id);
+    let item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        new_item,
+    )
+    .await;
+    let now = item.created_at;
+
+    // Обновляем название, сохраняя category_id = Some(cat.id):
+    // в items лежит cat.id, и в latest undoable event before.category_id == Some(cat.id).
+    let updated = items::update(
+        &mut setup_conn,
+        household.household_id,
+        &actor,
+        item.id,
+        item.version,
+        ItemPatch {
+            title: Some("Кефир 2.5%".into()),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now + Duration::seconds(1),
+    )
+    .await
+    .expect("update item title");
+    assert_eq!(updated.category_id, Some(cat.id));
+    drop(setup_conn);
+
+    let mut tx1 = db.pool.begin().await.expect("tx1");
+    let locked: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE id = $1 AND household_id = $2
+         FOR UPDATE",
+    )
+    .bind(cat.id)
+    .bind(household.household_id)
+    .fetch_optional(&mut *tx1)
+    .await
+    .expect("lock category in tx1");
+    assert_eq!(locked, Some(cat.id));
+
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+    let pool2 = db.pool.clone();
+    let household_id = household.household_id;
+    let actor2 = actor.clone();
+    let item_id = item.id;
+
+    let t2 = tokio::spawn(async move {
+        let mut tx2 = pool2.begin().await.expect("tx2");
+        let pid2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx2)
+            .await
+            .expect("pid2");
+        let _ = pid_tx.send(pid2);
+
+        let res = items::undo_last(
+            &mut tx2,
+            household_id,
+            &actor2,
+            item_id,
+            now + Duration::seconds(2),
+        )
+        .await;
+        if res.is_ok() {
+            tx2.commit().await.expect("tx2 commit");
+        } else {
+            let _ = tx2.rollback().await;
+        }
+        res
+    });
+
+    let pid2 = pid_rx.await.expect("receive pid2");
+    wait_for_backend_lock(&db.pool, pid2).await;
+
+    shopping::delete_category(
+        &mut tx1,
+        household.household_id,
+        cat.id,
+        now + Duration::seconds(3),
+    )
+    .await
+    .expect("delete_category in T1 must complete without 40P01 deadlock");
+    tx1.commit().await.expect("tx1 commit");
+
+    let restored = t2
+        .await
+        .expect("t2 join")
+        .expect("undo_last must complete without 40P01 deadlock");
+    assert_eq!(restored.title, "Кефир");
+    assert_eq!(restored.category_id, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_category_and_bulk_undo_do_not_deadlock() {
+    use tasklerq::domain::bulk::{BulkOperation, BulkTarget};
+    use tasklerq::storage::repositories::{bulk, shopping};
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now().trunc_subsecs(0);
+
+    let mut setup_conn = db.pool.acquire().await.expect("setup connection");
+    let cat = shopping::create_category(
+        &mut setup_conn,
+        household.household_id,
+        "Отдел deadlock bulk undo",
+        now,
+    )
+    .await
+    .expect("create category");
+
+    let mut new_item = support::new_item(household.shopping_list_id, "Сыр");
+    new_item.category_id = Field::Value(cat.id);
+    let item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        new_item,
+    )
+    .await;
+    let now = item.created_at;
+
+    let applied = bulk::apply(
+        &mut setup_conn,
+        household.household_id,
+        &actor,
+        &BulkTarget::ItemIds(vec![item.id]),
+        None,
+        &BulkOperation::Complete,
+        false,
+        "Europe/Moscow",
+        now + Duration::seconds(1),
+    )
+    .await
+    .expect("bulk complete");
+    let bulk_id = applied.bulk_operation_id.expect("bulk_operation_id");
+    drop(setup_conn);
+
+    let mut tx1 = db.pool.begin().await.expect("tx1");
+    let locked: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE id = $1 AND household_id = $2
+         FOR UPDATE",
+    )
+    .bind(cat.id)
+    .bind(household.household_id)
+    .fetch_optional(&mut *tx1)
+    .await
+    .expect("lock category in tx1");
+    assert_eq!(locked, Some(cat.id));
+
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+    let pool2 = db.pool.clone();
+    let household_id = household.household_id;
+    let actor2 = actor.clone();
+
+    let t2 = tokio::spawn(async move {
+        let mut tx2 = pool2.begin().await.expect("tx2");
+        let pid2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx2)
+            .await
+            .expect("pid2");
+        let _ = pid_tx.send(pid2);
+
+        let res = bulk::undo(
+            &mut tx2,
+            household_id,
+            &actor2,
+            bulk_id,
+            now + Duration::seconds(2),
+        )
+        .await;
+        if res.is_ok() {
+            tx2.commit().await.expect("tx2 commit");
+        } else {
+            let _ = tx2.rollback().await;
+        }
+        res
+    });
+
+    let pid2 = pid_rx.await.expect("receive pid2");
+    wait_for_backend_lock(&db.pool, pid2).await;
+
+    shopping::delete_category(
+        &mut tx1,
+        household.household_id,
+        cat.id,
+        now + Duration::seconds(3),
+    )
+    .await
+    .expect("delete_category in T1 must complete without 40P01 deadlock");
+    tx1.commit().await.expect("tx1 commit");
+
+    let undo_res = t2
+        .await
+        .expect("t2 join")
+        .expect("bulk::undo must complete without 40P01 deadlock");
+    assert_eq!(
+        undo_res.undone_count, 1,
+        "expected 1 undone item, skipped={:?}",
+        undo_res.skipped
+    );
+    assert_eq!(undo_res.undone_ids, vec![item.id]);
+
+    let mut check_conn = db.pool.acquire().await.expect("check connection");
+    let reloaded = items::get(&mut check_conn, household.household_id, item.id)
+        .await
+        .expect("reload item");
+    assert_eq!(reloaded.status, ItemStatus::Open);
+    assert_eq!(reloaded.category_id, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undo_last_rejects_concurrent_category_change_without_deadlock() {
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let base_now = Utc::now().trunc_subsecs(0);
+
+    let mut setup_conn = db.pool.acquire().await.expect("setup connection");
+    let cat1 = shopping::create_category(
+        &mut setup_conn,
+        household.household_id,
+        "Отдел TOCTOU 1",
+        base_now,
+    )
+    .await
+    .expect("create cat1");
+    let cat2 = shopping::create_category(
+        &mut setup_conn,
+        household.household_id,
+        "Отдел TOCTOU 2",
+        base_now,
+    )
+    .await
+    .expect("create cat2");
+
+    let mut new_item = support::new_item(household.shopping_list_id, "Творог");
+    new_item.category_id = Field::Value(cat1.id);
+    let item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        new_item,
+    )
+    .await;
+    let now = item.created_at;
+
+    // E1: смена категории cat1 -> cat2 (before.category_id = Some(cat1)).
+    let moved = items::update(
+        &mut setup_conn,
+        household.household_id,
+        &actor,
+        item.id,
+        item.version,
+        ItemPatch {
+            category_id: Field::Value(cat2.id),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now + Duration::seconds(1),
+    )
+    .await
+    .expect("move item to cat2");
+    drop(setup_conn);
+
+    // T_hold удерживает FOR UPDATE на cat1, чтобы остановить T2 точно между
+    // первым latest_undoable (предзахват cat1) и row_by_id(item).
+    let mut tx_hold = db.pool.begin().await.expect("tx_hold");
+    let locked1: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE id = $1 AND household_id = $2
+         FOR UPDATE",
+    )
+    .bind(cat1.id)
+    .bind(household.household_id)
+    .fetch_optional(&mut *tx_hold)
+    .await
+    .expect("lock cat1 in tx_hold");
+    assert_eq!(locked1, Some(cat1.id));
+
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+    let pool2 = db.pool.clone();
+    let household_id = household.household_id;
+    let actor2 = actor.clone();
+    let item_id = item.id;
+
+    let t2 = tokio::spawn(async move {
+        let mut tx2 = pool2.begin().await.expect("tx2");
+        let pid2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx2)
+            .await
+            .expect("pid2");
+        let _ = pid_tx.send(pid2);
+
+        let res = items::undo_last(
+            &mut tx2,
+            household_id,
+            &actor2,
+            item_id,
+            now + Duration::seconds(3),
+        )
+        .await;
+        if res.is_ok() {
+            tx2.commit().await.expect("tx2 commit");
+        } else {
+            let _ = tx2.rollback().await;
+        }
+        res
+    });
+
+    let pid2 = pid_rx.await.expect("receive pid2");
+    wait_for_backend_lock(&db.pool, pid2).await;
+
+    // Пока T2 ждёт cat1, T3 коммитит E2 (before.category_id = Some(cat2)).
+    let mut t3_conn = db.pool.acquire().await.expect("t3 connection");
+    items::update(
+        &mut t3_conn,
+        household.household_id,
+        &actor,
+        item.id,
+        moved.version,
+        ItemPatch {
+            title: Some("Творог 5%".into()),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now + Duration::seconds(2),
+    )
+    .await
+    .expect("t3 update item");
+    drop(t3_conn);
+
+    // T1 удерживает FOR UPDATE на cat2 (имитация конкурентного delete_category(cat2)).
+    let mut tx1 = db.pool.begin().await.expect("tx1");
+    let locked2: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE id = $1 AND household_id = $2
+         FOR UPDATE",
+    )
+    .bind(cat2.id)
+    .bind(household.household_id)
+    .fetch_optional(&mut *tx1)
+    .await
+    .expect("lock cat2 in tx1");
+    assert_eq!(locked2, Some(cat2.id));
+
+    // Отпускаем cat1: T2 проходит к row_by_id(item), видит E2 с непредзахваченной cat2
+    // и должна вернуть Conflict без обращения к shopping_categories(cat2).
+    tx_hold.rollback().await.expect("rollback tx_hold");
+
+    let t2_res = tokio::time::timeout(std::time::Duration::from_secs(5), t2)
+        .await
+        .expect("t2 must not block on cat2")
+        .expect("t2 join");
+    assert!(
+        matches!(t2_res, Err(DomainError::Conflict { .. })),
+        "expected Conflict when before.category_id changed concurrently, got {t2_res:?}"
+    );
+
+    shopping::delete_category(
+        &mut tx1,
+        household.household_id,
+        cat2.id,
+        now + Duration::seconds(4),
+    )
+    .await
+    .expect("delete_category(cat2) must succeed cleanly");
+    tx1.commit().await.expect("tx1 commit");
+}

@@ -145,14 +145,15 @@ pub async fn get_category(
     Ok(row.into_domain())
 }
 
-/// Проверить принадлежность отдела household под блокировкой `FOR KEY SHARE`.
+/// Проверить существование отдела в household под блокировкой `FOR KEY SHARE`.
 ///
-/// Предотвращает гонку `23503` с конкурентным `delete_category` при записи `items`.
-pub async fn ensure_category(
+/// Предотвращает гонку `23503` с конкурентным `delete_category` и задаёт
+/// единый порядок блокировок `shopping_categories` → `items`.
+pub async fn category_exists_for_share(
     conn: &mut PgConnection,
     household_id: Uuid,
     category_id: Uuid,
-) -> Result<(), DomainError> {
+) -> Result<bool, DomainError> {
     let found: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM shopping_categories
          WHERE id = $1 AND household_id = $2
@@ -163,7 +164,45 @@ pub async fn ensure_category(
     .fetch_optional(conn)
     .await?;
 
-    if found.is_none() {
+    Ok(found.is_some())
+}
+
+/// Заблокировать отделы household в детерминированном порядке `id ASC` через `FOR KEY SHARE`.
+pub async fn lock_categories_for_share(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    category_ids: &[Uuid],
+) -> Result<(), DomainError> {
+    if category_ids.is_empty() {
+        return Ok(());
+    }
+    let mut sorted = category_ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let _locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE household_id = $1 AND id = ANY($2)
+         ORDER BY id
+         FOR KEY SHARE",
+    )
+    .bind(household_id)
+    .bind(&sorted)
+    .fetch_all(conn)
+    .await?;
+
+    Ok(())
+}
+
+/// Проверить принадлежность отдела household под блокировкой `FOR KEY SHARE`.
+///
+/// Предотвращает гонку `23503` с конкурентным `delete_category` при записи `items`.
+pub async fn ensure_category(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    category_id: Uuid,
+) -> Result<(), DomainError> {
+    if !category_exists_for_share(conn, household_id, category_id).await? {
         return Err(DomainError::Validation(
             "category not found in household".into(),
         ));

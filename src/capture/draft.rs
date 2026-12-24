@@ -31,7 +31,7 @@ use crate::domain::models::{
 };
 use crate::domain::validation::{sanitize, validate_new_item};
 use crate::storage::repositories::drafts::{self, Draft, NewDraft};
-use crate::storage::repositories::{capture_requests, households, items, lists, users};
+use crate::storage::repositories::{capture_requests, households, items, lists, shopping, users};
 
 /// Максимум символов в склейке исходного текста черновика: то же ограничение,
 /// что у `capture_drafts_raw_text_len`.
@@ -1088,17 +1088,9 @@ async fn create_items(
             .ok_or(DomainError::NotFound)?;
         if list_kind == ListKind::Shopping
             && let Field::Value(cat_id) = new_item.category_id
+            && !shopping::category_exists_for_share(conn, household_id, cat_id).await?
         {
-            let exists: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM shopping_categories WHERE id = $1 AND household_id = $2 FOR KEY SHARE",
-            )
-            .bind(cat_id)
-            .bind(household_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if exists.is_none() {
-                new_item.category_id = Field::Missing;
-            }
+            new_item.category_id = Field::Missing;
         }
         let list_id = new_item.list_id;
         let assignee = new_item.assignee_user_id;

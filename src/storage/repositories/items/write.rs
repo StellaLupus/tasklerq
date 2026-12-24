@@ -318,6 +318,10 @@ async fn update_inner(
     due_change: DueChange,
     batched_assignment: bool,
 ) -> Result<(Item, Option<Uuid>), DomainError> {
+    if let Field::Value(cat_id) = patch.category_id {
+        let _ = shopping::category_exists_for_share(conn, household_id, cat_id).await?;
+    }
+
     let row = row_by_id(conn, household_id, item_id, false, true).await?;
     let current = hydrate_one(conn, row.clone()).await?;
     if row.version != version {

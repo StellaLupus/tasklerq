@@ -14,7 +14,7 @@ use super::{
 use crate::domain::error::DomainError;
 use crate::domain::models::{Actor, EventType, Item, ItemStatus, ListKind, UserRole};
 use crate::domain::recurrence::Due;
-use crate::storage::repositories::{events, lists, notifications, subtasks, tags, users};
+use crate::storage::repositories::{events, lists, notifications, shopping, subtasks, tags, users};
 
 /// Завершить элемент.
 pub async fn complete(
@@ -393,6 +393,19 @@ pub async fn undo_last(
     item_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Item, DomainError> {
+    let mut prelocked_category_id = None;
+    if let Some(event) = events::latest_undoable(conn, household_id, item_id).await?
+        && let Some(cat_id) = event
+            .payload
+            .get("before")
+            .and_then(|before| before.get("category_id"))
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+    {
+        let _ = shopping::category_exists_for_share(conn, household_id, cat_id).await?;
+        prelocked_category_id = Some(cat_id);
+    }
+
     let row = row_by_id(conn, household_id, item_id, true, true).await?;
     let current = hydrate_one(conn, row).await?;
 
@@ -467,6 +480,14 @@ pub async fn undo_last(
     let before: Item = serde_json::from_value(before.expect("checked object"))
         .map_err(|_| DomainError::conflict("stored undo snapshot is invalid"))?;
 
+    if let Some(cat_id) = before.category_id
+        && prelocked_category_id != Some(cat_id)
+    {
+        return Err(DomainError::conflict(
+            "the item was modified concurrently; retry undo",
+        ));
+    }
+
     restore_from_snapshot(
         conn,
         household_id,
@@ -505,19 +526,10 @@ pub(crate) async fn restore_from_snapshot(
             Err(error) => return Err(error),
         }
     }
-    if let Some(category_id) = before.category_id {
-        let exists: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM shopping_categories
-             WHERE id = $1 AND household_id = $2
-             FOR KEY SHARE",
-        )
-        .bind(category_id)
-        .bind(household_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if exists.is_none() {
-            before.category_id = None;
-        }
+    if let Some(category_id) = before.category_id
+        && !shopping::category_exists_for_share(conn, household_id, category_id).await?
+    {
+        before.category_id = None;
     }
 
     let (
