@@ -50,6 +50,7 @@ mod telegram_capture;
 mod telegram_flow;
 mod telegram_queue;
 mod telegram_screens;
+mod telegram_shopping_categories;
 mod telegram_startup;
 mod telegram_steps;
 mod telegram_switch;

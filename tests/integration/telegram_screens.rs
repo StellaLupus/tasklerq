@@ -7780,7 +7780,7 @@ async fn shopping_card_shows_category_line_and_category_button_only_for_open_sho
 
     let mut milk = new_item(household.shopping_list_id, "Кефир");
     milk.category_id = Field::Value(dairy.id);
-    let open_item = create_item(
+    create_item(
         &db.pool,
         &household,
         household.shopping_list_id,
@@ -7848,7 +7848,6 @@ async fn shopping_card_shows_category_line_and_category_button_only_for_open_sho
         new_item(checklist.id, "Паспорт"),
     )
     .await;
-    let _ = open_item;
 
     owner.text("/start").await;
     owner.press("Все списки").await;
@@ -7885,7 +7884,7 @@ async fn editor_step_category_paginates_and_is_hidden_on_checklist() {
     owner.press("Сохранить").await;
 
     // Сохранённая позиция получила категорию «Аптека».
-    let saved = {
+    {
         let mut conn = db.pool.acquire().await.expect("conn");
         let list_items = items::list_by_list(
             &mut conn,
@@ -7906,12 +7905,10 @@ async fn editor_step_category_paginates_and_is_hidden_on_checklist() {
             .find(|i| i.title == "Витамины")
             .expect("saved item");
         assert_eq!(item.category_id, Some(pharmacy.id));
-        item.id
-    };
-    let _ = saved;
+    }
 
     // В редакторе чек-листа нет поля и кнопки «🗂 Отдел».
-    let checklist = {
+    {
         let mut conn = db.pool.acquire().await.expect("conn");
         lists::create(
             &mut conn,
@@ -7921,9 +7918,8 @@ async fn editor_step_category_paginates_and_is_hidden_on_checklist() {
             Utc::now(),
         )
         .await
-        .expect("checklist")
-    };
-    let _ = checklist;
+        .expect("checklist");
+    }
     owner.text("/start").await;
     owner.press("Все списки").await;
     owner.press("Чек-лист").await;
