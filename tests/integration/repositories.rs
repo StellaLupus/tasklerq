@@ -2212,3 +2212,553 @@ async fn parallel_saved_view_creates_respect_the_limit() {
         usize::try_from(saved_views::MAX_SAVED_VIEWS_PER_SCOPE * 2).expect("usize")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn household_creation_seeds_eleven_default_shopping_categories() {
+    use tasklerq::domain::shopping::DEFAULT_SHOPPING_CATEGORIES;
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    let categories = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("list categories");
+    assert_eq!(categories.len(), DEFAULT_SHOPPING_CATEGORIES.len());
+    let names: Vec<&str> = categories.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, DEFAULT_SHOPPING_CATEGORIES);
+    let positions: Vec<i32> = categories.iter().map(|c| c.position).collect();
+    assert_eq!(positions, (0..11).collect::<Vec<i32>>());
+
+    // Повторный вызов seed_default_categories идемпотентен.
+    shopping::seed_default_categories(&mut conn, household.household_id, Utc::now())
+        .await
+        .expect("idempotent seed_default_categories");
+    let after = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("list after re-seed");
+    assert_eq!(after.len(), 11);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_categories_crud_savepoint_and_limit() {
+    use tasklerq::domain::shopping::MAX_SHOPPING_CATEGORIES;
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let other = support::create_household(&db.pool).await;
+    let now = Utc::now();
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let created =
+        shopping::create_category(&mut conn, household.household_id, "  Зоотовары  ", now)
+            .await
+            .expect("create category");
+    assert_eq!(created.name, "Зоотовары");
+    assert_eq!(created.position, 11);
+
+    let fetched = shopping::get_category(&mut conn, household.household_id, created.id)
+        .await
+        .expect("get category");
+    assert_eq!(fetched.id, created.id);
+    assert!(matches!(
+        shopping::get_category(&mut conn, other.household_id, created.id).await,
+        Err(DomainError::NotFound)
+    ));
+
+    shopping::ensure_category(&mut conn, household.household_id, created.id)
+        .await
+        .expect("ensure own category");
+    assert!(matches!(
+        shopping::ensure_category(&mut conn, other.household_id, created.id).await,
+        Err(DomainError::Validation(_))
+    ));
+
+    // Проверка SAVEPOINT внутри открытой транзакции: 23505 -> Conflict без 25P02.
+    let mut tx = db.pool.begin().await.expect("tx");
+    let dup_create =
+        shopping::create_category(&mut tx, household.household_id, "зоотовары", now).await;
+    assert!(
+        matches!(dup_create, Err(DomainError::Conflict { .. })),
+        "duplicate create must return Conflict, got {dup_create:?}"
+    );
+    let probe: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("transaction must remain usable after 23505 on create_category");
+    assert_eq!(probe, 1);
+
+    let dup_rename = shopping::rename_category(
+        &mut tx,
+        household.household_id,
+        created.id,
+        "аптека",
+        now + Duration::seconds(5),
+    )
+    .await;
+    assert!(
+        matches!(dup_rename, Err(DomainError::Conflict { .. })),
+        "duplicate rename must return Conflict, got {dup_rename:?}"
+    );
+    let probe2: i32 = sqlx::query_scalar("SELECT 2")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("transaction must remain usable after 23505 on rename_category");
+    assert_eq!(probe2, 2);
+
+    let renamed = shopping::rename_category(
+        &mut tx,
+        household.household_id,
+        created.id,
+        "Питомцы",
+        now + Duration::seconds(10),
+    )
+    .await
+    .expect("rename category");
+    assert_eq!(renamed.name, "Питомцы");
+    tx.commit().await.expect("commit");
+
+    // Лимит 50 категорий (11 стартовых + 1 созданная + 38 = 50).
+    for idx in 0..(MAX_SHOPPING_CATEGORIES - 12) {
+        shopping::create_category(
+            &mut conn,
+            household.household_id,
+            &format!("Отдел {idx}"),
+            now,
+        )
+        .await
+        .expect("create within limit");
+    }
+    let overflow =
+        shopping::create_category(&mut conn, household.household_id, "Пятьдесят первый", now).await;
+    assert!(
+        matches!(overflow, Err(DomainError::Conflict { .. })),
+        "51st category must return Conflict, got {overflow:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_category_delete_updates_items_without_version_increment() {
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let t0 = Utc::now();
+    let t1 = t0 + Duration::seconds(30);
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let cat = shopping::create_category(&mut conn, household.household_id, "Зоотовары", t0)
+        .await
+        .expect("create category");
+
+    let item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &household.owner(),
+        support::new_item(household.shopping_list_id, "Корм"),
+    )
+    .await;
+
+    sqlx::query("UPDATE items SET category_id = $1, updated_at = $2 WHERE id = $3")
+        .bind(cat.id)
+        .bind(t0)
+        .bind(item.id)
+        .execute(&mut *conn)
+        .await
+        .expect("assign category");
+
+    let version_before: i32 = sqlx::query_scalar("SELECT version FROM items WHERE id = $1")
+        .bind(item.id)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("version before");
+
+    shopping::delete_category(&mut conn, household.household_id, cat.id, t1)
+        .await
+        .expect("delete category");
+
+    let (cat_after, version_after, updated_after): (Option<Uuid>, i32, DateTime<Utc>) =
+        sqlx::query_as("SELECT category_id, version, updated_at FROM items WHERE id = $1")
+            .bind(item.id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("item after delete_category");
+    assert_eq!(cat_after, None);
+    assert_eq!(version_after, version_before);
+    assert_eq!(updated_after.timestamp(), t1.timestamp());
+
+    assert!(matches!(
+        shopping::delete_category(&mut conn, household.household_id, cat.id, t1).await,
+        Err(DomainError::NotFound)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_categories_reorder_requires_exact_full_set() {
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let other = support::create_household(&db.pool).await;
+    let now = Utc::now() + Duration::seconds(15);
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let cats = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("list");
+    let other_cats = shopping::list_categories(&mut conn, other.household_id)
+        .await
+        .expect("other list");
+
+    // Неполный набор -> Validation.
+    let partial: Vec<Uuid> = cats.iter().take(3).map(|c| c.id).collect();
+    assert!(matches!(
+        shopping::reorder_categories(&mut conn, household.household_id, &partial, now).await,
+        Err(DomainError::Validation(_))
+    ));
+
+    // Дубликат -> Validation.
+    let mut with_dup: Vec<Uuid> = cats.iter().map(|c| c.id).collect();
+    with_dup[1] = with_dup[0];
+    assert!(matches!(
+        shopping::reorder_categories(&mut conn, household.household_id, &with_dup, now).await,
+        Err(DomainError::Validation(_))
+    ));
+
+    // Чужой ID -> Validation.
+    let mut with_foreign: Vec<Uuid> = cats.iter().map(|c| c.id).collect();
+    with_foreign[0] = other_cats[0].id;
+    assert!(matches!(
+        shopping::reorder_categories(&mut conn, household.household_id, &with_foreign, now).await,
+        Err(DomainError::Validation(_))
+    ));
+
+    // Полный обратный порядок -> успех.
+    let reversed: Vec<Uuid> = cats.iter().rev().map(|c| c.id).collect();
+    let reordered = shopping::reorder_categories(&mut conn, household.household_id, &reversed, now)
+        .await
+        .expect("reorder");
+    let reordered_ids: Vec<Uuid> = reordered.iter().map(|c| c.id).collect();
+    assert_eq!(reordered_ids, reversed);
+    assert_eq!(reordered[0].position, 0);
+    assert_eq!(reordered[10].position, 10);
+    assert_eq!(reordered[0].updated_at.timestamp(), now.timestamp());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_stores_crud_savepoint_limit_order_and_move() {
+    use tasklerq::domain::shopping::MAX_SHOPPING_STORES;
+    use tasklerq::storage::repositories::shopping::{self, MoveDirection};
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let other = support::create_household(&db.pool).await;
+    let now = Utc::now();
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let cats = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("categories");
+    let other_cats = shopping::list_categories(&mut conn, other.household_id)
+        .await
+        .expect("other categories");
+
+    let store_a = shopping::create_store(&mut conn, household.household_id, "Пятёрочка", now)
+        .await
+        .expect("create store A");
+    let store_b = shopping::create_store(&mut conn, household.household_id, "Лента", now)
+        .await
+        .expect("create store B");
+    assert!(store_a.category_ids.is_empty());
+
+    // SAVEPOINT внутри открытой транзакции: дубликат имени магазина не вызывает 25P02.
+    let mut tx = db.pool.begin().await.expect("tx");
+    let dup_store = shopping::create_store(&mut tx, household.household_id, "пятёрочка", now).await;
+    assert!(matches!(dup_store, Err(DomainError::Conflict { .. })));
+    let probe: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("tx usable after create_store 23505");
+    assert_eq!(probe, 1);
+
+    let dup_rename = shopping::rename_store(
+        &mut tx,
+        household.household_id,
+        store_b.id,
+        "ПЯТЁРОЧКА",
+        now,
+    )
+    .await;
+    assert!(matches!(dup_rename, Err(DomainError::Conflict { .. })));
+    let probe2: i32 = sqlx::query_scalar("SELECT 2")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("tx usable after rename_store 23505");
+    assert_eq!(probe2, 2);
+    tx.commit().await.expect("commit");
+
+    // set_store_order: дубликат и чужой ID -> Validation.
+    assert!(matches!(
+        shopping::set_store_order(
+            &mut conn,
+            household.household_id,
+            store_a.id,
+            &[cats[0].id, cats[0].id],
+            now,
+        )
+        .await,
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        shopping::set_store_order(
+            &mut conn,
+            household.household_id,
+            store_a.id,
+            &[other_cats[0].id],
+            now,
+        )
+        .await,
+        Err(DomainError::Validation(_))
+    ));
+
+    // Частичный порядок [cats[3], cats[1]], затем move_category_in_store Down на cats[1]
+    // должен материализовать полный эффективный порядок и поменять cats[1] с первым ненастроенным (cats[0]).
+    let partial_order = vec![cats[3].id, cats[1].id];
+    let updated = shopping::set_store_order(
+        &mut conn,
+        household.household_id,
+        store_a.id,
+        &partial_order,
+        now + Duration::seconds(5),
+    )
+    .await
+    .expect("set partial order");
+    assert_eq!(updated.category_ids, partial_order);
+
+    let renamed = shopping::rename_store(
+        &mut conn,
+        household.household_id,
+        store_a.id,
+        "Перекрёсток",
+        now + Duration::seconds(6),
+    )
+    .await
+    .expect("rename store");
+    assert_eq!(renamed.name, "Перекрёсток");
+    assert_eq!(renamed.category_ids, partial_order);
+
+    let moved = shopping::move_category_in_store(
+        &mut conn,
+        household.household_id,
+        store_a.id,
+        cats[1].id,
+        MoveDirection::Down,
+        now + Duration::seconds(10),
+    )
+    .await
+    .expect("move down last configured category");
+    assert_eq!(moved.category_ids.len(), cats.len());
+    assert_eq!(moved.category_ids[0], cats[3].id);
+    assert_eq!(moved.category_ids[1], cats[0].id);
+    assert_eq!(moved.category_ids[2], cats[1].id);
+    assert_eq!(moved.category_ids[3], cats[2].id);
+
+    // Сдвиг на краях без паники.
+    let at_top = shopping::move_category_in_store(
+        &mut conn,
+        household.household_id,
+        store_a.id,
+        cats[3].id,
+        MoveDirection::Up,
+        now + Duration::seconds(11),
+    )
+    .await
+    .expect("move up at index 0");
+    assert_eq!(at_top.category_ids, moved.category_ids);
+
+    // Сброс порядка через [].
+    let cleared = shopping::set_store_order(
+        &mut conn,
+        household.household_id,
+        store_a.id,
+        &[],
+        now + Duration::seconds(12),
+    )
+    .await
+    .expect("clear order");
+    assert!(cleared.category_ids.is_empty());
+
+    // Удаление магазина и NotFound.
+    shopping::delete_store(&mut conn, household.household_id, store_b.id)
+        .await
+        .expect("delete store B");
+    assert!(matches!(
+        shopping::get_store(&mut conn, household.household_id, store_b.id).await,
+        Err(DomainError::NotFound)
+    ));
+
+    // Лимит 20 магазинов (1 уже есть + 19 = 20).
+    for idx in 0..(MAX_SHOPPING_STORES - 1) {
+        shopping::create_store(
+            &mut conn,
+            household.household_id,
+            &format!("Магазин {idx}"),
+            now,
+        )
+        .await
+        .expect("store within limit");
+    }
+    let overflow =
+        shopping::create_store(&mut conn, household.household_id, "Двадцать первый", now).await;
+    assert!(
+        matches!(overflow, Err(DomainError::Conflict { .. })),
+        "21st store must return Conflict, got {overflow:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_category_memory_skip_unnormalizable_and_evict_over_limit() {
+    use tasklerq::domain::shopping::MAX_CATEGORY_MEMORY;
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let cats = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("categories");
+    let cat0 = cats[0].id;
+    let cat1 = cats[1].id;
+
+    // Ненормализуемые строки ("..." и 200x'İ') пропускаются без ошибки и без записи в БД.
+    let expanded = "İ".repeat(200);
+    for raw in ["...", expanded.as_str()] {
+        shopping::remember_category(&mut conn, household.household_id, raw, cat0, now)
+            .await
+            .expect("remember unnormalizable is no-op");
+        assert_eq!(
+            shopping::lookup_memory(&mut conn, household.household_id, raw)
+                .await
+                .expect("lookup unnormalizable"),
+            None
+        );
+        shopping::forget_memory(&mut conn, household.household_id, raw)
+            .await
+            .expect("forget unnormalizable is no-op");
+    }
+    let count_after_noop: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_category_memory WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count");
+    assert_eq!(count_after_noop, 0);
+
+    // Обычный цикл remember / lookup / overwrite / forget.
+    shopping::remember_category(&mut conn, household.household_id, "  Сырники! ", cat0, now)
+        .await
+        .expect("remember");
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "сырники")
+            .await
+            .expect("lookup"),
+        Some(cat0)
+    );
+    shopping::remember_category(
+        &mut conn,
+        household.household_id,
+        "сырники",
+        cat1,
+        now + Duration::seconds(1),
+    )
+    .await
+    .expect("overwrite");
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "СЫРНИКИ")
+            .await
+            .expect("lookup overwritten"),
+        Some(cat1)
+    );
+    shopping::forget_memory(&mut conn, household.household_id, "Сырники")
+        .await
+        .expect("forget");
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "сырники")
+            .await
+            .expect("lookup after forget"),
+        None
+    );
+
+    // Вытеснение сверх 2000 самых старых по (updated_at ASC, normalized_title ASC).
+    let base_time = now - Duration::hours(2);
+    let mut titles = Vec::with_capacity(MAX_CATEGORY_MEMORY);
+    let mut times = Vec::with_capacity(MAX_CATEGORY_MEMORY);
+    for idx in 0..MAX_CATEGORY_MEMORY {
+        titles.push(format!("item-{idx:04}"));
+        // Первые две записи имеют одинаковый самый ранний updated_at:
+        // item-0000 должна быть вытеснена раньше item-0001 по normalized_title ASC.
+        let ts = if idx < 2 {
+            base_time
+        } else {
+            base_time + Duration::seconds(i64::try_from(idx).expect("idx"))
+        };
+        times.push(ts);
+    }
+    sqlx::query(
+        "INSERT INTO shopping_category_memory (household_id, normalized_title, category_id, updated_at)
+         SELECT $1, title, $2, ts
+         FROM UNNEST($3::text[], $4::timestamptz[]) AS t(title, ts)",
+    )
+    .bind(household.household_id)
+    .bind(cat0)
+    .bind(&titles)
+    .bind(&times)
+    .execute(&mut *conn)
+    .await
+    .expect("bulk insert 2000 memory rows");
+
+    shopping::remember_category(
+        &mut conn,
+        household.household_id,
+        "свежий товар",
+        cat1,
+        now + Duration::seconds(10),
+    )
+    .await
+    .expect("remember 2001st");
+
+    let count_after_evict: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM shopping_category_memory WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count after evict");
+    assert_eq!(
+        count_after_evict,
+        i64::try_from(MAX_CATEGORY_MEMORY).expect("i64")
+    );
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "item-0000")
+            .await
+            .expect("evicted oldest"),
+        None,
+        "item-0000 must be evicted first by (updated_at ASC, normalized_title ASC)"
+    );
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "item-0001")
+            .await
+            .expect("second oldest kept"),
+        Some(cat0)
+    );
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "свежий товар")
+            .await
+            .expect("new item kept"),
+        Some(cat1)
+    );
+}

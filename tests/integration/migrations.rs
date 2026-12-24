@@ -166,6 +166,74 @@ async fn create_household_before_events(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uui
     (household_id, owner_id, tasks_list_id)
 }
 
+/// Household с owner, member и тремя списками по умолчанию на схеме до 0032
+/// (`shopping_categories`).
+///
+/// `support::create_household` вызывает `households::onboard`, который с 0032
+/// предзаполняет `shopping_categories`; миграционные тесты с данными до 0032
+/// заводят household напрямую, аналогично `create_household_before_events`.
+async fn create_household_before_shopping_categories(
+    pool: &sqlx::PgPool,
+) -> support::TestHousehold {
+    let household_id = Uuid::now_v7();
+    let owner_id = Uuid::now_v7();
+    let member_id = Uuid::now_v7();
+    let tasks_list_id = Uuid::now_v7();
+    let shopping_list_id = Uuid::now_v7();
+    let events_list_id = Uuid::now_v7();
+
+    sqlx::query(
+        "INSERT INTO households (id, name, timezone)
+         VALUES ($1, 'Household до 0032', 'Europe/Moscow')",
+    )
+    .bind(household_id)
+    .execute(pool)
+    .await
+    .expect("household before 0032");
+
+    sqlx::query(
+        "INSERT INTO users (
+             id, household_id, telegram_user_id, telegram_chat_id, display_name,
+             role, timezone, settings
+         )
+         VALUES
+             ($1, $3, 6600000001, 6600000001, 'Владелец', 'owner', 'Europe/Moscow', '{}'::jsonb),
+             ($2, $3, 6600000002, 6600000002, 'Участник', 'member', 'Europe/Moscow', '{}'::jsonb)",
+    )
+    .bind(owner_id)
+    .bind(member_id)
+    .bind(household_id)
+    .execute(pool)
+    .await
+    .expect("users before 0032");
+
+    sqlx::query(
+        "INSERT INTO lists (
+             id, household_id, kind, name, is_default, is_archived, position
+         )
+         VALUES
+             ($1, $4, 'tasks', 'Задачи', true, false, 0),
+             ($2, $4, 'shopping', 'Покупки', true, false, 1),
+             ($3, $4, 'events', 'Календарь', true, false, 2)",
+    )
+    .bind(tasks_list_id)
+    .bind(shopping_list_id)
+    .bind(events_list_id)
+    .bind(household_id)
+    .execute(pool)
+    .await
+    .expect("default lists before 0032");
+
+    support::TestHousehold {
+        household_id,
+        owner_id,
+        member_id,
+        tasks_list_id,
+        shopping_list_id,
+        events_list_id,
+    }
+}
+
 /// Скопировать встроенные миграции до версии `version` включительно.
 fn copy_migrations_through(version: i64, target: &std::path::Path) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
@@ -3428,7 +3496,7 @@ async fn saved_views_migration_applies_over_0029_and_supports_rollback_to_v0_3_2
         .expect("migrations through 0029");
 
     // Существующие данные на схеме 0001..0029: household, участники, списки, задачи.
-    let household = support::create_household(&db.pool).await;
+    let household = create_household_before_shopping_categories(&db.pool).await;
     let milk = support::create_item(
         &db.pool,
         &household,
@@ -3808,7 +3876,7 @@ async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
         .expect("migrations through 0030");
 
     // Существующие данные на схеме 0001..0030: household, задачи, сохранённый вид.
-    let household = support::create_household(&db.pool).await;
+    let household = create_household_before_shopping_categories(&db.pool).await;
     let milk = support::create_item(
         &db.pool,
         &household,

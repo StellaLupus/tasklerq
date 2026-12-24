@@ -87,6 +87,27 @@ pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(&mut *tx)
     .await?;
 
+    crate::storage::repositories::shopping::seed_default_categories(&mut tx, uuid(HOUSEHOLD), now)
+        .await?;
+
+    let dairy_category_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE household_id = $1 AND lower(name) = lower($2)",
+    )
+    .bind(uuid(HOUSEHOLD))
+    .bind("Молочное и яйца")
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let bread_category_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM shopping_categories
+         WHERE household_id = $1 AND lower(name) = lower($2)",
+    )
+    .bind(uuid(HOUSEHOLD))
+    .bind("Хлеб и выпечка")
+    .fetch_optional(&mut *tx)
+    .await?;
+
     sqlx::query(
         "INSERT INTO tags (id, household_id, name, created_at)
          VALUES ($1, $3, 'дом', $4), ($2, $3, 'срочно', $4)
@@ -139,6 +160,7 @@ pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
         2.0,
         "л",
         0,
+        dairy_category_id,
         uuid(OWNER),
         now,
     )
@@ -152,6 +174,7 @@ pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
         1.0,
         "шт",
         1,
+        bread_category_id,
         uuid(MEMBER),
         now,
     )
@@ -165,6 +188,7 @@ pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
         10.0,
         "шт",
         2,
+        dairy_category_id,
         uuid(OWNER),
         now,
     )
@@ -293,16 +317,17 @@ async fn insert_shopping_item(
     quantity: f64,
     unit: &str,
     position: i32,
+    category_id: Option<Uuid>,
     created_by: Uuid,
     now: chrono::DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO items (
              id, household_id, list_id, title, status, priority, created_by_user_id,
-             source, quantity, unit, position, created_at, updated_at
+             source, quantity, unit, position, category_id, created_at, updated_at
          )
          VALUES ($1, $2, $3, $4, 'open', 'normal', $5, 'import',
-                 $6::float8::numeric, $7, $8, $9, $9)
+                 $6::float8::numeric, $7, $8, $9, $10, $10)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
@@ -313,6 +338,7 @@ async fn insert_shopping_item(
     .bind(quantity)
     .bind(unit)
     .bind(position)
+    .bind(category_id)
     .bind(now)
     .execute(&mut *tx)
     .await?;
