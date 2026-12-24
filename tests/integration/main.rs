@@ -43,6 +43,7 @@ mod search;
 mod seed;
 mod settings;
 mod telegram_api;
+mod telegram_bulk;
 mod telegram_callbacks;
 mod telegram_capture;
 mod telegram_flow;
