@@ -42,6 +42,7 @@ mod saved_views;
 mod search;
 mod seed;
 mod settings;
+mod shopping_categories;
 mod telegram_api;
 mod telegram_bulk;
 mod telegram_callbacks;
