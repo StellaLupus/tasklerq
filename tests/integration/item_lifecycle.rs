@@ -5696,3 +5696,143 @@ async fn member_cannot_delete_or_undo_another_members_voice_attributed_action() 
     .expect("integration actor can undo A's voice completion");
     assert_eq!(undone_by_integration.status, ItemStatus::Open);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_category_is_preserved_on_reopen_and_restored_or_degraded_on_undo() {
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now();
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    let cat_keep = shopping::create_category(&mut conn, household.household_id, "Отдел A", now)
+        .await
+        .expect("cat A");
+    let cat_delete = shopping::create_category(&mut conn, household.household_id, "Отдел B", now)
+        .await
+        .expect("cat B");
+
+    // 1. Reopen сохраняет category_id.
+    let mut item_a = support::new_item(household.shopping_list_id, "Йогурт");
+    item_a.category_id = Field::Value(cat_keep.id);
+    let item_a = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        item_a,
+    )
+    .await;
+    let completed = items::complete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        item_a.id,
+        Some(item_a.version),
+        "Europe/Moscow",
+        now + Duration::seconds(1),
+    )
+    .await
+    .expect("complete");
+    assert_eq!(completed.category_id, Some(cat_keep.id));
+
+    let reopened = items::reopen(
+        &mut conn,
+        household.household_id,
+        &actor,
+        item_a.id,
+        Some(completed.version),
+        now + Duration::seconds(2),
+    )
+    .await
+    .expect("reopen");
+    assert_eq!(reopened.status, ItemStatus::Open);
+    assert_eq!(reopened.category_id, Some(cat_keep.id));
+
+    // 2. Undo восстанавливает существующую категорию и НЕ откатывает память household.
+    let updated_a = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        reopened.id,
+        reopened.version,
+        ItemPatch {
+            category_id: Field::Value(cat_delete.id),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now + Duration::seconds(3),
+    )
+    .await
+    .expect("switch category to B");
+    assert_eq!(updated_a.category_id, Some(cat_delete.id));
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "йогурт")
+            .await
+            .expect("memory updated to B"),
+        Some(cat_delete.id)
+    );
+
+    let undone_a = items::undo_last(
+        &mut conn,
+        household.household_id,
+        &actor,
+        updated_a.id,
+        now + Duration::seconds(4),
+    )
+    .await
+    .expect("undo category change");
+    assert_eq!(undone_a.category_id, Some(cat_keep.id));
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "йогурт")
+            .await
+            .expect("undo must not roll back memory"),
+        Some(cat_delete.id)
+    );
+
+    // 3. Undo после удаления прежней категории мягко деградирует category_id в None без ошибки FK.
+    let mut item_b = support::new_item(household.shopping_list_id, "Кефир");
+    item_b.category_id = Field::Value(cat_delete.id);
+    let item_b = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        item_b,
+    )
+    .await;
+    let deleted_b = items::soft_delete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        item_b.id,
+        now + Duration::seconds(5),
+    )
+    .await
+    .expect("soft delete item_b");
+    assert!(deleted_b.deleted_at.is_some());
+
+    // Удаляем категорию B; мягко удалённый item_b не меняет version, так что undo доступен.
+    shopping::delete_category(
+        &mut conn,
+        household.household_id,
+        cat_delete.id,
+        now + Duration::seconds(6),
+    )
+    .await
+    .expect("delete cat B");
+
+    let restored_b = items::undo_last(
+        &mut conn,
+        household.household_id,
+        &actor,
+        item_b.id,
+        now + Duration::seconds(7),
+    )
+    .await
+    .expect("undo must degrade deleted category to None");
+    assert!(restored_b.deleted_at.is_none());
+    assert_eq!(restored_b.category_id, None);
+}

@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::shopping::{
-    DEFAULT_SHOPPING_CATEGORIES, MAX_CATEGORY_MEMORY, MAX_SHOPPING_CATEGORIES, MAX_SHOPPING_NAME,
-    MAX_SHOPPING_STORES, ShoppingCategory, ShoppingStore, normalize_shopping_title,
+    CategoryMemoryEntry, DEFAULT_SHOPPING_CATEGORIES, MAX_CATEGORY_MEMORY, MAX_SHOPPING_CATEGORIES,
+    MAX_SHOPPING_NAME, MAX_SHOPPING_STORES, ShoppingCategory, ShoppingStore,
+    normalize_shopping_title,
 };
 use crate::domain::validation::normalize_text;
 
@@ -835,6 +836,40 @@ pub async fn forget_memory(
     .await?;
 
     Ok(())
+}
+
+/// Все записи памяти автокатегоризации household в порядке `normalized_title ASC`.
+pub async fn list_memory(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+) -> Result<Vec<CategoryMemoryEntry>, DomainError> {
+    #[derive(sqlx::FromRow)]
+    struct MemoryRow {
+        household_id: Uuid,
+        normalized_title: String,
+        category_id: Uuid,
+        updated_at: DateTime<Utc>,
+    }
+
+    let rows = sqlx::query_as::<_, MemoryRow>(
+        "SELECT household_id, normalized_title, category_id, updated_at
+         FROM shopping_category_memory
+         WHERE household_id = $1
+         ORDER BY normalized_title ASC",
+    )
+    .bind(household_id)
+    .fetch_all(conn)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| CategoryMemoryEntry {
+            household_id: row.household_id,
+            normalized_title: row.normalized_title,
+            category_id: row.category_id,
+            updated_at: row.updated_at,
+        })
+        .collect())
 }
 
 async fn fetch_store_category_ids(

@@ -234,6 +234,35 @@ async fn create_household_before_shopping_categories(
     }
 }
 
+/// Вставить задачу в таблицу `items` на схеме до 0032 (до появления `category_id`).
+async fn insert_item_before_shopping_categories(
+    pool: &sqlx::PgPool,
+    household_id: Uuid,
+    list_id: Uuid,
+    created_by_user_id: Uuid,
+    title: &str,
+    position: i32,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source,
+             created_by_user_id, position, version
+         )
+         VALUES ($1, $2, $3, $4, 'open', 'normal', 'telegram', $5, $6, 1)",
+    )
+    .bind(id)
+    .bind(household_id)
+    .bind(list_id)
+    .bind(title)
+    .bind(created_by_user_id)
+    .bind(position)
+    .execute(pool)
+    .await
+    .expect("item before 0032");
+    id
+}
+
 /// Скопировать встроенные миграции до версии `version` включительно.
 fn copy_migrations_through(version: i64, target: &std::path::Path) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
@@ -3497,20 +3526,22 @@ async fn saved_views_migration_applies_over_0029_and_supports_rollback_to_v0_3_2
 
     // Существующие данные на схеме 0001..0029: household, участники, списки, задачи.
     let household = create_household_before_shopping_categories(&db.pool).await;
-    let milk = support::create_item(
+    let milk_id = insert_item_before_shopping_categories(
         &db.pool,
-        &household,
+        household.household_id,
         household.tasks_list_id,
-        &household.owner(),
-        support::new_item(household.tasks_list_id, "Купить молоко"),
+        household.owner_id,
+        "Купить молоко",
+        0,
     )
     .await;
-    let flowers = support::create_item(
+    let flowers_id = insert_item_before_shopping_categories(
         &db.pool,
-        &household,
+        household.household_id,
         household.tasks_list_id,
-        &household.member(),
-        support::new_item(household.tasks_list_id, "Полить цветы"),
+        household.member_id,
+        "Полить цветы",
+        1,
     )
     .await;
 
@@ -3579,7 +3610,7 @@ async fn saved_views_migration_applies_over_0029_and_supports_rollback_to_v0_3_2
         .expect("items::list_by_list must succeed after rollback");
     let task_ids: Vec<Uuid> = tasks.iter().map(|item| item.id).collect();
     assert!(
-        task_ids.contains(&milk.id) && task_ids.contains(&flowers.id),
+        task_ids.contains(&milk_id) && task_ids.contains(&flowers_id),
         "existing tasks must stay intact: {task_ids:?}"
     );
 
@@ -3602,7 +3633,7 @@ async fn saved_views_migration_applies_over_0029_and_supports_rollback_to_v0_3_2
     .expect("items::search must succeed after rollback");
     assert_eq!(
         hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
-        vec![milk.id],
+        vec![milk_id],
         "search must keep returning existing items after rollback"
     );
 
@@ -3877,20 +3908,22 @@ async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
 
     // Существующие данные на схеме 0001..0030: household, задачи, сохранённый вид.
     let household = create_household_before_shopping_categories(&db.pool).await;
-    let milk = support::create_item(
+    let milk_id = insert_item_before_shopping_categories(
         &db.pool,
-        &household,
+        household.household_id,
         household.tasks_list_id,
-        &household.owner(),
-        support::new_item(household.tasks_list_id, "Купить молоко"),
+        household.owner_id,
+        "Купить молоко",
+        0,
     )
     .await;
-    let flowers = support::create_item(
+    let flowers_id = insert_item_before_shopping_categories(
         &db.pool,
-        &household,
+        household.household_id,
         household.tasks_list_id,
-        &household.member(),
-        support::new_item(household.tasks_list_id, "Полить цветы"),
+        household.member_id,
+        "Полить цветы",
+        1,
     )
     .await;
     let view_id = insert_saved_view(
@@ -3923,7 +3956,7 @@ async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
         Some(household.owner_id),
         "user",
         "reschedule",
-        json!([{"item_id": milk.id, "event_id": Uuid::now_v7()}]),
+        json!([{"item_id": milk_id, "event_id": Uuid::now_v7()}]),
         None,
     )
     .await
@@ -3967,7 +4000,7 @@ async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
         .expect("items::list_by_list must succeed after rollback");
     let task_ids: Vec<Uuid> = tasks.iter().map(|item| item.id).collect();
     assert!(
-        task_ids.contains(&milk.id) && task_ids.contains(&flowers.id),
+        task_ids.contains(&milk_id) && task_ids.contains(&flowers_id),
         "existing tasks must stay intact: {task_ids:?}"
     );
 
@@ -3990,7 +4023,7 @@ async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
     .expect("items::search must succeed after rollback");
     assert_eq!(
         hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
-        vec![milk.id],
+        vec![milk_id],
         "search must keep returning existing items after rollback"
     );
 

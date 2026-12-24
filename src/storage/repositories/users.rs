@@ -13,6 +13,7 @@ use crate::domain::settings::{
     NOTIFICATIONS_KEY, NotificationSettings, ProfileUpdate, normalize_display_name,
     validate_timezone,
 };
+use crate::domain::shopping::{SHOPPING_SETTINGS_KEY, ShoppingSortMode, ShoppingUserSettings};
 
 use super::audit;
 
@@ -246,6 +247,55 @@ pub async fn update_profile(
     .bind(household_id)
     .bind(&display_name)
     .bind(timezone.as_deref())
+    .bind(&settings)
+    .bind(now)
+    .fetch_one(conn)
+    .await?;
+
+    Ok(updated)
+}
+
+/// Задать личный режим сортировки списка покупок в `users.settings["shopping"]`.
+///
+/// Обновляет только ключ `"shopping"` под `FOR UPDATE`, сохраняя
+/// `settings["notifications"]` и прочие ключи.
+pub async fn set_shopping_mode(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    user_id: Uuid,
+    list_id: Uuid,
+    mode: ShoppingSortMode,
+    now: DateTime<Utc>,
+) -> Result<User, DomainError> {
+    let current = sqlx::query_as::<_, User>(&format!(
+        "SELECT {COLUMNS} FROM users
+         WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL
+         FOR UPDATE"
+    ))
+    .bind(user_id)
+    .bind(household_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(DomainError::NotFound)?;
+
+    let mut shopping = ShoppingUserSettings::from_user_settings(&current.settings);
+    shopping.set_mode(list_id, mode);
+
+    let mut settings = current.settings;
+    if !settings.is_object() {
+        settings = json!({});
+    }
+    settings[SHOPPING_SETTINGS_KEY] = serde_json::to_value(shopping)
+        .map_err(|error| DomainError::Validation(error.to_string()))?;
+
+    let updated = sqlx::query_as::<_, User>(&format!(
+        "UPDATE users
+         SET settings = $3, updated_at = $4
+         WHERE id = $1 AND household_id = $2
+         RETURNING {COLUMNS}"
+    ))
+    .bind(user_id)
+    .bind(household_id)
     .bind(&settings)
     .bind(now)
     .fetch_one(conn)

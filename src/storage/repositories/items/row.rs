@@ -14,7 +14,7 @@ use crate::storage::repositories::{subtasks, tags};
 pub(super) const ITEM_COLUMNS: &str = "i.id, i.household_id, i.list_id, i.title, i.notes, \
     i.status, i.priority, i.due_at, i.due_date, i.end_at, i.end_date, i.assignee_user_id, \
     i.created_by_user_id, i.source, i.capture_id, i.completed_at, \
-    i.completed_by_user_id, i.quantity::float8 AS quantity, i.unit, i.position, \
+    i.completed_by_user_id, i.quantity::float8 AS quantity, i.unit, i.category_id, i.position, \
     i.version, i.recurrence_freq, i.recurrence_interval, i.recurrence_byweekday, \
     i.recurrence_until, i.recurrence_timezone, i.recurrence_anchor_date, \
     i.recurrence_month_rule, i.recurrence_occurrence_date, \
@@ -41,6 +41,7 @@ pub(super) struct ItemRow {
     pub(super) completed_by_user_id: Option<Uuid>,
     pub(super) quantity: Option<f64>,
     pub(super) unit: Option<String>,
+    pub(super) category_id: Option<Uuid>,
     pub(super) position: i32,
     pub(super) version: i32,
     pub(super) recurrence_freq: Option<RecurrenceFreq>,
@@ -199,7 +200,7 @@ fn row_to_item(
         completed_by_user_id: row.completed_by_user_id,
         quantity: row.quantity,
         unit: row.unit,
-        category_id: None,
+        category_id: row.category_id,
         position: row.position,
         version: row.version,
         recurrence,

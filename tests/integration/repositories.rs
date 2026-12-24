@@ -2762,3 +2762,554 @@ async fn shopping_category_memory_skip_unnormalizable_and_evict_over_limit() {
         Some(cat1)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn users_set_shopping_mode_preserves_notifications_and_returns_updated_user() {
+    use serde_json::json;
+    use tasklerq::domain::settings::{
+        NOTIFICATIONS_KEY, NotificationSettings, NotificationSettingsUpdate, ProfileUpdate,
+    };
+    use tasklerq::domain::shopping::{ShoppingSortMode, ShoppingUserSettings};
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    // Сохраняем пользовательские настройки уведомлений до изменения shopping-режима.
+    let updated_profile = users::update_profile(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        ProfileUpdate {
+            display_name: None,
+            timezone: None,
+            notifications: Some(NotificationSettingsUpdate {
+                digest_enabled: Some(false),
+                ..Default::default()
+            }),
+        },
+        now,
+    )
+    .await
+    .expect("update profile notifications");
+    let before_notifications = updated_profile.settings[NOTIFICATIONS_KEY].clone();
+    assert!(!NotificationSettings::from_settings(&updated_profile.settings).digest_enabled);
+
+    let store_id = Uuid::now_v7();
+    let user_after_store = users::set_shopping_mode(
+        &mut conn,
+        household.household_id,
+        household.owner_id,
+        household.shopping_list_id,
+        ShoppingSortMode::Store(store_id),
+        now + Duration::seconds(5),
+    )
+    .await
+    .expect("set store mode");
+
+    assert_eq!(
+        user_after_store.settings[NOTIFICATIONS_KEY], before_notifications,
+        "notifications settings must be preserved"
+    );
+    assert_eq!(
+        ShoppingUserSettings::from_user_settings(&user_after_store.settings)
+            .mode_for(household.shopping_list_id),
+        ShoppingSortMode::Store(store_id)
+    );
+
+    // Повторное обновление на другой режим и нормализация не-объектного settings.
+    sqlx::query("UPDATE users SET settings = $1 WHERE id = $2")
+        .bind(json!("broken"))
+        .bind(household.member_id)
+        .execute(&mut *conn)
+        .await
+        .expect("corrupt settings");
+
+    let member_after = users::set_shopping_mode(
+        &mut conn,
+        household.household_id,
+        household.member_id,
+        household.shopping_list_id,
+        ShoppingSortMode::Default,
+        now + Duration::seconds(10),
+    )
+    .await
+    .expect("normalize non-object settings");
+    assert!(member_after.settings.is_object());
+    assert_eq!(
+        ShoppingUserSettings::from_user_settings(&member_after.settings)
+            .mode_for(household.shopping_list_id),
+        ShoppingSortMode::Default
+    );
+
+    // Чужой household -> NotFound.
+    let other = support::create_household(&db.pool).await;
+    assert!(matches!(
+        users::set_shopping_mode(
+            &mut conn,
+            other.household_id,
+            household.owner_id,
+            household.shopping_list_id,
+            ShoppingSortMode::Category,
+            now,
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_items_create_and_update_autocategorization_and_memory() {
+    use tasklerq::domain::models::ItemPatch;
+    use tasklerq::domain::validation::validate_new_item;
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now();
+    let today = now.date_naive();
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    let cats = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("categories");
+    let cat_a = cats[0].id;
+    let cat_b = cats[1].id;
+    let foreign_cat = shopping::list_categories(&mut conn, foreign.household_id)
+        .await
+        .expect("foreign categories")[0]
+        .id;
+
+    // 1. Создание с Field::Value обучает память household.
+    let mut syrniki = support::new_item(household.shopping_list_id, "Сырники");
+    syrniki.category_id = Field::Value(cat_a);
+    let created_syrniki = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        syrniki,
+    )
+    .await;
+    assert_eq!(created_syrniki.category_id, Some(cat_a));
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "сырники")
+            .await
+            .expect("lookup"),
+        Some(cat_a)
+    );
+
+    // 2. Создание с Field::Missing подставляет категорию из памяти; незнакомый товар -> None.
+    let mut syrniki_auto = support::new_item(household.shopping_list_id, "  сырники! ");
+    syrniki_auto.category_id = Field::Missing;
+    let auto_item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        syrniki_auto,
+    )
+    .await;
+    assert_eq!(auto_item.category_id, Some(cat_a));
+
+    let unknown_item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        support::new_item(household.shopping_list_id, "Незнакомый товар"),
+    )
+    .await;
+    assert_eq!(unknown_item.category_id, None);
+
+    // 3. Создание с Field::Null отключает автокатегоризацию и не меняет память.
+    let mut syrniki_null = support::new_item(household.shopping_list_id, "Сырники");
+    syrniki_null.category_id = Field::Null;
+    let null_item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        syrniki_null,
+    )
+    .await;
+    assert_eq!(null_item.category_id, None);
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "сырники")
+            .await
+            .expect("memory intact"),
+        Some(cat_a)
+    );
+
+    // 4. Чужая категория при создании -> Validation (422).
+    let mut with_foreign = support::new_item(household.shopping_list_id, "Кефир");
+    with_foreign.category_id = Field::Value(foreign_cat);
+    let validated = validate_new_item(ListKind::Shopping, "Europe/Moscow", with_foreign, today)
+        .expect("domain validation passes");
+    let foreign_err = items::create(
+        &mut conn,
+        household.household_id,
+        &actor,
+        household.shopping_list_id,
+        validated,
+        None,
+        now,
+    )
+    .await
+    .expect_err("foreign category must be rejected");
+    assert!(matches!(foreign_err, DomainError::Validation(_)));
+
+    // 5. items::update: Field::Missing при правке опечатки сохраняет категорию.
+    let typo_fixed = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        auto_item.id,
+        auto_item.version,
+        ItemPatch {
+            title: Some("Сырники домашние".into()),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now + Duration::seconds(1),
+    )
+    .await
+    .expect("typo fix");
+    assert_eq!(typo_fixed.category_id, Some(cat_a));
+
+    // 6. items::update: отказ 409 (устаревшая версия) и 422 (чужая категория) не меняют память.
+    let stale_err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        created_syrniki.id,
+        created_syrniki.version + 99,
+        ItemPatch {
+            category_id: Field::Value(cat_b),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now + Duration::seconds(2),
+    )
+    .await
+    .expect_err("stale version");
+    assert!(matches!(stale_err, DomainError::Conflict { .. }));
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "сырники")
+            .await
+            .expect("memory after 409"),
+        Some(cat_a)
+    );
+
+    let invalid_cat_err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        created_syrniki.id,
+        created_syrniki.version,
+        ItemPatch {
+            category_id: Field::Value(foreign_cat),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now + Duration::seconds(3),
+    )
+    .await
+    .expect_err("foreign category on update");
+    assert!(matches!(invalid_cat_err, DomainError::Validation(_)));
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "сырники")
+            .await
+            .expect("memory after 422"),
+        Some(cat_a)
+    );
+
+    // 7. items::update: повторная передача того же cat_a (unchanged) обновляет updated_at памяти,
+    // но НЕ инкрементирует items.version.
+    let mem_time_before: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM shopping_category_memory
+         WHERE household_id = $1 AND normalized_title = 'сырники'",
+    )
+    .bind(household.household_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("memory timestamp before");
+
+    let bump_at = mem_time_before + Duration::seconds(30);
+    let same_cat = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        created_syrniki.id,
+        created_syrniki.version,
+        ItemPatch {
+            category_id: Field::Value(cat_a),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        bump_at,
+    )
+    .await
+    .expect("same category update");
+    assert_eq!(
+        same_cat.version, created_syrniki.version,
+        "unchanged item must not increment version"
+    );
+    let mem_time_after: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM shopping_category_memory
+         WHERE household_id = $1 AND normalized_title = 'сырники'",
+    )
+    .bind(household.household_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("memory timestamp after");
+    assert!(
+        mem_time_after > mem_time_before,
+        "memory updated_at must advance even when item is unchanged"
+    );
+
+    // 8. items::update: Field::Null на позиции, у которой category_id уже None,
+    // удаляет правило памяти и не инкрементирует version.
+    let cleared_noop = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        null_item.id,
+        null_item.version,
+        ItemPatch {
+            category_id: Field::Null,
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        bump_at + Duration::seconds(5),
+    )
+    .await
+    .expect("null patch on already-null item");
+    assert_eq!(cleared_noop.version, null_item.version);
+    assert_eq!(
+        shopping::lookup_memory(&mut conn, household.household_id, "сырники")
+            .await
+            .expect("memory forgotten"),
+        None
+    );
+
+    // 9. items::update на не-Shopping списке отклоняет Field::Value(cat_a) с Validation (422).
+    let task_item = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        support::new_item(household.tasks_list_id, "Обычная задача"),
+    )
+    .await;
+    let non_shopping_err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        task_item.id,
+        task_item.version,
+        ItemPatch {
+            category_id: Field::Value(cat_a),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        bump_at + Duration::seconds(10),
+    )
+    .await
+    .expect_err("non-shopping update with category_id must fail");
+    assert!(matches!(non_shopping_err, DomainError::Validation(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_by_list_sorted_orders_default_category_and_store_with_flat_done() {
+    use tasklerq::domain::shopping::ShoppingSortMode;
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now();
+    let mut conn = db.pool.acquire().await.expect("connection");
+
+    let cats = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("categories");
+    // cats[0] ("Овощи и фрукты"), cats[1] ("Молочное и яйца"), cats[3] ("Хлеб и выпечка").
+    let cat_veg = cats[0].id;
+    let cat_dairy = cats[1].id;
+    let cat_bread = cats[3].id;
+
+    let store = shopping::create_store(&mut conn, household.household_id, "Пятёрочка", now)
+        .await
+        .expect("create store");
+    // В магазине настроен порядок [Хлеб, Молочное]; Овощи — ненастроенный отдел.
+    shopping::set_store_order(
+        &mut conn,
+        household.household_id,
+        store.id,
+        &[cat_bread, cat_dairy],
+        now,
+    )
+    .await
+    .expect("set store order");
+
+    // Создаём открытые позиции в порядке: Губки (None), Хлеб (cat_bread), Яблоки (cat_veg), Молоко (cat_dairy).
+    let mut sponges = support::new_item(household.shopping_list_id, "Губки");
+    sponges.category_id = Field::Null;
+    let _sponges = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        sponges,
+    )
+    .await;
+
+    let mut bread = support::new_item(household.shopping_list_id, "Хлеб");
+    bread.category_id = Field::Value(cat_bread);
+    let _bread = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        bread,
+    )
+    .await;
+
+    let mut apples = support::new_item(household.shopping_list_id, "Яблоки");
+    apples.category_id = Field::Value(cat_veg);
+    let _apples = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        apples,
+    )
+    .await;
+
+    let mut milk = support::new_item(household.shopping_list_id, "Молоко");
+    milk.category_id = Field::Value(cat_dairy);
+    let _milk = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        milk,
+    )
+    .await;
+
+    // Выполненные позиции с разбросанными категориями: внизу всегда плоским списком по position!
+    let mut done_bread = support::new_item(household.shopping_list_id, "Батон (куплен)");
+    done_bread.category_id = Field::Value(cat_bread);
+    let done_bread = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        done_bread,
+    )
+    .await;
+    items::complete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        done_bread.id,
+        Some(done_bread.version),
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("complete done_bread");
+
+    let mut done_veg = support::new_item(household.shopping_list_id, "Морковь (куплена)");
+    done_veg.category_id = Field::Value(cat_veg);
+    let done_veg = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        done_veg,
+    )
+    .await;
+    items::complete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        done_veg.id,
+        Some(done_veg.version),
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("complete done_veg");
+
+    let titles = |list: Vec<tasklerq::domain::models::Item>| -> Vec<String> {
+        list.into_iter().map(|item| item.title).collect()
+    };
+
+    // Default: по position (открытые сверху, выполненные внизу).
+    let by_default = items::list_by_list_sorted(
+        &mut conn,
+        household.household_id,
+        household.shopping_list_id,
+        ShoppingSortMode::Default,
+    )
+    .await
+    .expect("default sort");
+    assert_eq!(
+        titles(by_default),
+        vec![
+            "Губки",
+            "Хлеб",
+            "Яблоки",
+            "Молоко",
+            "Батон (куплен)",
+            "Морковь (куплена)",
+        ]
+    );
+
+    // Category: Овощи (0), Молочное (1), Хлеб (3), Без категории; выполненные плоским списком.
+    let by_category = items::list_by_list_sorted(
+        &mut conn,
+        household.household_id,
+        household.shopping_list_id,
+        ShoppingSortMode::Category,
+    )
+    .await
+    .expect("category sort");
+    assert_eq!(
+        titles(by_category),
+        vec![
+            "Яблоки",
+            "Молоко",
+            "Хлеб",
+            "Губки",
+            "Батон (куплен)",
+            "Морковь (куплена)",
+        ]
+    );
+
+    // Store: Хлеб (sc=0), Молочное (sc=1), Овощи (ненастроенный, c=0), Без категории; выполненные плоским списком.
+    let by_store = items::list_by_list_sorted(
+        &mut conn,
+        household.household_id,
+        household.shopping_list_id,
+        ShoppingSortMode::Store(store.id),
+    )
+    .await
+    .expect("store sort");
+    assert_eq!(
+        titles(by_store),
+        vec![
+            "Хлеб",
+            "Молоко",
+            "Яблоки",
+            "Губки",
+            "Батон (куплен)",
+            "Морковь (куплена)",
+        ]
+    );
+}

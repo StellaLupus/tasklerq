@@ -505,6 +505,20 @@ pub(crate) async fn restore_from_snapshot(
             Err(error) => return Err(error),
         }
     }
+    if let Some(category_id) = before.category_id {
+        let exists: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM shopping_categories
+             WHERE id = $1 AND household_id = $2
+             FOR KEY SHARE",
+        )
+        .bind(category_id)
+        .bind(household_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if exists.is_none() {
+            before.category_id = None;
+        }
+    }
 
     let (
         recurrence_freq,
@@ -524,13 +538,13 @@ pub(crate) async fn restore_from_snapshot(
              due_at = $8, due_date = $9, end_at = $10, end_date = $11,
              assignee_user_id = $12, created_by_user_id = $13, source = $14,
              capture_id = $15, completed_at = $16, completed_by_user_id = $17,
-             quantity = $18::float8::numeric, unit = $19, position = $20,
-             recurrence_freq = $21, recurrence_interval = $22,
-             recurrence_byweekday = $23, recurrence_until = $24,
-             recurrence_timezone = $25, recurrence_anchor_date = $26,
-             recurrence_month_rule = $27, recurrence_occurrence_date = $28,
-             recurrence_occurrence_time = $29,
-             deleted_at = $30, version = $31, updated_at = $32
+             quantity = $18::float8::numeric, unit = $19, category_id = $20, position = $21,
+             recurrence_freq = $22, recurrence_interval = $23,
+             recurrence_byweekday = $24, recurrence_until = $25,
+             recurrence_timezone = $26, recurrence_anchor_date = $27,
+             recurrence_month_rule = $28, recurrence_occurrence_date = $29,
+             recurrence_occurrence_time = $30,
+             deleted_at = $31, version = $32, updated_at = $33
          WHERE id = $1 AND household_id = $2",
     )
     .bind(item_id)
@@ -552,6 +566,7 @@ pub(crate) async fn restore_from_snapshot(
     .bind(before.completed_by_user_id)
     .bind(before.quantity)
     .bind(&before.unit)
+    .bind(before.category_id)
     .bind(before.position)
     .bind(recurrence_freq)
     .bind(recurrence_interval)
