@@ -10,4 +10,5 @@ pub mod models;
 pub mod recurrence;
 pub mod search;
 pub mod settings;
+pub mod shopping;
 pub mod validation;

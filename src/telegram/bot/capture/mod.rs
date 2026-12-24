@@ -13,7 +13,7 @@ use crate::capture::draft::{self, DraftError, DraftView, DueChoice};
 use crate::capture::schema::{MAX_ITEMS, RawItem, RawRecurrence};
 use crate::capture::validate::{DraftItem, parse_date, parse_time};
 use crate::domain::models::{
-    DraftStatus, ItemPriority, ListKind, MonthRule, NewItem, RecurrenceFreq,
+    DraftStatus, Field, ItemPriority, ListKind, MonthRule, NewItem, RecurrenceFreq,
 };
 use crate::storage::repositories::capture_jobs::{self, NewJob};
 use crate::storage::repositories::drafts::DRAFT_TTL_MINUTES;
@@ -1100,6 +1100,7 @@ fn to_raw(
         priority: Some(priority.to_owned()),
         assignee: None,
         assignee_id: draft.assignee,
+        category_id: Field::Missing,
         tags: draft.tags.clone(),
         quantity: shopping.then_some(draft.quantity).flatten(),
         unit: shopping.then(|| draft.unit.clone()).flatten(),

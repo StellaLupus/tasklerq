@@ -187,6 +187,7 @@ fn item_object_exposes_event_end_fields() {
         completed_by_user_id: None,
         quantity: None,
         unit: None,
+        category_id: None,
         position: 0,
         version: 1,
         recurrence: None,

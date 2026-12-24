@@ -1247,7 +1247,11 @@ fn merge(target: &mut ItemPatch, source: ItemPatch) {
         subtasks,
         recurrence,
         list_id,
+        category_id,
     } = source;
+    if !category_id.is_missing() {
+        target.category_id = category_id;
+    }
     if title.is_some() {
         target.title = title;
     }
@@ -1917,6 +1921,7 @@ mod tests {
             completed_by_user_id: None,
             quantity: None,
             unit: None,
+            category_id: None,
             position: 0,
             version: 1,
             recurrence: None,

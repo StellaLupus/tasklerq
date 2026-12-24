@@ -10,7 +10,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::context::CaptureContext;
-use crate::domain::models::ListKind;
+use crate::domain::models::{Field, ListKind};
 
 /// Максимум элементов в одном ответе.
 pub const MAX_ITEMS: usize = 20;
@@ -132,6 +132,10 @@ pub struct RawItem {
     /// LLM это поле не заполняет: идентификаторы из ответа модели игнорируются.
     #[serde(default)]
     pub assignee_id: Option<Uuid>,
+    /// Категория покупки, выбранная пользователем при правке черновика.
+    /// Внутреннее поле черновика, не входит в wire-контракт `capture-v4`.
+    #[serde(default, skip_serializing_if = "Field::is_missing")]
+    pub category_id: Field<Uuid>,
     /// Теги.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -290,6 +294,7 @@ mod tests {
             priority: None,
             assignee: None,
             assignee_id: None,
+            category_id: Field::Missing,
             tags: Vec::new(),
             quantity: None,
             unit: None,

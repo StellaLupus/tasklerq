@@ -199,6 +199,7 @@ fn row_to_item(
         completed_by_user_id: row.completed_by_user_id,
         quantity: row.quantity,
         unit: row.unit,
+        category_id: None,
         position: row.position,
         version: row.version,
         recurrence,

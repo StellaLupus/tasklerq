@@ -30,6 +30,7 @@ fn raw(title: &str, kind: ListKind) -> RawItem {
         priority: None,
         assignee: None,
         assignee_id: None,
+        category_id: Field::Missing,
         tags: Vec::new(),
         quantity: None,
         unit: None,
@@ -2122,4 +2123,36 @@ async fn an_unknown_list_name_does_not_close_the_list_question() {
         !view.validated.items[0].list_auto_selected,
         "the chosen list is not an automatic fallback"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_degrades_deleted_shopping_category_to_missing() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+
+    let deleted_category_id = Uuid::now_v7();
+    let mut milk = raw("Молоко", ListKind::Shopping);
+    milk.category_id = Field::Value(deleted_category_id);
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let id = draft::create(&mut conn, capture(&household, vec![milk]), now)
+        .await
+        .expect("draft")
+        .id;
+
+    let confirmed = draft::confirm(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        id,
+        now + Duration::minutes(1),
+    )
+    .await
+    .expect("confirm must degrade a deleted category instead of failing");
+
+    assert!(!confirmed.replayed);
+    assert_eq!(confirmed.items.len(), 1);
+    assert_eq!(confirmed.items[0].title, "Молоко");
+    assert_eq!(confirmed.items[0].category_id, None);
 }

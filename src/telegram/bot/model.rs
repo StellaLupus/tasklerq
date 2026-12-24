@@ -1833,6 +1833,7 @@ impl ItemDraft {
             tags: self.tags.clone(),
             subtasks: self.subtask_inputs(),
             recurrence: self.recurrence_input(timezone),
+            category_id: crate::domain::models::Field::Missing,
         })
     }
 

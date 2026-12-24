@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use uuid::Uuid;
 
 use crate::auth::tokens::AuthContext;
-use crate::domain::models::{Actor, ItemSource, NewItem};
+use crate::domain::models::{Actor, Field, ItemSource, NewItem};
 use crate::domain::recurrence::parse_timezone;
 use crate::domain::validation::validate_new_item;
 use crate::storage::repositories::{households, items, lists};
@@ -90,6 +90,7 @@ pub async fn create(
         tags: request.tags,
         subtasks: request.subtasks,
         recurrence: request.recurrence,
+        category_id: Field::Missing,
     };
     let validated = validate_new_item(list.kind, &household.timezone, new_item, today)?;
 

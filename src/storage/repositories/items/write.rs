@@ -55,6 +55,7 @@ pub async fn create(
         subtasks: subtask_inputs,
         recurrence,
         source,
+        category_id: _,
     } = item;
 
     let position: i32 = sqlx::query_scalar(
@@ -595,6 +596,7 @@ async fn update_inner(
         quantity_supplied,
         unit_supplied,
         !subtask_inputs.is_empty(),
+        false,
     )?;
 
     let (

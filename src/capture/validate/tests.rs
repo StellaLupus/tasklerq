@@ -18,6 +18,7 @@ fn raw(kind: ListKind, title: &str) -> RawItem {
         priority: None,
         assignee: None,
         assignee_id: None,
+        category_id: Field::Missing,
         tags: Vec::new(),
         quantity: None,
         unit: None,
@@ -1247,4 +1248,27 @@ fn an_all_day_item_ignores_a_stale_time() {
         Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap())
     );
     assert_eq!(item.due_at, None, "all-day means no time");
+}
+
+#[test]
+fn shopping_category_id_is_forwarded_only_for_shopping_lists() {
+    let cat_id = Uuid::now_v7();
+
+    let mut shopping = raw_shopping();
+    shopping.category_id = Field::Value(cat_id);
+    let checked = check(shopping);
+    assert!(checked.is_valid(), "{:?}", checked.errors);
+    assert_eq!(
+        checked.item.expect("valid shopping item").category_id,
+        Field::Value(cat_id)
+    );
+
+    let mut task_item = task();
+    task_item.category_id = Field::Value(cat_id);
+    let checked = check(task_item);
+    assert!(checked.is_valid(), "{:?}", checked.errors);
+    assert_eq!(
+        checked.item.expect("valid task item").category_id,
+        Field::Missing
+    );
 }

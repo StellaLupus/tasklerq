@@ -22,7 +22,7 @@ use sqlx::postgres::PgPoolOptions;
 use tasklerq::auth::tokens::hash_token;
 use tasklerq::domain::identity::NewMember;
 use tasklerq::domain::models::{
-    Actor, ItemPriority, ItemSource, NewItem, RecurrenceInput, SubtaskInput, UserRole,
+    Actor, Field, ItemPriority, ItemSource, NewItem, RecurrenceInput, SubtaskInput, UserRole,
 };
 use tasklerq::domain::recurrence::parse_timezone;
 use tasklerq::domain::validation::validate_new_item;
@@ -463,6 +463,7 @@ pub fn new_item(list_id: Uuid, title: &str) -> NewItem {
         tags: Vec::new(),
         subtasks: Vec::new(),
         recurrence: None,
+        category_id: Field::Missing,
     }
 }
 
