@@ -29,6 +29,8 @@ pub enum TextRoute {
     FilterSaveName,
     /// Конструктор фильтров открыт на шаге, который не ждёт текст.
     FilterBlocked,
+    /// Режим массового выбора открыт и не принимает свободный текст.
+    BulkBlocked,
     /// Список покупок или чек-лист.
     ///
     /// Покупки (`direct: true`) добавляются сразу в этот список, с ним же
@@ -77,6 +79,7 @@ impl TextRoute {
                     FilterStep::SaveName => Self::FilterSaveName,
                     _ => Self::FilterBlocked,
                 },
+                Some(Form::BulkSelect(_)) => Self::BulkBlocked,
                 _ => Self::General,
             },
             Screen::Results { .. } => Self::Search,
@@ -165,7 +168,11 @@ impl TextRoute {
                 }
                 .to_owned(),
             ),
-            Self::EditorField | Self::EditorBlocked | Self::FilterBlocked | Self::General => None,
+            Self::EditorField
+            | Self::EditorBlocked
+            | Self::FilterBlocked
+            | Self::BulkBlocked
+            | Self::General => None,
         }
     }
 }
@@ -210,9 +217,19 @@ mod tests {
     use crate::domain::models::{List, ListKind};
     use crate::domain::search::{BuiltInPreset, FilterSpec};
     use crate::telegram::bot::model::{
-        Editor, EditorTarget, FilterBuilder, FilterStep, FirstContactScreen, ItemDraft,
-        StatusFilter, Step,
+        BulkSelect, BulkSource, BulkStep, Editor, EditorTarget, FilterBuilder, FilterStep,
+        FirstContactScreen, ItemDraft, StatusFilter, Step,
     };
+
+    fn bulk_select(step: BulkStep) -> Form {
+        Form::BulkSelect(Box::new(BulkSelect {
+            source: BulkSource::Mine,
+            page: 0,
+            selected: Vec::new(),
+            step,
+            back: Screen::Mine { page: 0 },
+        }))
+    }
 
     fn filter_builder(step: FilterStep) -> Form {
         Form::FilterBuilder(Box::new(FilterBuilder {
@@ -537,6 +554,7 @@ mod tests {
                 Some(filter_builder(FilterStep::SaveScope)),
                 None,
             ),
+            (Screen::Form, Some(bulk_select(BulkStep::Selecting)), None),
             (Screen::Processing { job_id: None }, None, None),
             (
                 Screen::Draft {
@@ -782,6 +800,24 @@ mod tests {
             let form = filter_builder(step);
             let route = TextRoute::classify(&Screen::Form, Some(&form), None);
             assert_eq!(route, TextRoute::FilterBlocked, "step={step:?}");
+            for llm_capture in [true, false] {
+                assert_eq!(route.hint(llm_capture), None);
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_select_blocks_text_on_all_steps() {
+        for step in [
+            BulkStep::Selecting,
+            BulkStep::PickDue,
+            BulkStep::PickList,
+            BulkStep::PickAssignee,
+            BulkStep::ConfirmDelete,
+        ] {
+            let form = bulk_select(step);
+            let route = TextRoute::classify(&Screen::Form, Some(&form), None);
+            assert_eq!(route, TextRoute::BulkBlocked, "step={step:?}");
             for llm_capture in [true, false] {
                 assert_eq!(route.hint(llm_capture), None);
             }

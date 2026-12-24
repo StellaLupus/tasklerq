@@ -35,7 +35,7 @@ fn filter_btn(label: impl Into<String>, act: FilterAct) -> Button<Action> {
     button(label, Action::Filter { act })
 }
 
-fn format_hit_label(hit: &SearchHit, tz: Tz, now: DateTime<Utc>) -> String {
+pub(super) fn format_hit_label(hit: &SearchHit, tz: Tz, now: DateTime<Utc>) -> String {
     if hit.list_kind == ListKind::Events {
         return format!(
             "{} · {}",

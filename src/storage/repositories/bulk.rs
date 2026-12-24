@@ -18,6 +18,67 @@ use crate::domain::recurrence::{Due, parse_timezone, resolve_local};
 
 use super::{events, items, lists, saved_views, users};
 
+/// Машиночитаемая причина конфликта: массовая операция уже отменена.
+pub const ALREADY_UNDONE: &str = "already_undone";
+
+/// Уникальные пары `(list_id, kind)` для видимых (неудалённых и неархивных)
+/// элементов из `item_ids` без гидрации тегов и подзадач.
+pub async fn distinct_list_kinds_for_ids(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    item_ids: &[Uuid],
+) -> Result<Vec<(Uuid, ListKind)>, DomainError> {
+    if item_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query_as::<_, (Uuid, ListKind)>(
+        "SELECT DISTINCT i.list_id, l.kind
+         FROM items i
+         JOIN lists l ON l.id = i.list_id
+         WHERE i.household_id = $1
+           AND i.id = ANY($2)
+           AND i.deleted_at IS NULL
+           AND l.deleted_at IS NULL
+           AND NOT l.is_archived",
+    )
+    .bind(household_id)
+    .bind(item_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows)
+}
+
+/// Есть ли среди видимых (неудалённых и неархивных) элементов из `item_ids`
+/// хотя бы один повторяющийся элемент.
+pub async fn any_recurring_in_ids(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    item_ids: &[Uuid],
+) -> Result<bool, DomainError> {
+    if item_ids.is_empty() {
+        return Ok(false);
+    }
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM items i
+             JOIN lists l ON l.id = i.list_id
+             WHERE i.household_id = $1
+               AND i.id = ANY($2)
+               AND i.deleted_at IS NULL
+               AND l.deleted_at IS NULL
+               AND NOT l.is_archived
+               AND i.recurrence_freq IS NOT NULL
+               AND i.recurrence_anchor_date IS NOT NULL
+         )",
+    )
+    .bind(household_id)
+    .bind(item_ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(exists)
+}
+
 /// План применения операции к одному элементу, общий для `dry_run = true` и `false`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlannedAction {
@@ -299,7 +360,7 @@ pub async fn undo(
     if row.undone_at.is_some() {
         return Err(DomainError::conflict_with(
             "bulk operation has already been undone",
-            json!({ "reason": "already_undone" }),
+            json!({ "reason": ALREADY_UNDONE }),
         ));
     }
 

@@ -9,6 +9,7 @@
 pub(crate) mod additions;
 mod admin;
 mod agenda;
+mod bulk;
 pub(crate) mod capture;
 mod card;
 mod forms;
@@ -840,12 +841,13 @@ async fn on_text(ctx: &mut Ctx<'_>, text: &str) -> Result<(), Fail> {
     let route = routing::route(ctx, &screen).await?;
     match route {
         routing::TextRoute::Search => forms::search(ctx, text, screen).await,
-        // Формы уже нет: экран редактора или конструктора остался от истёкшей правки.
+        // Формы уже нет: экран редактора, конструктора или выбора остался от истёкшей формы.
         routing::TextRoute::EditorBlocked
         | routing::TextRoute::EditorField
         | routing::TextRoute::FilterQuery
         | routing::TextRoute::FilterSaveName
-        | routing::TextRoute::FilterBlocked => forms::expired(ctx).await,
+        | routing::TextRoute::FilterBlocked
+        | routing::TextRoute::BulkBlocked => forms::expired(ctx).await,
         routing::TextRoute::TaskList { list_id, .. } => parse_text(ctx, text, Some(list_id)).await,
         routing::TextRoute::ShoppingList {
             list_id,
@@ -1284,14 +1286,12 @@ async fn run_action(
         } => views::open_filter(ctx, *filter, back, editing_view_id, start_save).await,
         Action::Filter { act } => views::on_filter_action(ctx, act).await,
         Action::ViewDeleteDo { view_id } => views::delete_do(ctx, view_id).await,
-        Action::BulkStart { back, .. } | Action::BulkUndo { back, .. } => {
-            ctx.banner("Массовый выбор пока недоступен.");
-            ctx.present(back).await
-        }
-        Action::Bulk(_) => {
-            ctx.banner("Массовый выбор пока недоступен.");
-            ctx.refresh().await
-        }
+        Action::BulkStart { source, back } => bulk::start(ctx, source, back).await,
+        Action::Bulk(act) => bulk::on_action(ctx, act).await,
+        Action::BulkUndo {
+            bulk_operation_id,
+            back,
+        } => bulk::undo(ctx, bulk_operation_id, back).await,
         Action::RenameStart => forms::start_rename(ctx).await,
         Action::LeadStart => forms::start_lead(ctx).await,
         Action::TimeStart { field } => forms::start_time(ctx, field).await,
