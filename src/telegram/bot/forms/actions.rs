@@ -2,18 +2,23 @@
 
 use uuid::Uuid;
 
+use crate::domain::error::DomainError;
 use crate::domain::models::{Item, List, ListKind};
 use crate::domain::recurrence::Due;
 use crate::domain::settings::{NotificationSettingsUpdate, ProfileUpdate, parse_hhmm};
-use crate::storage::repositories::{items, lists, members, users};
+use crate::domain::shopping::{MAX_SHOPPING_CATEGORIES, MAX_SHOPPING_NAME, MAX_SHOPPING_STORES};
+use crate::storage::repositories::{items, lists, members, shopping, users};
 use crate::telegram::ru;
 use crate::telegram::views::{self};
 
 use super::state::{apply_text, today};
 use super::{clear, load, start_onboarding};
-use crate::telegram::bot::model::{Form, FormAct, ItemDraft, Screen, Step, TimeField};
+use crate::telegram::bot::model::{
+    Form, FormAct, ItemDraft, Screen, ShoppingTextTarget, Step, TimeField,
+};
 use crate::telegram::bot::onboarding;
 use crate::telegram::bot::settings::{self, ReleaseTrigger};
+use crate::telegram::bot::shopping_manage;
 use crate::telegram::bot::{Ctx, Fail};
 
 use super::editor;
@@ -44,6 +49,79 @@ pub async fn on_text(ctx: &mut Ctx<'_>, form: Form, text: &str) -> Result<(), Fa
         Form::Time { field } => set_time(ctx, field, text).await,
         Form::DraftTime { draft_id, index } => draft_time(ctx, draft_id, index, text).await,
         Form::DraftDue { draft_id, index } => draft_due(ctx, draft_id, index, text).await,
+        Form::ShoppingText { target, back } => shopping_text(ctx, target, back, text).await,
+    }
+}
+
+async fn shopping_text(
+    ctx: &mut Ctx<'_>,
+    target: ShoppingTextTarget,
+    back: Screen,
+    text: &str,
+) -> Result<(), Fail> {
+    let household_id = ctx.household()?.id;
+    let is_category = matches!(
+        target,
+        ShoppingTextTarget::NewCategory | ShoppingTextTarget::RenameCategory(_)
+    );
+    let result = match target {
+        ShoppingTextTarget::NewCategory => {
+            shopping::create_category(&mut *ctx.conn, household_id, text, ctx.now)
+                .await
+                .map(|_| "Отдел создан.")
+        }
+        ShoppingTextTarget::RenameCategory(category_id) => {
+            shopping::rename_category(&mut *ctx.conn, household_id, category_id, text, ctx.now)
+                .await
+                .map(|_| "Отдел переименован.")
+        }
+        ShoppingTextTarget::NewStore => {
+            shopping::create_store(&mut *ctx.conn, household_id, text, ctx.now)
+                .await
+                .map(|_| "Магазин создан.")
+        }
+        ShoppingTextTarget::RenameStore(store_id) => {
+            shopping::rename_store(&mut *ctx.conn, household_id, store_id, text, ctx.now)
+                .await
+                .map(|_| "Магазин переименован.")
+        }
+    };
+
+    match result {
+        Ok(banner) => {
+            clear(ctx).await?;
+            ctx.banner(banner);
+            shopping_manage::present_safe(ctx, back).await
+        }
+        Err(DomainError::Validation(_)) => {
+            ctx.banner(format!("Название — от 1 до {MAX_SHOPPING_NAME} символов."));
+            ctx.present(Screen::Form).await
+        }
+        Err(DomainError::Conflict { message, .. }) => {
+            let banner = if message.contains("more than") {
+                if is_category {
+                    format!("Нельзя создать больше {MAX_SHOPPING_CATEGORIES} отделов.")
+                } else {
+                    format!("Нельзя создать больше {MAX_SHOPPING_STORES} магазинов.")
+                }
+            } else if is_category {
+                "Отдел с таким названием уже есть.".to_owned()
+            } else {
+                "Магазин с таким названием уже есть.".to_owned()
+            };
+            ctx.banner(banner);
+            ctx.present(Screen::Form).await
+        }
+        Err(DomainError::NotFound) => {
+            clear(ctx).await?;
+            ctx.banner(if is_category {
+                "Отдел уже удалён."
+            } else {
+                "Магазин уже удалён."
+            });
+            shopping_manage::present_safe(ctx, back).await
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -350,6 +428,10 @@ pub async fn on_action(ctx: &mut Ctx<'_>, act: FormAct) -> Result<(), Fail> {
             clear(ctx).await?;
             let safe_back = crate::telegram::bot::bulk::resolve_safe_back(ctx, &state.back).await?;
             ctx.present(safe_back).await
+        }
+        Form::ShoppingText { back, .. } => {
+            clear(ctx).await?;
+            shopping_manage::present_safe(ctx, back).await
         }
         Form::Onboarding { .. }
         | Form::Search

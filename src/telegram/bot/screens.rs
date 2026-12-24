@@ -84,6 +84,16 @@ pub async fn build(ctx: &mut Ctx<'_>, screen: &Screen) -> Result<Ui, Fail> {
         | Screen::ConfirmRevokeToken { .. }
         | Screen::ConfirmLeave
         | Screen::InviteCreated { .. } => settings::view(ctx, screen).await,
+        Screen::ShoppingMode { .. }
+        | Screen::ShoppingManage { .. }
+        | Screen::ShoppingCategories { .. }
+        | Screen::ShoppingCategory { .. }
+        | Screen::ConfirmDeleteCategory { .. }
+        | Screen::ShoppingStores { .. }
+        | Screen::ShoppingStore { .. }
+        | Screen::ShoppingStoreOrder { .. }
+        | Screen::ConfirmDeleteStore { .. }
+        | Screen::ItemCategory { .. } => super::shopping_manage::render(ctx, screen).await,
     }?;
     // Маршрут нужен только экранам, у которых есть подсказка ввода: так
     // построение остальных экранов не делает лишних запросов.

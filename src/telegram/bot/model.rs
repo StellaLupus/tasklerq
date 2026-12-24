@@ -24,6 +24,7 @@ use crate::domain::recurrence::resolve_local;
 use crate::domain::search::{
     AssigneeFilter, BuiltInPreset, DuePreset, FilterSpec, SavedViewScope, SearchSort, StatusQuery,
 };
+use crate::domain::shopping::ShoppingSortMode;
 use crate::domain::validation::MAX_INPUT_QUANTITY;
 use crate::telegram::rich::{Button, View, button};
 use crate::telegram::ru;
@@ -33,6 +34,9 @@ pub type Ui = View<Action>;
 
 /// Размер страницы списков и результатов.
 pub const PAGE_SIZE: usize = 8;
+
+/// Размер страницы списка покупок.
+pub const SHOPPING_PAGE_SIZE: usize = 16;
 
 /// Информационный экран первого контакта без формы онбординга.
 ///
@@ -328,6 +332,86 @@ pub enum Screen {
         /// Страница.
         page: u32,
     },
+    /// Выбор режима сортировки списка покупок.
+    ShoppingMode {
+        /// Список покупок.
+        list_id: Uuid,
+        /// Список открыт с экрана «Все списки».
+        #[serde(default)]
+        from_lists: bool,
+    },
+    /// Управление отделами и магазинами покупок.
+    ShoppingManage {
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Список отделов покупок household.
+    ShoppingCategories {
+        /// Страница с нуля.
+        #[serde(default)]
+        page: u32,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Карточка отдела покупок.
+    ShoppingCategory {
+        /// Идентификатор отдела.
+        category_id: Uuid,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Подтверждение удаления отдела покупок.
+    ConfirmDeleteCategory {
+        /// Идентификатор отдела.
+        category_id: Uuid,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Список магазинов household.
+    ShoppingStores {
+        /// Страница с нуля.
+        #[serde(default)]
+        page: u32,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Карточка магазина.
+    ShoppingStore {
+        /// Идентификатор магазина.
+        store_id: Uuid,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Настройка порядка отделов магазина.
+    ShoppingStoreOrder {
+        /// Идентификатор магазина.
+        store_id: Uuid,
+        /// Выбранный отдел для сдвига.
+        #[serde(default)]
+        selected_category_id: Option<Uuid>,
+        /// Страница с нуля.
+        #[serde(default)]
+        page: u32,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Подтверждение удаления магазина.
+    ConfirmDeleteStore {
+        /// Идентификатор магазина.
+        store_id: Uuid,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
+    /// Быстрый выбор отдела покупки с карточки.
+    ItemCategory {
+        /// Идентификатор элемента.
+        item_id: Uuid,
+        /// Страница с нуля.
+        #[serde(default)]
+        page: u32,
+        /// Куда ведёт «Назад».
+        back: Box<Screen>,
+    },
     /// Текущий шаг формы из `conversation_states`.
     Form,
     /// Текст принят и ждёт разбора в фоне.
@@ -383,8 +467,20 @@ impl Screen {
             }
             | Self::Cleared {
                 from_lists: true, ..
+            }
+            | Self::ShoppingMode {
+                from_lists: true, ..
             } => 4,
-            Self::ConfirmClear { .. } | Self::Cleared { .. } => 3,
+            Self::ConfirmClear { .. } | Self::Cleared { .. } | Self::ShoppingMode { .. } => 3,
+            Self::ShoppingManage { back }
+            | Self::ShoppingCategories { back, .. }
+            | Self::ShoppingCategory { back, .. }
+            | Self::ConfirmDeleteCategory { back, .. }
+            | Self::ShoppingStores { back, .. }
+            | Self::ShoppingStore { back, .. }
+            | Self::ShoppingStoreOrder { back, .. }
+            | Self::ConfirmDeleteStore { back, .. }
+            | Self::ItemCategory { back, .. } => back.depth() + 1,
             Self::Profile
             | Self::Danger
             | Self::Notifications
@@ -443,6 +539,16 @@ impl Screen {
             Self::Member { .. } => "Участник",
             Self::Invites => "Приглашения",
             Self::Journal { .. } => "Журнал",
+            Self::ShoppingMode { .. } => "Сортировка",
+            Self::ShoppingManage { .. } => "Магазины и отделы",
+            Self::ShoppingCategories { .. } => "Отделы",
+            Self::ShoppingCategory { .. } => "Отдел",
+            Self::ConfirmDeleteCategory { .. } => "Удаление",
+            Self::ShoppingStores { .. } => "Магазины",
+            Self::ShoppingStore { .. } => "Магазин",
+            Self::ShoppingStoreOrder { .. } => "Порядок отделов",
+            Self::ConfirmDeleteStore { .. } => "Удаление",
+            Self::ItemCategory { .. } => "Отдел",
             Self::Form => "Форма",
             Self::Processing { .. } => "Разбираю сообщение…",
             Self::Draft { .. } => "Черновик",
@@ -492,8 +598,26 @@ impl Screen {
             }
             | Self::Cleared {
                 from_lists: true, ..
+            }
+            | Self::ShoppingMode {
+                from_lists: true, ..
             } => vec!["Все списки", "Список"],
-            Self::ConfirmClear { .. } | Self::Cleared { .. } => vec!["Список"],
+            Self::ConfirmClear { .. } | Self::Cleared { .. } | Self::ShoppingMode { .. } => {
+                vec!["Список"]
+            }
+            Self::ShoppingManage { back }
+            | Self::ShoppingCategories { back, .. }
+            | Self::ShoppingCategory { back, .. }
+            | Self::ConfirmDeleteCategory { back, .. }
+            | Self::ShoppingStores { back, .. }
+            | Self::ShoppingStore { back, .. }
+            | Self::ShoppingStoreOrder { back, .. }
+            | Self::ConfirmDeleteStore { back, .. }
+            | Self::ItemCategory { back, .. } => {
+                let mut parents = back.parents();
+                parents.push(back.crumb());
+                parents
+            }
             Self::Notifications
             | Self::Family
             | Self::Integrations { .. }
@@ -627,6 +751,8 @@ pub enum Step {
     Quantity,
     /// Единица измерения.
     Unit,
+    /// Отдел покупки.
+    Category,
     /// Заметка.
     Notes,
 }
@@ -681,6 +807,8 @@ pub enum EditorField {
     Quantity,
     /// Единица измерения.
     Unit,
+    /// Отдел покупки.
+    Category,
 }
 
 impl EditorField {
@@ -701,6 +829,7 @@ impl EditorField {
             Step::List => Some(Self::List),
             Step::Quantity => Some(Self::Quantity),
             Step::Unit => Some(Self::Unit),
+            Step::Category => Some(Self::Category),
         }
     }
 
@@ -719,6 +848,7 @@ impl EditorField {
             Self::List => Step::List,
             Self::Quantity => Step::Quantity,
             Self::Unit => Step::Unit,
+            Self::Category => Step::Category,
         }
     }
 }
@@ -756,6 +886,9 @@ pub struct ItemSnapshot {
     pub quantity: Option<f64>,
     /// Единица измерения.
     pub unit: Option<String>,
+    /// Отдел покупки.
+    #[serde(default)]
+    pub category_id: Option<Uuid>,
 }
 
 impl ItemSnapshot {
@@ -783,6 +916,7 @@ impl ItemSnapshot {
             recurrence: item.recurrence.clone(),
             quantity: item.quantity,
             unit: item.unit.clone(),
+            category_id: item.category_id,
         }
     }
 }
@@ -1589,6 +1723,97 @@ pub enum Action {
         /// Черновик.
         draft_id: Uuid,
     },
+    /// Выбрать личный режим сортировки списка покупок.
+    ShoppingSetMode {
+        /// Список покупок.
+        list_id: Uuid,
+        /// Список открыт с экрана «Все списки».
+        #[serde(default)]
+        from_lists: bool,
+        /// Режим сортировки.
+        mode: ShoppingSortMode,
+    },
+    /// Открыть форму ввода названия отдела или магазина.
+    ShoppingTextStart {
+        /// Цель формы.
+        target: ShoppingTextTarget,
+        /// Экран возврата.
+        back: Screen,
+    },
+    /// Сдвинуть отдел покупок вверх или вниз в общем порядке household.
+    ShoppingCategoryMove {
+        /// Идентификатор отдела.
+        category_id: Uuid,
+        /// `true` — выше, `false` — ниже.
+        up: bool,
+        /// Экран возврата карточки отдела.
+        back: Screen,
+    },
+    /// Удалить отдел покупок после подтверждения.
+    ShoppingCategoryDelete {
+        /// Идентификатор отдела.
+        category_id: Uuid,
+        /// Экран возврата.
+        back: Screen,
+    },
+    /// Удалить магазин после подтверждения.
+    ShoppingStoreDelete {
+        /// Идентификатор магазина.
+        store_id: Uuid,
+        /// Экран возврата.
+        back: Screen,
+    },
+    /// Выбрать отдел на экране порядка отделов магазина.
+    ShoppingStoreOrderSelect {
+        /// Идентификатор магазина.
+        store_id: Uuid,
+        /// Идентификатор выбранного отдела.
+        category_id: Uuid,
+        /// Текущая страница с нуля.
+        #[serde(default)]
+        page: u32,
+        /// Экран возврата.
+        back: Screen,
+    },
+    /// Сдвинуть выбранный отдел вверх или вниз в порядке отделов магазина.
+    ShoppingStoreOrderMove {
+        /// Идентификатор магазина.
+        store_id: Uuid,
+        /// Идентификатор сдвигаемого отдела.
+        category_id: Uuid,
+        /// `true` — выше, `false` — ниже.
+        up: bool,
+        /// Текущая страница с нуля.
+        #[serde(default)]
+        page: u32,
+        /// Экран возврата.
+        back: Screen,
+    },
+    /// Быстро задать или снять отдел покупки с карточки.
+    ItemSetCategory {
+        /// Идентификатор элемента.
+        item_id: Uuid,
+        /// Версия, которую видел пользователь.
+        version: i32,
+        /// Идентификатор отдела (`None` — «Без категории»).
+        category_id: Option<Uuid>,
+        /// Экран возврата (`Screen::Item`).
+        back: Screen,
+    },
+}
+
+/// Цель формы ввода названия отдела или магазина.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target", content = "id", rename_all = "snake_case")]
+pub enum ShoppingTextTarget {
+    /// Создание нового отдела.
+    NewCategory,
+    /// Переименование существующего отдела.
+    RenameCategory(Uuid),
+    /// Создание нового магазина.
+    NewStore,
+    /// Переименование существующего магазина.
+    RenameStore(Uuid),
 }
 
 /// Настройка, которую можно переключить.
@@ -1654,7 +1879,8 @@ impl Action {
             | Self::NoticeComplete { version, .. }
             | Self::DigestToggle { version, .. }
             | Self::BatchComplete { version, .. }
-            | Self::DuplicateIncrease { version, .. } => Some(*version),
+            | Self::DuplicateIncrease { version, .. }
+            | Self::ItemSetCategory { version, .. } => Some(*version),
             Self::Snooze { version, .. } | Self::BatchSnooze { version, .. } => *version,
             Self::Form {
                 act: FormAct::Increase { version, .. },
@@ -1717,6 +1943,9 @@ pub struct ItemDraft {
     /// Время конца события; без даты относится ко дню начала.
     #[serde(default)]
     pub end_time: Option<NaiveTime>,
+    /// Отдел покупки (`Missing` — автокатегоризация, `Null` — без категории).
+    #[serde(default, skip_serializing_if = "Field::is_missing")]
+    pub category_id: Field<Uuid>,
 }
 
 impl ItemDraft {
@@ -1755,6 +1984,7 @@ impl ItemDraft {
             unit: snapshot.unit.clone(),
             end_date,
             end_time,
+            category_id: snapshot.category_id.map_or(Field::Null, Field::Value),
         }
     }
 
@@ -1833,7 +2063,11 @@ impl ItemDraft {
             tags: self.tags.clone(),
             subtasks: self.subtask_inputs(),
             recurrence: self.recurrence_input(timezone),
-            category_id: crate::domain::models::Field::Missing,
+            category_id: if kind == ListKind::Shopping {
+                self.category_id.clone()
+            } else {
+                Field::Missing
+            },
         })
     }
 
@@ -1892,6 +2126,7 @@ impl ItemDraft {
             }
             Step::Quantity => patch.quantity = self.quantity.map_or(Field::Null, Field::Value),
             Step::Unit => patch.unit = self.unit.clone().map_or(Field::Null, Field::Value),
+            Step::Category => patch.category_id = self.category_id.clone(),
             Step::Notes => patch.notes = self.notes.clone().map_or(Field::Null, Field::Value),
             Step::List => {}
         }
@@ -1987,6 +2222,13 @@ pub enum Form {
         draft_id: Uuid,
         /// Номер элемента с нуля.
         index: usize,
+    },
+    /// Ввод названия отдела или магазина покупок.
+    ShoppingText {
+        /// Что создаём или переименовываем.
+        target: ShoppingTextTarget,
+        /// Куда вернуться после сохранения или отмены.
+        back: Screen,
     },
 }
 
@@ -2305,6 +2547,9 @@ pub struct Editor {
     /// Такая же позиция, найденная при сохранении покупки.
     #[serde(default)]
     pub duplicate: Option<Duplicate>,
+    /// Страница списка отделов на шаге `Step::Category`.
+    #[serde(default)]
+    pub category_page: u32,
 }
 
 impl Form {
@@ -2324,6 +2569,7 @@ impl Form {
             Self::Time { .. } => "time",
             Self::DraftTime { .. } => "draft_time",
             Self::DraftDue { .. } => "draft_due",
+            Self::ShoppingText { .. } => "shopping_text",
         }
     }
 }
@@ -3205,5 +3451,265 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&undo).expect("serialize BulkUndo"))
                 .expect("deserialize BulkUndo");
         assert_eq!(undo_rt, undo);
+    }
+
+    #[test]
+    fn shopping_item_draft_category_id_json_roundtrip_and_legacy_snapshot() {
+        assert_eq!(SHOPPING_PAGE_SIZE, 16);
+        assert!(!Step::Category.expects_text());
+        assert_eq!(
+            EditorField::from_step(Step::Category),
+            Some(EditorField::Category)
+        );
+        assert_eq!(EditorField::Category.step(), Step::Category);
+
+        // Missing is omitted in JSON and deserializes back as Missing.
+        let draft_missing = ItemDraft::default();
+        assert_eq!(draft_missing.category_id, Field::Missing);
+        let encoded_missing = serde_json::to_value(&draft_missing).expect("serialize missing");
+        assert!(encoded_missing.get("category_id").is_none());
+        let decoded_missing: ItemDraft =
+            serde_json::from_value(encoded_missing).expect("deserialize missing");
+        assert_eq!(decoded_missing.category_id, Field::Missing);
+
+        // Null serializes as null and deserializes back as Null.
+        let draft_null = ItemDraft {
+            category_id: Field::Null,
+            ..ItemDraft::default()
+        };
+        let encoded_null = serde_json::to_value(&draft_null).expect("serialize null");
+        assert_eq!(encoded_null.get("category_id"), Some(&json!(null)));
+        let decoded_null: ItemDraft =
+            serde_json::from_value(encoded_null).expect("deserialize null");
+        assert_eq!(decoded_null.category_id, Field::Null);
+
+        // Value(uuid) serializes as "<uuid>" and deserializes back as Value(uuid).
+        let cat_id = Uuid::now_v7();
+        let draft_val = ItemDraft {
+            category_id: Field::Value(cat_id),
+            ..ItemDraft::default()
+        };
+        let encoded_val = serde_json::to_value(&draft_val).expect("serialize value");
+        assert_eq!(encoded_val.get("category_id"), Some(&json!(cat_id)));
+        let decoded_val: ItemDraft = serde_json::from_value(encoded_val).expect("deserialize val");
+        assert_eq!(decoded_val.category_id, Field::Value(cat_id));
+
+        // to_new_item passes category_id only for ListKind::Shopping.
+        let list_id = Uuid::now_v7();
+        let tz = chrono_tz::Europe::Moscow;
+        let shopping_new = draft_val
+            .to_new_item(list_id, tz, ListKind::Shopping)
+            .expect("shopping new item");
+        assert_eq!(shopping_new.category_id, Field::Value(cat_id));
+        for other_kind in [ListKind::Checklist, ListKind::Tasks, ListKind::Events] {
+            let other_new = draft_val
+                .to_new_item(list_id, tz, other_kind)
+                .expect("other new item");
+            assert_eq!(other_new.category_id, Field::Missing, "{other_kind:?}");
+        }
+
+        // Legacy ItemSnapshot without category_id deserializes cleanly with None,
+        // and from_snapshot maps None -> Field::Null, Some(id) -> Field::Value(id).
+        let legacy_snap: ItemSnapshot = serde_json::from_value(json!({
+            "list_id": list_id,
+            "title": "Молоко",
+            "notes": null,
+            "due_at": null,
+            "due_date": null,
+            "priority": "normal",
+            "assignee": null,
+            "tags": [],
+            "subtasks": [],
+            "recurrence": null,
+            "quantity": 1.0,
+            "unit": "л"
+        }))
+        .expect("legacy snapshot");
+        assert_eq!(legacy_snap.category_id, None);
+        assert_eq!(
+            ItemDraft::from_snapshot(&legacy_snap, tz).category_id,
+            Field::Null
+        );
+
+        let mut snap_with_cat = legacy_snap;
+        snap_with_cat.category_id = Some(cat_id);
+        assert_eq!(
+            ItemDraft::from_snapshot(&snap_with_cat, tz).category_id,
+            Field::Value(cat_id)
+        );
+    }
+
+    #[test]
+    fn shopping_screens_depth_parents_and_trails() {
+        let list_id = Uuid::now_v7();
+        let cat_id = Uuid::now_v7();
+        let store_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+
+        // Entry from Settings
+        let manage_settings = Screen::ShoppingManage {
+            back: Box::new(Screen::Settings),
+        };
+        assert_eq!(manage_settings.depth(), 3);
+        assert_eq!(manage_settings.parents(), vec!["Настройки"]);
+        assert_eq!(
+            manage_settings.trail("Магазины и отделы", None),
+            "Настройки › Магазины и отделы"
+        );
+
+        let cats_settings = Screen::ShoppingCategories {
+            page: 0,
+            back: Box::new(manage_settings.clone()),
+        };
+        assert_eq!(cats_settings.depth(), 4);
+        assert_eq!(
+            cats_settings.parents(),
+            vec!["Настройки", "Магазины и отделы"]
+        );
+
+        let cat_settings = Screen::ShoppingCategory {
+            category_id: cat_id,
+            back: Box::new(cats_settings.clone()),
+        };
+        assert_eq!(cat_settings.depth(), 5);
+        assert_eq!(
+            cat_settings.parents(),
+            vec!["Настройки", "Магазины и отделы", "Отделы"]
+        );
+
+        // Entry from List (from_lists: true) -> ShoppingMode -> ShoppingManage -> ShoppingStores -> ShoppingStore -> ShoppingStoreOrder
+        let mode_from_lists = Screen::ShoppingMode {
+            list_id,
+            from_lists: true,
+        };
+        assert_eq!(mode_from_lists.depth(), 4);
+        assert_eq!(mode_from_lists.parents(), vec!["Все списки", "Список"]);
+        assert_eq!(
+            mode_from_lists.trail("Сортировка", Some("Покупки")),
+            "Все списки › Покупки › Сортировка"
+        );
+
+        let mode_from_menu = Screen::ShoppingMode {
+            list_id,
+            from_lists: false,
+        };
+        assert_eq!(mode_from_menu.depth(), 3);
+        assert_eq!(mode_from_menu.parents(), vec!["Список"]);
+
+        let manage_from_mode = Screen::ShoppingManage {
+            back: Box::new(mode_from_lists.clone()),
+        };
+        assert_eq!(manage_from_mode.depth(), 5);
+        assert_eq!(
+            manage_from_mode.parents(),
+            vec!["Все списки", "Список", "Сортировка"]
+        );
+
+        let stores = Screen::ShoppingStores {
+            page: 0,
+            back: Box::new(manage_settings),
+        };
+        let store = Screen::ShoppingStore {
+            store_id,
+            back: Box::new(stores),
+        };
+        let store_order = Screen::ShoppingStoreOrder {
+            store_id,
+            selected_category_id: Some(cat_id),
+            page: 0,
+            back: Box::new(store.clone()),
+        };
+        assert_eq!(store_order.depth(), 6);
+        assert_eq!(store_order.depth(), store_order.parents().len() + 2);
+
+        // ItemCategory from card
+        let list = Screen::List {
+            list_id,
+            page: 0,
+            edit: true,
+            from_lists: false,
+        };
+        let card = Screen::Item {
+            item_id,
+            back: Box::new(list),
+            completion_id: None,
+        };
+        let item_cat = Screen::ItemCategory {
+            item_id,
+            page: 0,
+            back: Box::new(card),
+        };
+        assert_eq!(item_cat.depth(), 4);
+        assert_eq!(item_cat.parents(), vec!["Список", "Карточка"]);
+        assert_eq!(
+            item_cat.trail_with_names("Отдел", Some("Покупки"), Some("Молоко"), None),
+            "Покупки › Молоко › Отдел"
+        );
+    }
+
+    #[test]
+    fn shopping_form_and_actions_round_trip_through_json() {
+        let list_id = Uuid::now_v7();
+        let cat_id = Uuid::now_v7();
+        let store_id = Uuid::now_v7();
+        let item_id = Uuid::now_v7();
+
+        let form = Form::ShoppingText {
+            target: ShoppingTextTarget::RenameCategory(cat_id),
+            back: Screen::Settings,
+        };
+        assert_eq!(form.kind_name(), "shopping_text");
+        let rt: Form =
+            serde_json::from_value(serde_json::to_value(&form).expect("ser")).expect("de");
+        assert_eq!(rt, form);
+
+        let actions = [
+            Action::ShoppingSetMode {
+                list_id,
+                from_lists: true,
+                mode: crate::domain::shopping::ShoppingSortMode::Store(store_id),
+            },
+            Action::ShoppingTextStart {
+                target: ShoppingTextTarget::NewStore,
+                back: Screen::Settings,
+            },
+            Action::ShoppingCategoryMove {
+                category_id: cat_id,
+                up: true,
+                back: Screen::Settings,
+            },
+            Action::ShoppingCategoryDelete {
+                category_id: cat_id,
+                back: Screen::Settings,
+            },
+            Action::ShoppingStoreDelete {
+                store_id,
+                back: Screen::Settings,
+            },
+            Action::ShoppingStoreOrderSelect {
+                store_id,
+                category_id: cat_id,
+                page: 1,
+                back: Screen::Settings,
+            },
+            Action::ShoppingStoreOrderMove {
+                store_id,
+                category_id: cat_id,
+                up: false,
+                page: 1,
+                back: Screen::Settings,
+            },
+            Action::ItemSetCategory {
+                item_id,
+                version: 3,
+                category_id: Some(cat_id),
+                back: Screen::Menu,
+            },
+        ];
+        for action in actions {
+            let rt: Action =
+                serde_json::from_value(serde_json::to_value(&action).expect("ser")).expect("de");
+            assert_eq!(rt, action);
+        }
     }
 }

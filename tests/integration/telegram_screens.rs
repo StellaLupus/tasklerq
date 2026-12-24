@@ -7290,3 +7290,309 @@ async fn mine_screen_excludes_archived_deleted_lists_and_foreign_or_non_task_ite
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_manage_settings_forms_and_text_routing() {
+    let db = db().await;
+    let mut owner = onboarded_named(&db.pool, "Alice").await;
+    let mut member = invite(&mut owner, &db.pool, "Bob").await;
+
+    // Владелец видит «🛒 Магазины и отделы» в настройках.
+    owner.press("Настройки").await;
+    owner.assert_has_button("🛒 Магазины и отделы");
+
+    // Участник (member) тоже видит «🛒 Магазины и отделы» в настройках.
+    member.press("Настройки").await;
+    member.assert_has_button("🛒 Магазины и отделы");
+
+    // Переходим в управление отделами и магазинами от имени участника.
+    member.press("🛒 Магазины и отделы").await;
+    member.assert_screen_contains("Настройки › Магазины и отделы");
+    member.assert_has_button("🗂 Отделы (11)");
+    member.assert_has_button("🏪 Магазины (0)");
+
+    // Создание нового отдела через Form::ShoppingText и проверка дубликата без 25P02.
+    member.press("Отделы").await;
+    member.assert_screen_contains("Отделы · 11");
+    member.press("➕ Новый отдел").await;
+    member.assert_screen_contains("Напишите название отдела");
+
+    // Дубликат имени оставляет форму активной с inline-баннером.
+    member.text("Аптека").await;
+    member.assert_screen_contains("Отдел с таким названием уже есть.");
+    member.assert_screen_contains("Напишите название отдела");
+
+    // Валидное имя создаёт отдел и возвращает в список отделов.
+    member.text("Зоотовары").await;
+    member.assert_screen_contains("Отдел создан.");
+    member.assert_screen_contains("Отделы · 12");
+
+    // Находим и открываем «Зоотовары» на 2-й странице, сдвигаем вверх и удаляем.
+    member.press("→").await;
+    member.press("Зоотовары").await;
+    member.assert_screen_contains("Позиция: 12 из 12");
+    member.press("⬆️ Выше").await;
+    member.assert_screen_contains("Позиция: 11 из 12");
+    member.press("🗑 Удалить").await;
+    member.assert_screen_contains("Без категории");
+    member.press("🗑 Да, удалить").await;
+    member.assert_screen_contains("Отдел удалён.");
+    member.assert_screen_contains("Отделы · 11");
+
+    // Создаём магазин, открываем «Порядок отделов», проверяем блокировку текста и сдвиг.
+    member.press("Назад").await;
+    member.press("Магазины").await;
+    member.press("➕ Новый магазин").await;
+    member.assert_screen_contains("Напишите название магазина");
+    member.text("Пятёрочка").await;
+    member.assert_screen_contains("Магазин создан.");
+    member.assert_screen_contains("Магазины · 1");
+
+    member.press("Пятёрочка").await;
+    member.press("📋 Порядок отделов").await;
+    member.assert_screen_contains("Порядок отделов");
+
+    // Свободный текст на ShoppingStoreOrder блокируется баннером, экран остаётся тем же.
+    member.text("купить молоко").await;
+    member.assert_screen_contains("Сначала завершите или отмените настройку");
+    member.assert_screen_contains("Порядок отделов");
+
+    // Выбираем 2-й отдел «Молочное и яйца» и двигаем вверх.
+    member.press("2. Молочное и яйца").await;
+    member.assert_has_button("⬆️ Выше");
+    member.assert_has_button("⬇️ Ниже");
+    member.press("⬆️ Выше").await;
+    member.assert_screen_contains("● 1. Молочное и яйца");
+
+    // Удаляем магазин.
+    member.press("Назад").await;
+    member.press("🗑 Удалить").await;
+    member.press("🗑 Да, удалить").await;
+    member.assert_screen_contains("Магазин удалён.");
+    member.assert_screen_contains("Магазины · 0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_manage_edge_cases_version_paging_and_safe_back() {
+    use tasklerq::domain::shopping::{ShoppingSortMode, ShoppingUserSettings};
+    use tasklerq::storage::repositories::{shopping, users};
+
+    let db = db().await;
+    let mut owner = onboarded_named(&db.pool, "Alice").await;
+    let household = household_for(&db.pool, owner.chat).await;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+
+    // 1. Form::ShoppingText: ошибка длины (>64), отмена, переименование и NotFound.
+    owner.press("Настройки").await;
+    owner.press("🛒 Магазины и отделы").await;
+    owner.press("Отделы").await;
+    owner.press("➕ Новый отдел").await;
+    owner.text(&"а".repeat(65)).await;
+    owner.assert_screen_contains("Название — от 1 до 64 символов.");
+    owner.press("Отмена").await;
+    owner.assert_screen_contains("Отделы · 11");
+
+    // Переименовываем первый отдел, затем удаляем его в БД во время открытой формы переименования.
+    owner.press("Овощи и фрукты").await;
+    owner.press("✏️ Переименовать").await;
+    owner.text("Свежие овощи").await;
+    owner.assert_screen_contains("Отдел переименован.");
+    owner.assert_screen_contains("Свежие овощи");
+
+    owner.press("✏️ Переименовать").await;
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let cats = shopping::list_categories(&mut conn, household.household_id)
+            .await
+            .expect("list categories");
+        let first_id = cats[0].id;
+        shopping::delete_category(
+            &mut conn,
+            household.household_id,
+            first_id,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("delete category");
+    }
+    owner.text("Несуществующий").await;
+    owner.assert_screen_contains("Отдел уже удалён.");
+    owner.assert_screen_contains("Отделы · 10");
+
+    // 2. Сдвиг через границу страницы (8 <-> 9) в ShoppingStoreOrder.
+    owner.press("Назад").await;
+    owner.press("Магазины").await;
+    owner.press("➕ Новый магазин").await;
+    owner.text("Ашан").await;
+    owner.press("Ашан").await;
+    owner.press("📋 Порядок отделов").await;
+    owner.press("8. ").await;
+    owner.press("⬇️ Ниже").await;
+    owner.assert_screen_contains("● 9. ");
+    owner.assert_screen_contains("Страница 2 из 2");
+    owner.press("⬆️ Выше").await;
+    owner.assert_screen_contains("● 8. ");
+    owner.assert_screen_contains("Страница 1 из 2");
+
+    // 3. set_mode: валидный выбор и конкурентно удалённый магазин.
+    let (store_id, cat_id) = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let stores = shopping::list_stores(&mut conn, household.household_id)
+            .await
+            .expect("stores");
+        let cats = shopping::list_categories(&mut conn, household.household_id)
+            .await
+            .expect("cats");
+        (stores[0].id, cats[0].id)
+    };
+    let (msg_id, _) = owner.active();
+    let set_default = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ShoppingSetMode {
+            list_id: household.shopping_list_id,
+            from_lists: false,
+            mode: ShoppingSortMode::Default,
+        },
+    )
+    .await;
+    owner.press_data(&set_default, msg_id).await;
+    owner.assert_screen_contains("Покупки");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let u = users::get(&mut conn, household.household_id, household.owner_id)
+            .await
+            .expect("user");
+        assert_eq!(
+            ShoppingUserSettings::from_user_settings(&u.settings)
+                .mode_for(household.shopping_list_id),
+            ShoppingSortMode::Default
+        );
+    }
+
+    // Удаляем магазин и пробуем выбрать его: режим не должен перезаписаться висячим store_id.
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        shopping::delete_store(&mut conn, household.household_id, store_id)
+            .await
+            .expect("delete store");
+    }
+    let (msg_id, _) = owner.active();
+    let set_deleted_store = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ShoppingSetMode {
+            list_id: household.shopping_list_id,
+            from_lists: false,
+            mode: ShoppingSortMode::Store(store_id),
+        },
+    )
+    .await;
+    owner.press_data(&set_deleted_store, msg_id).await;
+    owner.assert_screen_contains("Магазин уже удалён.");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let u = users::get(&mut conn, household.household_id, household.owner_id)
+            .await
+            .expect("user");
+        assert_eq!(
+            ShoppingUserSettings::from_user_settings(&u.settings)
+                .mode_for(household.shopping_list_id),
+            ShoppingSortMode::Default
+        );
+    }
+
+    // 4. item_set_category: установка, снятие, устаревшая версия и выполненная позиция.
+    let created = create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        new_item(household.shopping_list_id, "Сырники"),
+    )
+    .await;
+    let card_back = Screen::Item {
+        item_id: created.id,
+        back: Box::new(Screen::List {
+            list_id: household.shopping_list_id,
+            page: 0,
+            edit: true,
+            from_lists: false,
+        }),
+        completion_id: None,
+    };
+
+    // Установка отдела с актуальной версией.
+    let (msg_id, _) = owner.active();
+    let set_cat = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ItemSetCategory {
+            item_id: created.id,
+            version: created.version,
+            category_id: Some(cat_id),
+            back: card_back.clone(),
+        },
+    )
+    .await;
+    owner.press_data(&set_cat, msg_id).await;
+    owner.assert_screen_contains("Отдел обновлён.");
+    let updated = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        items::get(&mut conn, household.household_id, created.id)
+            .await
+            .expect("item")
+    };
+    assert_eq!(updated.category_id, Some(cat_id));
+
+    // Устаревшая версия (created.version вместо updated.version) отклоняется без изменения.
+    let (msg_id, _) = owner.active();
+    let stale_clear = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ItemSetCategory {
+            item_id: created.id,
+            version: created.version,
+            category_id: None,
+            back: card_back.clone(),
+        },
+    )
+    .await;
+    owner.press_data(&stale_clear, msg_id).await;
+    owner.assert_screen_contains("Данные уже изменились.");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let after_stale = items::get(&mut conn, household.household_id, created.id)
+            .await
+            .expect("item");
+        assert_eq!(after_stale.category_id, Some(cat_id));
+    }
+
+    // Снятие отдела с актуальной версией.
+    let (msg_id, _) = owner.active();
+    let clear_cat = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ItemSetCategory {
+            item_id: created.id,
+            version: updated.version,
+            category_id: None,
+            back: card_back,
+        },
+    )
+    .await;
+    owner.press_data(&clear_cat, msg_id).await;
+    owner.assert_screen_contains("Категория снята.");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let cleared = items::get(&mut conn, household.household_id, created.id)
+            .await
+            .expect("item");
+        assert_eq!(cleared.category_id, None);
+    }
+}

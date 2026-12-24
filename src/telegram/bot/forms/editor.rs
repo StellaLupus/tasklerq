@@ -385,6 +385,7 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
         | Step::NewTag
         | Step::Weekdays
         | Step::MonthRule
+        | Step::Category
         | Step::Notes => {}
     }
 
@@ -633,6 +634,11 @@ fn value_eq(
         EditorField::List => list_id == snapshot.list_id,
         EditorField::Quantity => draft.quantity == snapshot.quantity,
         EditorField::Unit => draft.unit == snapshot.unit,
+        EditorField::Category => match draft.category_id {
+            crate::domain::models::Field::Missing => true,
+            crate::domain::models::Field::Null => snapshot.category_id.is_none(),
+            crate::domain::models::Field::Value(id) => snapshot.category_id == Some(id),
+        },
     })
 }
 
@@ -688,6 +694,7 @@ fn current_differs(field: EditorField, current: &ItemSnapshot, base: &ItemSnapsh
         EditorField::List => current.list_id != base.list_id,
         EditorField::Quantity => current.quantity != base.quantity,
         EditorField::Unit => current.unit != base.unit,
+        EditorField::Category => current.category_id != base.category_id,
     }
 }
 
@@ -735,6 +742,7 @@ fn adopt(base: &mut ItemSnapshot, seen: &ItemSnapshot, field: EditorField) {
         EditorField::List => base.list_id = seen.list_id,
         EditorField::Quantity => base.quantity = seen.quantity,
         EditorField::Unit => base.unit.clone_from(&seen.unit),
+        EditorField::Category => base.category_id = seen.category_id,
     }
 }
 
@@ -767,6 +775,12 @@ fn restore(
         EditorField::List => *list_id = seen.list_id,
         EditorField::Quantity => draft.quantity = seen.quantity,
         EditorField::Unit => draft.unit.clone_from(&seen.unit),
+        EditorField::Category => {
+            draft.category_id = seen.category_id.map_or(
+                crate::domain::models::Field::Null,
+                crate::domain::models::Field::Value,
+            );
+        }
     }
 }
 
@@ -1421,6 +1435,7 @@ fn field_title(field: EditorField) -> &'static str {
         EditorField::List => "Список",
         EditorField::Quantity => "Количество",
         EditorField::Unit => "Единица",
+        EditorField::Category => "Отдел",
     }
 }
 
@@ -1491,6 +1506,7 @@ async fn field_value(
             draft.unit.as_deref().or(Some("шт")),
         ),
         EditorField::Unit => draft.unit.clone().unwrap_or_else(|| "шт".to_owned()),
+        EditorField::Category => ru::SHOPPING_NO_CATEGORY.to_owned(),
     })
 }
 
@@ -1784,6 +1800,7 @@ mod tests {
             recurrence: None,
             quantity: None,
             unit: None,
+            category_id: None,
         }
     }
 
@@ -1816,6 +1833,7 @@ mod tests {
             conflict: None,
             conflict_seen: None,
             duplicate: None,
+            category_page: 0,
         }
     }
 

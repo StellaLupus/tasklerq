@@ -208,7 +208,8 @@ pub(super) fn apply_text(
         | Step::Tags
         | Step::Recurrence
         | Step::Weekdays
-        | Step::MonthRule => {
+        | Step::MonthRule
+        | Step::Category => {
             return Err("Здесь нужно нажать кнопку.".to_owned());
         }
     }

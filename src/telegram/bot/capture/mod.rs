@@ -877,6 +877,7 @@ async fn open_editor(
         conflict: None,
         conflict_seen: None,
         duplicate: None,
+        category_page: 0,
     };
     forms::open_editor(ctx, editor).await
 }
@@ -1031,6 +1032,7 @@ fn seed(raw: &RawItem, view: &DraftView) -> ItemDraft {
         // событие хранит конец датой, и время, оставшееся от ответа модели,
         // форма не должна принимать за заполненный конец.
         end_time: time.and(raw.end_time.as_deref().and_then(parse_time)),
+        category_id: raw.category_id.clone(),
     }
 }
 
