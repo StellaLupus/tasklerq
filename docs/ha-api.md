@@ -31,6 +31,8 @@
 | `POST` | `/api/v1/items/{id}/complete` | `ha:write` | Завершить. |
 | `POST` | `/api/v1/items/{id}/reopen` | `ha:write` | Открыть завершённую. |
 | `POST` | `/api/v1/items/{id}/undo` | `ha:write` | Отменить последнее действие над позицией. |
+| `POST` | `/api/v1/items/bulk` | `ha:write` | Массовая операция над 1–100 позициями (или `dry_run`). |
+| `POST` | `/api/v1/items/bulk/{id}/undo` | `ha:write` | Частичный откат массовой операции (окно 10 минут). |
 | `GET` | `/api/v1/snapshot` | `ha:read` | Инкрементальный снапшот для координатора. |
 | `GET` | `/api/v1/calendar` | `ha:read` | Вхождения за интервал (включая `mine_for`). |
 | `GET` | `/api/v1/search` | `ha:read` | Поиск и расширенная фильтрация позиций (включая `mine_for`, `due`, `sort`). |
@@ -1010,7 +1012,9 @@ Scope: `ha:write`. Тело необязательно (`OptionalApiJson<ActorRe
 
 Повторная отмена после уже применённой компенсации → `409`. Окно истекло →
 `409` с `details.event_id` и `details.created_at`. Позиция менялась после
-действия → `409`.
+действия → `409`. Если позиция входила в массовую операцию и была откачена
+этим одиночным эндпоинтом, последующий `POST /api/v1/items/bulk/{id}/undo`
+(§10.2) пропустит её в `200 OK` с `skipped[].reason = "already_undone"`.
 
 Ответ `200` — `ItemResponse` (может иметь `deleted_at != null`).
 
@@ -2120,13 +2124,321 @@ GET /api/v1/views/019a1b2c-8e9f-7a0b-9c1d-4d5e6f708192/items?user_id=019a1b2c-4a
 проверяется до `mine`); `422` (невалидный `{id}`/`user_id`/`limit`/`cursor`,
 вид с `assignee = "mine"` без `user_id`); `500`.
 
-## 10. Чего в API нет
+## 10. Массовые операции
+
+Массовые операции позволяют применить одно действие (`reschedule`, `move_list`,
+`assign`, `delete`, `complete`) к 1–100 элементам (`MAX_BULK_ITEMS = 100`) в
+одной транзакции и при необходимости откатить его в течение 10 минут.
+
+Общие правила:
+
+- **Scope:** оба эндпоинта требуют `ha:write`. Scope проверяется в
+  `FromRequestParts` (`WriteAuth`) **до** разбора тела и параметров пути —
+  запрос без `ha:write` возвращает `403` даже на битый JSON или невалидный
+  UUID в пути.
+- **Время и атрибуция:** сервер использует `state.now()`. Необязательные поля
+  `actor_user_id` и `source` резолвятся через `resolve_item_actor` /
+  `integration_actor_for` (роль `owner` для интеграции; неактивный/чужой
+  `actor_user_id` → `422`).
+- **`user_id`:** необязательный UUID участника. Если `user_id` передан в
+  **любой** из трёх целей (`item_ids`, `filter`, `view_id`), он валидируется
+  через `ensure_active_member` (`422` для чужого/удалённого/несуществующего) и
+  задаёт личный часовой пояс (`users.timezone`, fallback `household.timezone`)
+  для относительных пресетов сроков и фильтров, а также доступ к `personal`
+  видам и фильтру `assignee = "mine"`.
+- **Лимит `MAX_BULK_ITEMS = 100`:**
+  - для `item_ids`: `1 <= item_ids.len() <= 100` проверяется **до**
+    дедупликации (после чего массив дедуплицируется и сортируется по
+    возрастанию UUID);
+  - для `filter` и `view_id`: выборка `items::matching_ids` берёт не более 100
+    элементов; если подходит >100 элементов, возвращается `422` до начала
+    изменений.
+- **Режим `dry_run`:** при `dry_run = true` (по умолчанию `false`) выполняются
+  все глобальные и поэлементные проверки без блокировок и без записей в БД;
+  в ответе `bulk_operation_id` всегда `null`.
+- **Запись `bulk_operations`:** при `dry_run = false` и `applied_count > 0`
+  в той же транзакции создаётся строка `bulk_operations` и возвращается
+  `bulk_operation_id`. При `applied_count == 0` строка не создаётся
+  (`bulk_operation_id = null`).
+- **Строгий порядок ошибок в `POST /api/v1/items/bulk`:**
+  1. `403` — отсутствует `ha:write` (до разбора тела).
+  2. `422` — синтаксис JSON, неизвестные поля (`#[serde(deny_unknown_fields)]`
+     на корневом объекте и на `operation`), 0 или ≥2 целей из
+     `item_ids`/`filter`/`view_id`, невалидная `operation` (например, в
+     `reschedule` задано 0 или ≥2 непустых полей из `preset`/`due_at`/`due_date`),
+     неактивный `actor_user_id` / `user_id` / `assignee_user_id`, недоступный
+     или архивный `list_id` в `move_list`, пустой или `>100` массив `item_ids`.
+  3. `404` — `view_id` не найден, принадлежит другому household или это чужой
+     `personal`-вид без совпадающего `user_id` (проверяется **до** проверки
+     `mine` → `422`, чтобы не раскрывать существование чужого личного вида).
+  4. `422` — в `filter` или `view_id` используется `assignee = "mine"` без
+     `user_id`, либо по фильтру/виду найдено >100 элементов.
+
+### 10.1 `POST /api/v1/items/bulk`
+
+Scope: `ha:write`. `Content-Type: application/json` (`ApiJson<BulkRequest>` с
+`#[serde(deny_unknown_fields)]`).
+
+Тело запроса (`BulkRequest`):
+
+| Поле | Тип | Обязательно | Описание |
+| --- | --- | --- | --- |
+| `item_ids` | array[uuid] | ровно одно из 3 | Явный список 1–100 UUID элементов (проверка лимита до дедупликации). |
+| `filter` | object | ровно одно из 3 | Спецификация `FilterSpec` (§9). |
+| `view_id` | uuid | ровно одно из 3 | Идентификатор сохранённого вида (§9). |
+| `operation` | object | да | Тегированный объект действия (`type` + параметры, `deny_unknown_fields`). |
+| `user_id` | uuid | нет | Активный участник household (проверяется для всех 3 целей; задаёт личный часовой пояс, доступ к `personal`-виду и `mine`). |
+| `actor_user_id` | uuid | нет | Участник, от имени которого выполняется действие. |
+| `source` | string | нет | Источник действия (`ItemSource`, влияет на `actor_type`). |
+| `dry_run` | boolean | нет | По умолчанию `false`. При `true` возвращает расчётный план без записи в БД. |
+
+Варианты `operation` (`type`):
+
+| `type` | Параметры | Правила |
+| --- | --- | --- |
+| `reschedule` | Ровно одно непустое поле: `preset` (`"today"` \| `"tomorrow"` \| `"next_week"` \| `"clear"`), `due_at` (RFC 3339) или `due_date` (`YYYY-MM-DD`). Явный `null` трактуется как незаданное поле. | Не-`clear` переносы сохраняют `anchor_date` серии (`KeepSeries`); для `due_at` пресеты сохраняют локальное время суток; `next_week` сдвигает от `max(current, today) + 7 дней`; у `Events` сдвигается `end_at`/`end_date`, но смена `due_at` ↔ `due_date` даёт `incompatible_due_kind`. |
+| `move_list` | `list_id` (uuid) | Целевой список должен быть видимым (не удалён и не в архиве, иначе `422`). Элементы другого `ListKind` пропускаются (`wrong_kind`). |
+| `assign` | `assignee_user_id` (uuid \| `null`; пропуск поля эквивалентен `null`) | При UUID проверяется активный участник (`422`). Открытые задачи/события ставят уведомления `Assignment` с `batched = true`. |
+| `delete` | *(нет полей)* | Мягкое удаление. |
+| `complete` | *(нет полей)* | Завершение задачи/покупки/чек-листа; события пропускаются (`unsupported_for_events`). |
+
+Примеры запросов:
+
+1. Перенос срока по `view_id` с `preset` в режиме `dry_run = true`:
+
+```json
+{
+  "view_id": "019a1b2c-8e9f-7a0b-9c1d-4d5e6f708192",
+  "user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f",
+  "operation": {
+    "type": "reschedule",
+    "preset": "tomorrow"
+  },
+  "dry_run": true
+}
+```
+
+Ответ `200` при `dry_run = true` (`bulk_operation_id` всегда `null`):
+
+```json
+{
+  "bulk_operation_id": null,
+  "applied_count": 2,
+  "applied_ids": [
+    "019a1b2c-1111-7000-8000-000000000001",
+    "019a1b2c-1111-7000-8000-000000000002"
+  ],
+  "skipped": [
+    {
+      "item_id": "019a1b2c-1111-7000-8000-000000000003",
+      "reason": "already_done"
+    }
+  ]
+}
+```
+
+2. Перенос срока с явными `due_at` и `due_date` по `item_ids` (`dry_run = false`):
+
+```json
+{
+  "item_ids": [
+    "019a1b2c-1111-7000-8000-000000000001",
+    "019a1b2c-1111-7000-8000-000000000002"
+  ],
+  "actor_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f",
+  "operation": {
+    "type": "reschedule",
+    "due_at": "2026-12-25T14:00:00+03:00"
+  },
+  "dry_run": false
+}
+```
+
+```json
+{
+  "item_ids": [
+    "019a1b2c-1111-7000-8000-000000000001"
+  ],
+  "operation": {
+    "type": "reschedule",
+    "due_date": "2026-12-25"
+  }
+}
+```
+
+Ответ `200` при `dry_run = false`:
+
+```json
+{
+  "bulk_operation_id": "019a1b2c-9999-7000-8000-000000000001",
+  "applied_count": 1,
+  "applied_ids": [
+    "019a1b2c-1111-7000-8000-000000000001"
+  ],
+  "skipped": [
+    {
+      "item_id": "019a1b2c-1111-7000-8000-000000000002",
+      "reason": "incompatible_due_kind"
+    }
+  ]
+}
+```
+
+3. Перенос в другой список (`move_list`) по `filter`:
+
+```json
+{
+  "filter": {
+    "status": "open",
+    "list_kind": "tasks",
+    "tags": ["дача"]
+  },
+  "user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f",
+  "operation": {
+    "type": "move_list",
+    "list_id": "019a1b2c-2222-7000-8000-000000000001"
+  }
+}
+```
+
+4. Назначение и снятие исполнителя (`assign` с UUID и с `null`):
+
+```json
+{
+  "item_ids": ["019a1b2c-1111-7000-8000-000000000001"],
+  "operation": {
+    "type": "assign",
+    "assignee_user_id": "019a1b2c-4a5b-7c6d-8e9f-0a1b2c3d4e5f"
+  }
+}
+```
+
+```json
+{
+  "item_ids": ["019a1b2c-1111-7000-8000-000000000001"],
+  "operation": {
+    "type": "assign",
+    "assignee_user_id": null
+  }
+}
+```
+
+5. Завершение (`complete`) и мягкое удаление (`delete`):
+
+```json
+{
+  "filter": { "status": "open", "list_kind": "tasks", "due": "today" },
+  "operation": { "type": "complete" }
+}
+```
+
+```json
+{
+  "item_ids": ["019a1b2c-1111-7000-8000-000000000001"],
+  "operation": { "type": "delete" }
+}
+```
+
+Коды `skipped[].reason` при применении:
+
+| `reason` | Значение |
+| --- | --- |
+| `not_found` | Элемент не найден, удалён или находится в удалённом/архивном списке. |
+| `forbidden` | Недостаточно прав на изменение/удаление элемента (например, `member` пытается удалить чужую задачу). |
+| `wrong_kind` | В `move_list` тип списка элемента не совпадает с `ListKind` целевого списка. |
+| `unsupported_for_kind` | Операция (`reschedule`, `assign`) не поддерживается для `shopping` / `checklist`. |
+| `unsupported_for_events` | Операция (`complete` или `reschedule(clear)`) не поддерживается для `events`. |
+| `unsupported_for_recurrence` | `reschedule(clear)` не поддерживается для повторяющихся элементов. |
+| `incompatible_due_kind` | Для события передан несовместимый тип срока (`due_at` вместо `due_date` или наоборот). |
+| `already_done` | Элемент уже выполнен (`complete`, `reschedule`, `assign`). |
+| `unchanged` | Элемент уже находится в целевом состоянии (тот же список, исполнитель или срок). |
+
+Коды ответа: `200`; `401`; `403` (до разбора тела); `404` (`view_id` не найден
+или чужой `personal`-вид — до `mine` `422`); `413`; `415`; `422`; `500`.
+
+### 10.2 `POST /api/v1/items/bulk/{id}/undo`
+
+Scope: `ha:write` (проверяется до валидации UUID в пути). Невалидный UUID `{id}`
+возвращает JSON-конверт `422 validation_error`. Тело необязательно
+(`OptionalApiJson<ActorRequest>`: `actor_user_id`, `source`).
+
+Откатывает массовую операцию в течение `UNDO_WINDOW_MINUTES` (10 минут) по
+правилам `can_undo` (автор операции, `owner` или интеграция). Для каждого
+элемента из `bulk_operations.entries` проверяется, что последнее событие
+`item_events` совпадает с `entry.event_id`, и `after.version == current.version`
+(с узким исключением `members::detach` для уже удалённой строки). Если прежний
+исполнитель был удалён из household, задача восстанавливается с
+`assignee_user_id = null`. Запись `undone_at` проставляется **только при
+`undone_count > 0`** — если все элементы были пропущены (например, исходный
+список временно заархивирован), в пределах 10 минут можно устранить причину и
+повторить запрос.
+
+Ответ `200` (`BulkUndoResponse`):
+
+```json
+{
+  "bulk_operation_id": "019a1b2c-9999-7000-8000-000000000001",
+  "undone_count": 1,
+  "undone_ids": [
+    "019a1b2c-1111-7000-8000-000000000001"
+  ],
+  "skipped": [
+    {
+      "item_id": "019a1b2c-1111-7000-8000-000000000002",
+      "reason": "already_undone"
+    },
+    {
+      "item_id": "019a1b2c-1111-7000-8000-000000000003",
+      "reason": "modified_after"
+    }
+  ]
+}
+```
+
+Коды `skipped[].reason` при отмене (`200 OK`):
+
+| `reason` | Значение |
+| --- | --- |
+| `not_found` | Строка элемента физически отсутствует в БД. |
+| `already_undone` | **Отдельный элемент** уже был откатан ранее одиночным `POST /api/v1/items/{id}/undo` (`latest.undo_of == entry.event_id`). |
+| `modified_after` | Элемент изменялся после массовой операции (новое событие или изменение `version`, в т.ч. при удалении списка / автопродвижении события). |
+| `list_unavailable` | Исходный список элемента удалён или заархивирован. |
+
+**Разведение `already_undone` на уровне операции (`409`) и элемента (`200`):**
+
+- **`409 Conflict` на уровне всей операции:** возвращается, когда вся массовая
+  операция уже была отменена ранее (`undone_at IS NOT NULL`, т.е. предыдущий
+  вызов откатил ≥1 элемента) либо истекло 10-минутное окно. Конверт ошибки:
+  ```json
+  {
+    "error": {
+      "code": "conflict",
+      "message": "bulk operation has already been undone",
+      "details": { "reason": "already_undone" }
+    }
+  }
+  ```
+  (при истечении окна — `"details": { "reason": "undo_window_expired" }`).
+- **`200 OK` с `skipped[].reason = "already_undone"` на уровне элемента:**
+  сама массовая операция ещё не откатывалась (`undone_at IS NULL`), но один из
+  её элементов пользователь уже откатил отдельно через одиночный
+  `POST /api/v1/items/{id}/undo`. Остальные нетронутые элементы при этом
+  успешно откатываются.
+
+Коды ответа: `200`; `401`; `403` (нет `ha:write` до разбора пути/тела, либо
+недостаточно прав `can_undo`); `404` (операция не найдена или чужой household);
+`409` (`error.code = "conflict"`, `error.details.reason` = `"already_undone"`
+или `"undo_window_expired"`); `413`; `415`; `422` (невалидный UUID `{id}`,
+битый JSON, невалидный `actor_user_id`); `500`.
+
+## 11. Чего в API нет
 
 Чтобы клиент не изобретал несуществующие вызовы:
 
 | Отсутствует | Что делать клиенту |
 | --- | --- |
 | `If-Match`/`ETag`/`If-None-Match` | Передавать `version` в теле `PATCH`; обрабатывать `409`. |
+| `Idempotency-Key` на `POST /api/v1/items/bulk` | Использовать `dry_run = true` для предпросмотра; при повторе уже выполненной операции элементы вернутся в `skipped` (`unchanged`/`already_done`). |
 | `deleted_list_ids` в снапшоте | Сравнивать полный массив `lists` с локальным набором. |
 | `version` у списка | Считать `PATCH /lists/{id}` last-write-wins. |
 | `GET /api/v1/lists/{id}` (один список) | Брать список из `GET /lists` или `snapshot.lists`. |
@@ -2137,7 +2449,7 @@ GET /api/v1/views/019a1b2c-8e9f-7a0b-9c1d-4d5e6f708192/items?user_id=019a1b2c-4a
 | Отдельный заголовок версии API | Версия зашита в путь `/api/v1`. |
 | `Retry-After` на успешных ответах | Только на `429` и `409` с занятым ключом. |
 
-## 11. Минимальный сценарий клиента
+## 12. Минимальный сценарий клиента
 
 1. `GET /household` — получить timezone и `household.id` для `unique_id`.
 2. `GET /snapshot?calendar_end=<today+horizon>` без `since` — полная

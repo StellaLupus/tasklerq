@@ -21,8 +21,8 @@ use crate::telegram::views::{self as view_store, Lookup};
 
 use super::card::priority_label;
 use super::model::{
-    Action, FilterAct, FilterBuilder, FilterStep, Form, PAGE_SIZE, Screen, StatusFilter, Ui,
-    screen_heading,
+    Action, BulkSource, FilterAct, FilterBuilder, FilterStep, Form, PAGE_SIZE, Screen,
+    StatusFilter, Ui, screen_heading,
 };
 use super::screens::{clip, nav_row, page_bounds, pager};
 use super::{Ctx, Fail};
@@ -35,7 +35,7 @@ fn filter_btn(label: impl Into<String>, act: FilterAct) -> Button<Action> {
     button(label, Action::Filter { act })
 }
 
-fn format_hit_label(hit: &SearchHit, tz: Tz, now: DateTime<Utc>) -> String {
+pub(super) fn format_hit_label(hit: &SearchHit, tz: Tz, now: DateTime<Utc>) -> String {
     if hit.list_kind == ListKind::Events {
         return format!(
             "{} · {}",
@@ -211,16 +211,27 @@ pub async fn built_in(ctx: &mut Ctx<'_>, preset: BuiltInPreset, page: u32) -> Re
         ui = pager(ui, current_page, pages, here);
     }
 
-    Ok(ui
-        .row(vec![button(
-            "🎛 Фильтры",
-            Action::FilterOpen {
-                filter: Box::new(spec),
+    let mut actions = Vec::new();
+    if !filtered.hits.is_empty() {
+        actions.push(button(
+            ru::BULK_SELECT_BUTTON,
+            Action::BulkStart {
+                source: BulkSource::BuiltIn(preset),
                 back: current.clone(),
-                editing_view_id: None,
-                start_save: false,
             },
-        )])
+        ));
+    }
+    actions.push(button(
+        "🎛 Фильтры",
+        Action::FilterOpen {
+            filter: Box::new(spec),
+            back: current.clone(),
+            editing_view_id: None,
+            start_save: false,
+        },
+    ));
+    Ok(ui
+        .row(actions)
         .row(nav_row(&current, Screen::Views { page: 0 })))
 }
 
@@ -286,6 +297,16 @@ pub async fn saved(ctx: &mut Ctx<'_>, view_id: Uuid, page: u32) -> Result<Ui, Fa
         let total_usize = usize::try_from(filtered.total).unwrap_or(0);
         let pages = total_usize.div_ceil(PAGE_SIZE).max(1);
         ui = pager(ui, current_page, pages, here);
+    }
+
+    if !filtered.hits.is_empty() {
+        ui = ui.row(vec![button(
+            ru::BULK_SELECT_BUTTON,
+            Action::BulkStart {
+                source: BulkSource::SavedView(view.id),
+                back: current.clone(),
+            },
+        )]);
     }
 
     Ok(ui

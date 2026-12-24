@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::capture::draft::DueChoice;
+use crate::domain::bulk::BulkDuePreset;
 use crate::domain::error::DomainError;
 use crate::domain::events::end_day;
 use crate::domain::first_contact::FirstContact;
@@ -126,7 +127,7 @@ pub fn results_filter(
 }
 
 /// Экран навигации.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Screen {
     /// Главное меню.
@@ -1000,6 +1001,103 @@ pub enum FilterAct {
     Cancel,
 }
 
+/// Источник выборки для режима массового выбора.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "bs", content = "v", rename_all = "snake_case")]
+pub enum BulkSource {
+    /// Встроенный пресет видов.
+    BuiltIn(BuiltInPreset),
+    /// Сохранённый вид.
+    SavedView(Uuid),
+    /// Произвольная спецификация фильтра.
+    Filter(Box<FilterSpec>),
+    /// Список задач.
+    TaskList(Uuid),
+    /// Экран «Мои задачи».
+    Mine,
+}
+
+/// Шаг режима массового выбора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkStep {
+    /// Выбор элементов на страницах.
+    Selecting,
+    /// Выбор пресета срока.
+    PickDue,
+    /// Выбор целевого списка.
+    PickList,
+    /// Выбор исполнителя.
+    PickAssignee,
+    /// Подтверждение удаления.
+    ConfirmDelete,
+}
+
+/// Состояние режима массового выбора и действий.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkSelect {
+    /// Источник выборки.
+    pub source: BulkSource,
+    /// Текущая страница с нуля.
+    #[serde(default)]
+    pub page: u32,
+    /// Выбранные идентификаторы элементов.
+    #[serde(default)]
+    pub selected: Vec<Uuid>,
+    /// Текущий шаг режима выбора.
+    pub step: BulkStep,
+    /// Экран возврата после применения или отмены.
+    pub back: Screen,
+}
+
+/// Действие кнопки внутри режима массового выбора.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ba", rename_all = "snake_case")]
+pub enum BulkAct {
+    /// Переключить выбор одного элемента.
+    Toggle {
+        /// Идентификатор элемента.
+        item_id: Uuid,
+    },
+    /// Перелистнуть страницу.
+    Page {
+        /// Номер страницы с нуля.
+        page: u32,
+    },
+    /// Выбрать или снять выделение со всех элементов текущей страницы.
+    SelectPage,
+    /// Выбрать все элементы выборки.
+    SelectAll,
+    /// Сбросить выбор.
+    Clear,
+    /// Перейти на шаг режима выбора.
+    Step {
+        /// Целевой шаг.
+        step: BulkStep,
+    },
+    /// Применить перенос срока по пресету.
+    Due {
+        /// Пресет срока.
+        preset: BulkDuePreset,
+    },
+    /// Переместить выбранные элементы в другой список.
+    MoveList {
+        /// Целевой список.
+        list_id: Uuid,
+    },
+    /// Назначить или снять исполнителя.
+    Assign {
+        /// Новый исполнитель (`None` — сделать общей).
+        assignee_user_id: Option<Uuid>,
+    },
+    /// Завершить выбранные элементы.
+    Complete,
+    /// Подтвердить удаление выбранных элементов.
+    DeleteConfirm,
+    /// Выйти из режима массового выбора.
+    Cancel,
+}
+
 /// Быстрый срок на экране карточки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1223,6 +1321,22 @@ pub enum Action {
     ViewDeleteDo {
         /// Идентификатор вида.
         view_id: Uuid,
+    },
+    /// Открыть режим массового выбора.
+    BulkStart {
+        /// Источник выборки.
+        source: BulkSource,
+        /// Экран возврата.
+        back: Screen,
+    },
+    /// Действие внутри режима массового выбора.
+    Bulk(BulkAct),
+    /// Отменить массовую операцию из баннера.
+    BulkUndo {
+        /// Идентификатор массовой операции.
+        bulk_operation_id: Uuid,
+        /// Экран возврата.
+        back: Screen,
     },
     /// Открыть форму переименования профиля.
     RenameStart,
@@ -1845,6 +1959,8 @@ pub enum Form {
     Search,
     /// Конструктор расширенных фильтров и сохранённых видов.
     FilterBuilder(Box<FilterBuilder>),
+    /// Режим массового выбора и действий.
+    BulkSelect(Box<BulkSelect>),
     /// Новое имя пользователя.
     Rename,
     /// Подтверждение удаления household названием.
@@ -2200,6 +2316,7 @@ impl Form {
             Self::DueText { .. } => "due_text",
             Self::Search => "search",
             Self::FilterBuilder(_) => "filter_builder",
+            Self::BulkSelect(_) => "bulk_select",
             Self::Rename => "rename",
             Self::DeleteHousehold => "delete_household",
             Self::Lead => "lead",
@@ -2964,5 +3081,128 @@ mod tests {
         )
         .expect("deserialize view_delete_do");
         assert_eq!(delete_do_rt, delete_do);
+    }
+
+    #[test]
+    fn bulk_form_and_actions_round_trip_through_json() {
+        let item_id = Uuid::now_v7();
+        let list_id = Uuid::now_v7();
+        let view_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
+        let bulk_op_id = Uuid::now_v7();
+
+        let spec = FilterSpec {
+            q: Some("отчёт".to_owned()),
+            status: StatusQuery::Open,
+            ..FilterSpec::default()
+        };
+
+        let sources = [
+            BulkSource::BuiltIn(BuiltInPreset::Overdue),
+            BulkSource::SavedView(view_id),
+            BulkSource::Filter(Box::new(spec)),
+            BulkSource::TaskList(list_id),
+            BulkSource::Mine,
+        ];
+        let steps = [
+            BulkStep::Selecting,
+            BulkStep::PickDue,
+            BulkStep::PickList,
+            BulkStep::PickAssignee,
+            BulkStep::ConfirmDelete,
+        ];
+
+        for (idx, source) in sources.iter().enumerate() {
+            let step = steps[idx % steps.len()];
+            let form = Form::BulkSelect(Box::new(BulkSelect {
+                source: source.clone(),
+                page: u32::try_from(idx).unwrap_or(0),
+                selected: vec![item_id],
+                step,
+                back: Screen::Views { page: 0 },
+            }));
+            assert_eq!(form.kind_name(), "bulk_select");
+            let encoded = serde_json::to_value(&form).expect("serialize Form::BulkSelect");
+            let decoded: Form =
+                serde_json::from_value(encoded).expect("deserialize Form::BulkSelect");
+            assert_eq!(decoded, form);
+
+            let start = Action::BulkStart {
+                source: source.clone(),
+                back: Screen::Mine { page: 1 },
+            };
+            assert_eq!(start.name(), "bulk_start");
+            let start_rt: Action =
+                serde_json::from_value(serde_json::to_value(&start).expect("serialize BulkStart"))
+                    .expect("deserialize BulkStart");
+            assert_eq!(start_rt, start);
+        }
+
+        let bulk_acts = [
+            BulkAct::Toggle { item_id },
+            BulkAct::Page { page: 2 },
+            BulkAct::SelectPage,
+            BulkAct::SelectAll,
+            BulkAct::Clear,
+            BulkAct::Step {
+                step: BulkStep::Selecting,
+            },
+            BulkAct::Step {
+                step: BulkStep::PickDue,
+            },
+            BulkAct::Step {
+                step: BulkStep::PickList,
+            },
+            BulkAct::Step {
+                step: BulkStep::PickAssignee,
+            },
+            BulkAct::Step {
+                step: BulkStep::ConfirmDelete,
+            },
+            BulkAct::Due {
+                preset: BulkDuePreset::Today,
+            },
+            BulkAct::Due {
+                preset: BulkDuePreset::Tomorrow,
+            },
+            BulkAct::Due {
+                preset: BulkDuePreset::NextWeek,
+            },
+            BulkAct::Due {
+                preset: BulkDuePreset::Clear,
+            },
+            BulkAct::MoveList { list_id },
+            BulkAct::Assign {
+                assignee_user_id: Some(user_id),
+            },
+            BulkAct::Assign {
+                assignee_user_id: None,
+            },
+            BulkAct::Complete,
+            BulkAct::DeleteConfirm,
+            BulkAct::Cancel,
+        ];
+
+        for act in bulk_acts {
+            let action = Action::Bulk(act);
+            assert_eq!(action.name(), "bulk");
+            let encoded = serde_json::to_value(&action).expect("serialize Action::Bulk");
+            let decoded: Action =
+                serde_json::from_value(encoded).expect("deserialize Action::Bulk");
+            assert_eq!(decoded, action);
+        }
+
+        let undo = Action::BulkUndo {
+            bulk_operation_id: bulk_op_id,
+            back: Screen::BuiltInView {
+                preset: BuiltInPreset::Overdue,
+                page: 0,
+            },
+        };
+        assert_eq!(undo.name(), "bulk_undo");
+        let undo_rt: Action =
+            serde_json::from_value(serde_json::to_value(&undo).expect("serialize BulkUndo"))
+                .expect("deserialize BulkUndo");
+        assert_eq!(undo_rt, undo);
     }
 }

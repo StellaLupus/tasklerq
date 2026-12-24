@@ -147,6 +147,7 @@ pub async fn create(
             previous_assignee: None,
             assignee: item.assignee_user_id,
             event_id: event.id,
+            batched: false,
         },
         now,
     )
@@ -167,6 +168,35 @@ pub async fn update(
     household_timezone: &str,
     now: DateTime<Utc>,
 ) -> Result<Item, DomainError> {
+    Ok(update_with_event(
+        conn,
+        household_id,
+        actor,
+        item_id,
+        version,
+        patch,
+        household_timezone,
+        now,
+        false,
+    )
+    .await?
+    .0)
+}
+
+/// Изменить элемент с проверкой версии и вернуть id созданного события
+/// (`None`, если патч не изменил состояние элемента).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_with_event(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    actor: &Actor,
+    item_id: Uuid,
+    version: i32,
+    patch: ItemPatch,
+    household_timezone: &str,
+    now: DateTime<Utc>,
+    batched_assignment: bool,
+) -> Result<(Item, Option<Uuid>), DomainError> {
     update_inner(
         conn,
         household_id,
@@ -177,6 +207,7 @@ pub async fn update(
         household_timezone,
         now,
         DueChange::Reanchor,
+        batched_assignment,
     )
     .await
 }
@@ -193,6 +224,33 @@ pub async fn reschedule_occurrence(
     household_timezone: &str,
     now: DateTime<Utc>,
 ) -> Result<Item, DomainError> {
+    Ok(reschedule_occurrence_with_event(
+        conn,
+        household_id,
+        actor,
+        item_id,
+        version,
+        due,
+        household_timezone,
+        now,
+    )
+    .await?
+    .0)
+}
+
+/// Перенести срок текущего вхождения без смены якоря серии и вернуть id
+/// созданного события (`None`, если срок не изменился).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reschedule_occurrence_with_event(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    actor: &Actor,
+    item_id: Uuid,
+    version: i32,
+    due: Due,
+    household_timezone: &str,
+    now: DateTime<Utc>,
+) -> Result<(Item, Option<Uuid>), DomainError> {
     let patch = match due {
         Due::Timed(at) => ItemPatch {
             due_at: Field::Value(at),
@@ -213,6 +271,7 @@ pub async fn reschedule_occurrence(
         household_timezone,
         now,
         DueChange::KeepSeries,
+        false,
     )
     .await
 }
@@ -228,7 +287,8 @@ async fn update_inner(
     household_timezone: &str,
     now: DateTime<Utc>,
     due_change: DueChange,
-) -> Result<Item, DomainError> {
+    batched_assignment: bool,
+) -> Result<(Item, Option<Uuid>), DomainError> {
     let row = row_by_id(conn, household_id, item_id, false, true).await?;
     let current = hydrate_one(conn, row.clone()).await?;
     if row.version != version {
@@ -581,7 +641,7 @@ async fn update_inner(
         // Повторный PATCH без изменений не двигает версию и не пишет событие:
         // «состояние задачи не меняется». Уведомление о назначении при этом
         // тоже не создаётся.
-        return Ok(current);
+        return Ok((current, None));
     }
 
     sqlx::query(
@@ -660,12 +720,13 @@ async fn update_inner(
             previous_assignee: row.assignee_user_id,
             assignee: updated.assignee_user_id,
             event_id: event.id,
+            batched: batched_assignment,
         },
         now,
     )
     .await?;
 
-    Ok(updated)
+    Ok((updated, Some(event.id)))
 }
 
 async fn ensure_assignee(

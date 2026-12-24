@@ -7,6 +7,7 @@ pub mod admin_accounts;
 pub mod admin_one_time_codes;
 pub mod admin_sessions;
 pub mod audit;
+pub mod bulk;
 pub mod capture_jobs;
 pub mod capture_requests;
 pub mod drafts;

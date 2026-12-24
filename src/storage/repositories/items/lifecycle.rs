@@ -14,7 +14,7 @@ use super::{
 use crate::domain::error::DomainError;
 use crate::domain::models::{Actor, EventType, Item, ItemStatus, ListKind, UserRole};
 use crate::domain::recurrence::Due;
-use crate::storage::repositories::{events, lists, notifications, subtasks, tags};
+use crate::storage::repositories::{events, lists, notifications, subtasks, tags, users};
 
 /// Завершить элемент.
 pub async fn complete(
@@ -26,6 +26,29 @@ pub async fn complete(
     household_timezone: &str,
     now: DateTime<Utc>,
 ) -> Result<Item, DomainError> {
+    Ok(complete_with_event(
+        conn,
+        household_id,
+        actor,
+        item_id,
+        version,
+        household_timezone,
+        now,
+    )
+    .await?
+    .0)
+}
+
+/// Завершить элемент и вернуть id созданного события (`None` при идемпотентном no-op).
+pub(crate) async fn complete_with_event(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    actor: &Actor,
+    item_id: Uuid,
+    version: Option<i32>,
+    household_timezone: &str,
+    now: DateTime<Utc>,
+) -> Result<(Item, Option<Uuid>), DomainError> {
     let row = row_by_id(conn, household_id, item_id, false, true).await?;
     ensure_not_event(conn, household_id, row.list_id).await?;
     let current = hydrate_one(conn, row.clone()).await?;
@@ -36,7 +59,7 @@ pub async fn complete(
     }
 
     if row.status == ItemStatus::Done {
-        return Ok(current);
+        return Ok((current, None));
     }
 
     let today = local_today(household_timezone, now)?;
@@ -55,7 +78,7 @@ pub async fn complete(
             // Повторный вызов без версии после переноса срока идемпотентен.
             // С версией повтор отсекает проверка выше, а новое нажатие после
             // переноса на будущую дату должно записать выполнение.
-            return Ok(current);
+            return Ok((current, None));
         }
 
         match rule.next_after(current_due, now)? {
@@ -115,7 +138,7 @@ pub async fn complete(
     }
 
     let updated = load_item(conn, household_id, item_id).await?;
-    events::insert(
+    let event = events::insert(
         conn,
         household_id,
         item_id,
@@ -127,7 +150,7 @@ pub async fn complete(
     )
     .await?;
 
-    Ok(updated)
+    Ok((updated, Some(event.id)))
 }
 
 /// Открыть завершённый элемент и восстановить прежний срок.
@@ -312,11 +335,26 @@ pub async fn soft_delete(
     item_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Item, DomainError> {
+    Ok(
+        soft_delete_with_event(conn, household_id, actor, item_id, now)
+            .await?
+            .0,
+    )
+}
+
+/// Мягко удалить элемент и вернуть id созданного события (`None`, если уже удалён).
+pub(crate) async fn soft_delete_with_event(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    actor: &Actor,
+    item_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(Item, Option<Uuid>), DomainError> {
     let row = row_by_id(conn, household_id, item_id, true, true).await?;
     let current = hydrate_one(conn, row.clone()).await?;
 
     if row.deleted_at.is_some() {
-        return Ok(current);
+        return Ok((current, None));
     }
     ensure_can_modify(actor, row.created_by_user_id)?;
 
@@ -332,7 +370,7 @@ pub async fn soft_delete(
     .await?;
 
     let updated = load_item_any(conn, household_id, item_id).await?;
-    events::insert(
+    let event = events::insert(
         conn,
         household_id,
         item_id,
@@ -344,7 +382,7 @@ pub async fn soft_delete(
     )
     .await?;
 
-    Ok(updated)
+    Ok((updated, Some(event.id)))
 }
 
 /// Отменить последнее действие над элементом в течение 10 минут.
@@ -429,6 +467,45 @@ pub async fn undo_last(
     let before: Item = serde_json::from_value(before.expect("checked object"))
         .map_err(|_| DomainError::conflict("stored undo snapshot is invalid"))?;
 
+    restore_from_snapshot(
+        conn,
+        household_id,
+        actor,
+        item_id,
+        &current,
+        before,
+        event.id,
+        false,
+        now,
+    )
+    .await
+}
+
+/// Полностью восстановить элемент из снимка `before` для undo (одиночного и массового).
+///
+/// Если прежний исполнитель больше не является активным участником household,
+/// подставляет `assignee_user_id = None`. Уведомление о назначении создаётся
+/// только для открытых неудалённых элементов.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn restore_from_snapshot(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    actor: &Actor,
+    item_id: Uuid,
+    current: &Item,
+    mut before: Item,
+    undo_of: Uuid,
+    batched_assignment: bool,
+    now: DateTime<Utc>,
+) -> Result<Item, DomainError> {
+    if let Some(assignee_id) = before.assignee_user_id {
+        match users::get(conn, household_id, assignee_id).await {
+            Ok(_) => {}
+            Err(DomainError::NotFound) => before.assignee_user_id = None,
+            Err(error) => return Err(error),
+        }
+    }
+
     let (
         recurrence_freq,
         recurrence_interval,
@@ -496,7 +573,7 @@ pub async fn undo_last(
     subtasks::replace_snapshot(conn, item_id, &before.subtasks).await?;
 
     let updated = load_item_any(conn, household_id, item_id).await?;
-    let event_type = undo_event_type(&current, &updated);
+    let event_type = undo_event_type(current, &updated);
     let previous_assignee = current.assignee_user_id;
     let undo_event = events::insert(
         conn,
@@ -505,23 +582,26 @@ pub async fn undo_last(
         actor,
         event_type,
         json!({"before": current, "after": updated}),
-        Some(event.id),
+        Some(undo_of),
         now,
     )
     .await?;
-    notifications::notify_assignment(
-        conn,
-        &notifications::AssignmentNotice {
-            household_id,
-            item_id,
-            actor,
-            previous_assignee,
-            assignee: updated.assignee_user_id,
-            event_id: undo_event.id,
-        },
-        now,
-    )
-    .await?;
+    if updated.deleted_at.is_none() && updated.status == ItemStatus::Open {
+        notifications::notify_assignment(
+            conn,
+            &notifications::AssignmentNotice {
+                household_id,
+                item_id,
+                actor,
+                previous_assignee,
+                assignee: updated.assignee_user_id,
+                event_id: undo_event.id,
+                batched: batched_assignment,
+            },
+            now,
+        )
+        .await?;
+    }
 
     Ok(updated)
 }
@@ -540,7 +620,10 @@ async fn ensure_not_event(
     Ok(())
 }
 
-fn ensure_can_modify(actor: &Actor, created_by_user_id: Option<Uuid>) -> Result<(), DomainError> {
+pub(crate) fn ensure_can_modify(
+    actor: &Actor,
+    created_by_user_id: Option<Uuid>,
+) -> Result<(), DomainError> {
     if actor.user_id.is_none() || actor.is_owner() {
         return Ok(());
     }

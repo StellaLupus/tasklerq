@@ -21,7 +21,7 @@ use super::{
     require_write, transaction,
 };
 
-async fn resolve_item_actor(
+pub(super) async fn resolve_item_actor(
     conn: &mut sqlx::PgConnection,
     household_id: Uuid,
     source: Option<ItemSource>,

@@ -3540,3 +3540,391 @@ async fn saved_views_migration_applies_over_0029_and_supports_rollback_to_v0_3_2
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+async fn insert_bulk_operation(
+    pool: &sqlx::PgPool,
+    household_id: Uuid,
+    actor_user_id: Option<Uuid>,
+    actor_type: &str,
+    operation: &str,
+    entries: serde_json::Value,
+    undone_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bulk_operations (
+             id, household_id, actor_user_id, actor_type, operation, entries, undone_at
+         )
+         VALUES ($1, $2, $3, $4::actor_type, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(household_id)
+    .bind(actor_user_id)
+    .bind(actor_type)
+    .bind(operation)
+    .bind(entries)
+    .bind(undone_at)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// 0031: схема `bulk_operations`, оба индекса, CHECK на 5 операций,
+/// `ON DELETE SET NULL` при удалении пользователя и `ON DELETE CASCADE` при
+/// удалении household.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_operations_migration_creates_schema_indexes_and_enforces_constraints() {
+    let db = support::empty_db().await;
+    migrations::run(&db.pool)
+        .await
+        .expect("migrations should apply on a clean database");
+
+    let columns = table_shape(&db.pool, "bulk_operations").await;
+    let shape: Vec<(&str, &str, &str)> = columns
+        .iter()
+        .map(|(name, data_type, nullable)| (name.as_str(), data_type.as_str(), nullable.as_str()))
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            ("id", "uuid", "NO"),
+            ("household_id", "uuid", "NO"),
+            ("actor_user_id", "uuid", "YES"),
+            ("actor_type", "USER-DEFINED", "NO"),
+            ("operation", "text", "NO"),
+            ("entries", "jsonb", "NO"),
+            ("created_at", "timestamp with time zone", "NO"),
+            ("undone_at", "timestamp with time zone", "YES"),
+        ],
+        "bulk_operations must match the design schema"
+    );
+
+    let actor_type_udt: String = sqlx::query_scalar(
+        "SELECT udt_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'bulk_operations'
+           AND column_name = 'actor_type'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("actor_type udt_name");
+    assert_eq!(actor_type_udt, "actor_type");
+
+    let indexes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname, indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND tablename = 'bulk_operations'
+           AND indexname IN (
+               'bulk_operations_household_created_idx',
+               'bulk_operations_created_at_idx'
+           )
+         ORDER BY indexname",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("bulk_operations indexes");
+    assert_eq!(
+        indexes.len(),
+        2,
+        "0031 must create both bulk_operations indexes: {indexes:?}"
+    );
+    let household_created_idx = indexes
+        .iter()
+        .find(|(name, _)| name == "bulk_operations_household_created_idx")
+        .expect("bulk_operations_household_created_idx must exist");
+    assert!(
+        household_created_idx
+            .1
+            .contains("(household_id, created_at DESC)"),
+        "unexpected bulk_operations_household_created_idx definition: {}",
+        household_created_idx.1
+    );
+    let created_at_idx = indexes
+        .iter()
+        .find(|(name, _)| name == "bulk_operations_created_at_idx")
+        .expect("bulk_operations_created_at_idx must exist");
+    assert!(
+        created_at_idx.1.contains("(created_at)"),
+        "unexpected bulk_operations_created_at_idx definition: {}",
+        created_at_idx.1
+    );
+
+    let household_a = support::create_household(&db.pool).await;
+    let household_b = support::create_household(&db.pool).await;
+    let now = chrono::Utc::now();
+
+    // Все 5 допустимых операций с разными комбинациями actor_user_id и undone_at.
+    let entries = json!([{"item_id": Uuid::now_v7(), "event_id": Uuid::now_v7()}]);
+    let op_reschedule = insert_bulk_operation(
+        &db.pool,
+        household_a.household_id,
+        Some(household_a.owner_id),
+        "user",
+        "reschedule",
+        entries.clone(),
+        None,
+    )
+    .await
+    .expect("reschedule operation must be accepted");
+
+    let op_move_list = insert_bulk_operation(
+        &db.pool,
+        household_a.household_id,
+        Some(household_a.member_id),
+        "user",
+        "move_list",
+        entries.clone(),
+        Some(now),
+    )
+    .await
+    .expect("move_list operation must be accepted");
+
+    let op_assign = insert_bulk_operation(
+        &db.pool,
+        household_a.household_id,
+        None,
+        "home_assistant",
+        "assign",
+        entries.clone(),
+        None,
+    )
+    .await
+    .expect("assign operation with NULL actor_user_id must be accepted");
+
+    let op_delete = insert_bulk_operation(
+        &db.pool,
+        household_a.household_id,
+        Some(household_a.member_id),
+        "user",
+        "delete",
+        entries.clone(),
+        None,
+    )
+    .await
+    .expect("delete operation must be accepted");
+
+    let op_complete = insert_bulk_operation(
+        &db.pool,
+        household_b.household_id,
+        None,
+        "system",
+        "complete",
+        entries.clone(),
+        Some(now),
+    )
+    .await
+    .expect("complete operation in household_b must be accepted");
+
+    // Недопустимое значение operation отклоняется CHECK.
+    let bad_operation = insert_bulk_operation(
+        &db.pool,
+        household_a.household_id,
+        Some(household_a.owner_id),
+        "user",
+        "archive",
+        entries,
+        None,
+    )
+    .await;
+    assert_check_violation(&bad_operation, "bulk_operations_operation_check");
+
+    // ON DELETE SET NULL при физическом удалении пользователя.
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(household_a.member_id)
+        .execute(&db.pool)
+        .await
+        .expect("physical user deletion");
+
+    let member_ops: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, actor_user_id
+         FROM bulk_operations
+         WHERE id IN ($1, $2)
+         ORDER BY id",
+    )
+    .bind(op_move_list)
+    .bind(op_delete)
+    .fetch_all(&db.pool)
+    .await
+    .expect("bulk_operations rows after user delete");
+    assert_eq!(
+        member_ops.len(),
+        2,
+        "rows authored by deleted user must survive user deletion"
+    );
+    assert!(
+        member_ops.iter().all(|(_, actor)| actor.is_none()),
+        "actor_user_id must be set to NULL on user deletion: {member_ops:?}"
+    );
+
+    let owner_actor: Option<Uuid> =
+        sqlx::query_scalar("SELECT actor_user_id FROM bulk_operations WHERE id = $1")
+            .bind(op_reschedule)
+            .fetch_one(&db.pool)
+            .await
+            .expect("owner operation after member delete");
+    assert_eq!(owner_actor, Some(household_a.owner_id));
+
+    // ON DELETE CASCADE при физическом удалении household.
+    sqlx::query("DELETE FROM households WHERE id = $1")
+        .bind(household_a.household_id)
+        .execute(&db.pool)
+        .await
+        .expect("physical household deletion");
+
+    let remaining: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM bulk_operations ORDER BY id")
+        .fetch_all(&db.pool)
+        .await
+        .expect("bulk_operations rows after household delete");
+    assert_eq!(
+        remaining,
+        vec![op_complete],
+        "household deletion must cascade-delete its bulk_operations and keep other households"
+    );
+    let _ = op_assign;
+}
+
+/// 0031 применяется поверх схемы `0001..0030` с существующими данными (включая
+/// `saved_views`), а имитация отката на `0001..0030` с `set_ignore_missing(true)`
+/// проходит без ошибок и сохраняет данные и работоспособность списков, задач и поиска.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_operations_migration_applies_over_0030_and_supports_rollback() {
+    let db = support::empty_db().await;
+    let dir = std::env::temp_dir().join(format!(
+        "tasklerq-migrations-0030-bulk-operations-{}",
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("temporary migration directory");
+    copy_migrations_through(30, &dir);
+
+    let before = Migrator::new(dir.as_path())
+        .await
+        .expect("a migrator through 0030 should resolve");
+    before
+        .run(&db.pool)
+        .await
+        .context("migrations through 0030 should apply")
+        .expect("migrations through 0030");
+
+    // Существующие данные на схеме 0001..0030: household, задачи, сохранённый вид.
+    let household = support::create_household(&db.pool).await;
+    let milk = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        support::new_item(household.tasks_list_id, "Купить молоко"),
+    )
+    .await;
+    let flowers = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.member(),
+        support::new_item(household.tasks_list_id, "Полить цветы"),
+    )
+    .await;
+    let view_id = insert_saved_view(
+        &db.pool,
+        household.household_id,
+        "household",
+        None,
+        "Открытые",
+        json!({"status": "open"}),
+    )
+    .await
+    .expect("saved view on 0001..0030");
+
+    MIGRATOR
+        .run(&db.pool)
+        .await
+        .expect("0031 must apply over existing 0001..0030 schema and data");
+
+    let applied_31: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 31 AND success)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("0031 migration record lookup");
+    assert!(applied_31, "0031 must be recorded in _sqlx_migrations");
+
+    let bulk_op_id = insert_bulk_operation(
+        &db.pool,
+        household.household_id,
+        Some(household.owner_id),
+        "user",
+        "reschedule",
+        json!([{"item_id": milk.id, "event_id": Uuid::now_v7()}]),
+        None,
+    )
+    .await
+    .expect("bulk operation row after 0031");
+
+    // Имитация отката на схемы 0001..0030 с `set_ignore_missing(true)`.
+    let mut rollback = Migrator::new(dir.as_path())
+        .await
+        .expect("migrator through 0030 should resolve");
+    rollback.set_ignore_missing(true);
+    rollback
+        .run(&db.pool)
+        .await
+        .expect("0001..0030 migrator must succeed when 0031 is already applied");
+
+    let bulk_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM bulk_operations WHERE id = $1)")
+            .bind(bulk_op_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("bulk_operations row must remain after rollback check");
+    assert!(bulk_exists);
+
+    let view_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM saved_views WHERE id = $1)")
+            .bind(view_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("saved_views row must remain after rollback check");
+    assert!(view_exists);
+
+    // Существующие списки, задачи и поиск работают без ошибок.
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let visible_lists = lists::list(&mut conn, household.household_id)
+        .await
+        .expect("lists::list must succeed after rollback");
+    assert_eq!(visible_lists.len(), 3);
+
+    let tasks = items::list_by_list(&mut conn, household.household_id, household.tasks_list_id)
+        .await
+        .expect("items::list_by_list must succeed after rollback");
+    let task_ids: Vec<Uuid> = tasks.iter().map(|item| item.id).collect();
+    assert!(
+        task_ids.contains(&milk.id) && task_ids.contains(&flowers.id),
+        "existing tasks must stay intact: {task_ids:?}"
+    );
+
+    let filters = SearchFilters {
+        spec: FilterSpec {
+            q: Some("молоко".into()),
+            ..FilterSpec::default()
+        },
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        chrono::Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("items::search must succeed after rollback");
+    assert_eq!(
+        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
+        vec![milk.id],
+        "search must keep returning existing items after rollback"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

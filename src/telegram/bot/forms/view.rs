@@ -93,6 +93,7 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
         Form::FilterBuilder(builder) => {
             crate::telegram::bot::views::builder_view(ctx, &builder).await
         }
+        Form::BulkSelect(state) => crate::telegram::bot::bulk::view(ctx, &state).await,
         Form::Rename => Ok(Ui::new()
             .heading("Как вас называть?")
             .text("Отправьте новое имя (до 64 символов).")

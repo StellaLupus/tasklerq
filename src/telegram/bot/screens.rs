@@ -13,7 +13,7 @@ use crate::telegram::rich::{Block, Span, button};
 use crate::telegram::ru;
 
 use super::model::{
-    Action, PAGE_SIZE, Screen, StatusFilter, Ui, results_filter, screen_heading_names,
+    Action, BulkSource, PAGE_SIZE, Screen, StatusFilter, Ui, results_filter, screen_heading_names,
 };
 use super::{Ctx, Fail, card, forms, settings};
 
@@ -568,23 +568,30 @@ async fn tasks_list(
     }
     let current = here(page);
     let ui = pager(ui, page, pages, here);
-    let actions = vec![
-        button(
-            "➕ Добавить",
-            Action::Add {
-                list_id: Some(list.id),
-                kind: ListKind::Tasks,
-                back: Some(current.clone()),
+    let mut actions = vec![button(
+        "➕ Добавить",
+        Action::Add {
+            list_id: Some(list.id),
+            kind: ListKind::Tasks,
+            back: Some(current.clone()),
+        },
+    )];
+    if !open.is_empty() {
+        actions.push(button(
+            ru::BULK_SELECT_BUTTON,
+            Action::BulkStart {
+                source: BulkSource::TaskList(list.id),
+                back: current.clone(),
             },
-        ),
-        go(
-            "📜 История",
-            Screen::History {
-                page: 0,
-                back: Box::new(current.clone()),
-            },
-        ),
-    ];
+        ));
+    }
+    actions.push(go(
+        "📜 История",
+        Screen::History {
+            page: 0,
+            back: Box::new(current.clone()),
+        },
+    ));
     Ok(ui
         .row(actions)
         .row(nav_row(&current, list_back(from_lists))))
@@ -695,7 +702,15 @@ async fn mine(ctx: &mut Ctx<'_>, page: u32) -> Result<Ui, Fail> {
     }
     let current = here(page);
     let ui = pager(ui, page, pages, here);
-    Ok(ui.row(nav_row(&current, Screen::Menu)))
+    Ok(ui
+        .row(vec![button(
+            ru::BULK_SELECT_BUTTON,
+            Action::BulkStart {
+                source: BulkSource::Mine,
+                back: current.clone(),
+            },
+        )])
+        .row(nav_row(&current, Screen::Menu)))
 }
 
 async fn results(
@@ -754,26 +769,34 @@ async fn results(
 
     let current_page = usize::try_from(filtered.page).unwrap_or(0);
     let current = here(current_page);
-    let filter_actions = vec![
-        button(
-            "🎛 Фильтры",
-            Action::FilterOpen {
-                filter: Box::new(spec.clone()),
+    let mut filter_actions = Vec::new();
+    if !filtered.hits.is_empty() {
+        filter_actions.push(button(
+            ru::BULK_SELECT_BUTTON,
+            Action::BulkStart {
+                source: BulkSource::Filter(Box::new(spec.clone())),
                 back: current.clone(),
-                editing_view_id: None,
-                start_save: false,
             },
-        ),
-        button(
-            "💾 Сохранить вид",
-            Action::FilterOpen {
-                filter: Box::new(spec),
-                back: current.clone(),
-                editing_view_id: None,
-                start_save: true,
-            },
-        ),
-    ];
+        ));
+    }
+    filter_actions.push(button(
+        "🎛 Фильтры",
+        Action::FilterOpen {
+            filter: Box::new(spec.clone()),
+            back: current.clone(),
+            editing_view_id: None,
+            start_save: false,
+        },
+    ));
+    filter_actions.push(button(
+        "💾 Сохранить вид",
+        Action::FilterOpen {
+            filter: Box::new(spec),
+            back: current.clone(),
+            editing_view_id: None,
+            start_save: true,
+        },
+    ));
 
     let mut ui = Ui::new().heading(here(0).trail("Поиск", None));
     if filtered.hits.is_empty() {

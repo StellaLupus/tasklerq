@@ -41,6 +41,7 @@ enum ReleaseMode {
 struct BatchCandidate {
     delivery_id: Uuid,
     scheduled_at: DateTime<Utc>,
+    deferred: bool,
     scope: DeliveryScope,
     /// Сообщение «😴 Напомню …», которое заменит snooze-доставка; у остальных
     /// видов пусто.
@@ -248,6 +249,7 @@ async fn prepare_deferred_batch(
         candidates.push(BatchCandidate {
             delivery_id: row.id,
             scheduled_at: row.scheduled_at,
+            deferred: row.deferred,
             scope,
             replaces_message_id: row.replaces_message_id,
             entry: notify::BatchEntry {
@@ -293,7 +295,15 @@ async fn prepare_deferred_batch(
 
     let batch_id = Uuid::now_v7();
     let page = &entries[..entries.len().min(notify::BATCH_PAGE_SIZE)];
-    let actions = notify::BatchActions::of(&entries);
+    let heading = notify::BatchHeading::of(
+        candidates
+            .iter()
+            .map(|candidate| (candidate.deferred, candidate.entry.kind)),
+    );
+    let mut actions = notify::BatchActions::of(&entries);
+    if heading == notify::BatchHeading::Assigned {
+        actions.snooze_all = false;
+    }
     let ui = notify::batch_ui(
         batch_id,
         0,
@@ -301,6 +311,7 @@ async fn prepare_deferred_batch(
         entries.len(),
         None,
         actions,
+        heading,
         identity.timezone,
     );
     let html = notify::render_notice(
