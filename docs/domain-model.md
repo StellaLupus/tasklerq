@@ -43,6 +43,13 @@ erDiagram
     USERS |o--o{ SAVED_VIEWS : owns
     HOUSEHOLDS ||--o{ BULK_OPERATIONS : records
     USERS |o--o{ BULK_OPERATIONS : initiates
+    HOUSEHOLDS ||--o{ SHOPPING_CATEGORIES : defines
+    SHOPPING_CATEGORIES |o--o{ ITEMS : categorizes
+    HOUSEHOLDS ||--o{ SHOPPING_STORES : defines
+    SHOPPING_STORES ||--o{ SHOPPING_STORE_CATEGORIES : orders
+    SHOPPING_CATEGORIES ||--o{ SHOPPING_STORE_CATEGORIES : ordered_in
+    HOUSEHOLDS ||--o{ SHOPPING_CATEGORY_MEMORY : remembers
+    SHOPPING_CATEGORIES ||--o{ SHOPPING_CATEGORY_MEMORY : mapped_to
     HOUSEHOLDS ||--o{ SETTINGS : configures
     SETTINGS {
         text scope
@@ -84,7 +91,7 @@ erDiagram
 | `username` | `text` | NULL, до 64. |
 | `role` | `user_role` | `owner`/`member`. |
 | `timezone` | `text` | NULL → используется timezone household. |
-| `settings` | `jsonb` | `{"notifications": {...}}`: напоминания, сводка, назначения, lead time (5..1440 мин), время сводки и напоминания о задачах на весь день, тихие часы. Отсутствующие поля принимают значения по умолчанию. |
+| `settings` | `jsonb` | `{"notifications": {...}, "shopping": {"list_modes": {...}}}`: настройки уведомлений (напоминания, сводка, назначения, lead time 5..1440 мин, время сводки и напоминания о задачах на весь день, тихие часы) и личные режимы сортировки списков покупок (`default`/`category`/`store`). Отсутствующие поля принимают значения по умолчанию (для покупок — `category`). |
 | `created_at`, `updated_at` | `timestamptz` | NOT NULL. |
 | `deleted_at` | `timestamptz` | NULL. |
 
@@ -142,6 +149,7 @@ default-список событий; миграция `0017` добавляет 
 | `completed_by_user_id` | `uuid` | NULL. |
 | `quantity` | `numeric(7,3)` | NULL или >0..9999.999. |
 | `unit` | `text` | NULL или 0..16. |
+| `category_id` | `uuid` | NULL; только для `lists.kind = 'shopping'`. Составной FK `(category_id, household_id) → shopping_categories(id, household_id) ON DELETE SET NULL (category_id)` (PG 15+, миграция `0032`). |
 | `position` | `integer` | Порядок в списке. |
 | `version` | `integer` | ≥1, увеличивается при изменении. |
 | `recurrence_freq` | `recurrence_freq` | NULL для не-повторяющихся. |
@@ -205,7 +213,10 @@ CHECK (recurrence_until IS NULL
 документирующее.
 
 Дополнительно приложение проверяет, что повторение допустимо только для
-`lists.kind = 'tasks'`, а `quantity`/`unit` — только для shopping/checklist.
+`lists.kind = 'tasks'` и `lists.kind = 'events'`, `quantity`/`unit` — только
+для `shopping`/`checklist`, а непустой `category_id` — строго для
+`lists.kind = 'shopping'` (для `checklist`, `tasks` и `events` возвращается
+`Validation` / `422`).
 Для события `due_at`/`due_date` задают начало, а `end_at`/`end_date` — конец;
 конец должен быть того же вида, что начало, а `end_date` хранится
 включительно (последний день события). «Конец только у событий» и
@@ -680,6 +691,64 @@ expires_at > now()) RETURNING ...` в одной транзакции с дей�
 - **Retention:** физически очищается фоновой задачей `retention` по порогу
   `drafts_cutoff` (`RETENTION_DRAFTS_DAYS`, счётчик `purged_bulk_operations`).
 
+### 3.18 `shopping_categories`, `shopping_stores`, `shopping_store_categories`, `shopping_category_memory`
+
+Миграция `0032_shopping_categories.sql` (строго аддитивна, требует
+PostgreSQL 15+ для `ON DELETE SET NULL (category_id)` и использует
+`gen_random_uuid()` в бэкфиле).
+
+`shopping_categories`:
+
+| Поле | Тип | Ограничения |
+| --- | --- | --- |
+| `id` | `uuid` | PK, UUIDv7 (в SQL-бэкфиле `0032` — `gen_random_uuid()`). |
+| `household_id` | `uuid` | FK → `households(id) ON DELETE CASCADE`, NOT NULL. |
+| `name` | `text` | NOT NULL, `CHECK (char_length(btrim(name)) BETWEEN 1 AND 64)`. |
+| `position` | `integer` | NOT NULL, порядок отделов household. |
+| `created_at`, `updated_at` | `timestamptz` | NOT NULL, по умолчанию `now()`. |
+
+- Уникальный составной ключ `(id, household_id)` (`shopping_categories_id_household_uq`) для межтабличных FK внутри household и уникальный индекс `shopping_categories_household_name_uq (household_id, lower(name))`.
+- **Лимит:** не более `MAX_SHOPPING_CATEGORIES = 50` отделов на household (проверяется под `FOR NO KEY UPDATE` на `households`).
+- **11 стартовых редактируемых отделов (без `builtin_key`):** при создании household (`households::insert_household`), в `seed.rs` и при бэкфиле активных household в миграции `0032` создаются 11 обычных русских отделов (`position = 0..10`): «Овощи и фрукты», «Молочное и яйца», «Мясо и рыба», «Хлеб и выпечка», «Бакалея и крупы», «Заморозка», «Напитки», «Сладости и снеки», «Бытовая химия и дом», «Гигиена и уход», «Аптека». Любой отдел можно переименовать, переставить или удалить.
+- **Удаление категории и HA-снапшот:** перед `DELETE` транзакция блокирует строку категории `FOR UPDATE`, сбрасывает `items.category_id = NULL` и обновляет `items.updated_at = $now` у живых позиций **без инкремента `version`** (чтобы инкрементальный снапшот HA увидел изменение, не ломая открытые редакторы), затем удаляет категорию. Для мягко удалённых позиций и каскадного удаления household страхует составной FK `items_category_household_fk` с `ON DELETE SET NULL (category_id)`.
+
+`shopping_stores`:
+
+| Поле | Тип | Ограничения |
+| --- | --- | --- |
+| `id` | `uuid` | PK, UUIDv7. |
+| `household_id` | `uuid` | FK → `households(id) ON DELETE CASCADE`, NOT NULL. |
+| `name` | `text` | NOT NULL, `CHECK (char_length(btrim(name)) BETWEEN 1 AND 64)`. |
+| `created_at`, `updated_at` | `timestamptz` | NOT NULL, по умолчанию `now()`. |
+
+- Уникальный составной ключ `(id, household_id)` и уникальный индекс `shopping_stores_household_name_uq (household_id, lower(name))`.
+- **Лимит:** не более `MAX_SHOPPING_STORES = 20` магазинов на household (под `FOR NO KEY UPDATE` на `households`).
+
+`shopping_store_categories`:
+
+| Поле | Тип | Ограничения |
+| --- | --- | --- |
+| `store_id` | `uuid` | PK часть 1; составной FK `(store_id, household_id) → shopping_stores(id, household_id) ON DELETE CASCADE`. |
+| `category_id` | `uuid` | PK часть 2; составной FK `(category_id, household_id) → shopping_categories(id, household_id) ON DELETE CASCADE`. |
+| `household_id` | `uuid` | NOT NULL, tenant-связка для составных FK. |
+| `position` | `integer` | NOT NULL, порядок отдела в магазине. |
+
+- Задаёт индивидуальный порядок обхода отделов в магазине. Отделы, отсутствующие в `shopping_store_categories`, идут после настроенных в порядке `shopping_categories.position`; «Без категории» — в конце открытых; «Куплено» — плоским списком внизу.
+
+`shopping_category_memory`:
+
+| Поле | Тип | Ограничения |
+| --- | --- | --- |
+| `household_id` | `uuid` | PK часть 1; FK → `households(id) ON DELETE CASCADE`. |
+| `normalized_title` | `text` | PK часть 2; `CHECK (char_length(btrim(normalized_title)) BETWEEN 1 AND 200)`. |
+| `category_id` | `uuid` | NOT NULL; составной FK `(category_id, household_id) → shopping_categories(id, household_id) ON DELETE CASCADE`. |
+| `updated_at` | `timestamptz` | NOT NULL, по умолчанию `now()`. |
+
+- **Нормализация (`normalize_shopping_title`):** `trim`, `ё`/`Ё` → `е`, `to_lowercase`, снятие краевой пунктуации и схлопывание пробелов; пустой результат (например, `"..."`) или строка длиннее `MAX_TITLE = 200` символов (в т.ч. при расширении Unicode) возвращает `None` — операции памяти пропускаются как no-op.
+- **Лимит и вытеснение:** не более `MAX_CATEGORY_MEMORY = 2000` записей на household; при превышении удаляются самые старые по `(updated_at ASC, normalized_title ASC)`.
+- **Личные настройки (`users.settings["shopping"]`):** `{ "list_modes": { "<list_id>": { "mode": "default" | "category" | "store", "store_id"?: "<uuid>" } } }` (дефолт — `category`; удалённый `store_id` мягко деградирует в `category`).
+- **Экспорт (`admin::export`):** массивы `shopping_categories`, `shopping_stores` (включая `category_ids` порядка отделов) и `shopping_category_memory` читаются и включаются в выгрузку household в той же `REPEATABLE READ READ ONLY` транзакции; у `items[]` присутствует `category_id`.
+
 ## 4. Перечисления
 
 | Тип | Значения |
@@ -742,6 +811,12 @@ expires_at > now()) RETURNING ...` в одной транзакции с дей�
     `saved_views` удаляются в той же транзакции, семейные сохраняются;
     `admin::export` включает `saved_views` с исключением личных видов мягко
     удалённых пользователей.
+22. В household не более 50 категорий покупок (`shopping_categories`), не более
+    20 магазинов (`shopping_stores`) и не более 2000 записей памяти
+    автокатегоризации (`shopping_category_memory`, с вытеснением самых старых);
+    имена категорий и магазинов уникальны в household без учёта регистра;
+    `items.category_id` допустим только для `lists.kind = 'shopping'` и связан
+    составным FK в пределах household.
 
 ## 6. Состояния
 
@@ -994,7 +1069,7 @@ Purge удаляет связанные подзадачи, теги, событ
 | Очистка выполненных | Все выбранные элементы + события. |
 | Удаление участника | Назначения + приглашения + доступ + личные `saved_views`. |
 | Подтверждение приглашения | Использование кода + создание пользователя. |
-| Создание household | Household + owner + три списка. |
+| Создание household | Household + owner + три списка + 11 стартовых отделов покупок. |
 | Отправка уведомления | `notification_deliveries` + outbox. |
 
 ## 12. Индексы
@@ -1065,18 +1140,36 @@ CREATE INDEX bulk_operations_household_created_idx
   ON bulk_operations (household_id, created_at DESC);
 CREATE INDEX bulk_operations_created_at_idx
   ON bulk_operations (created_at);
+
+-- shopping_categories, shopping_stores, shopping_store_categories,
+-- shopping_category_memory, items.category_id (0032)
+CREATE UNIQUE INDEX shopping_categories_household_name_uq
+  ON shopping_categories (household_id, lower(name));
+CREATE INDEX shopping_categories_household_pos_idx
+  ON shopping_categories (household_id, position, id);
+CREATE UNIQUE INDEX shopping_stores_household_name_uq
+  ON shopping_stores (household_id, lower(name));
+CREATE INDEX shopping_store_categories_order_idx
+  ON shopping_store_categories (store_id, position, category_id);
+CREATE INDEX shopping_category_memory_updated_idx
+  ON shopping_category_memory (household_id, updated_at, normalized_title);
+CREATE INDEX items_shopping_category_idx
+  ON items (household_id, list_id, category_id)
+  WHERE deleted_at IS NULL;
 ```
 
 ## 13. Миграции
 
 - Инструмент: `sqlx migrate`.
 - Имена: `0001_init.sql`, `0002_indexes.sql`, `0003_identity.sql`, …,
-  `0030_saved_views.sql`, `0031_bulk_operations.sql`.
+  `0030_saved_views.sql`, `0031_bulk_operations.sql`,
+  `0032_shopping_categories.sql`.
 - Применяются при старте под `pg_advisory_lock` или командой `tasklerq migrate`.
 - Схема expand/contract: добавление → двойная запись/чтение → удаление в
-  следующем релизе. Например, `0030_saved_views.sql` и `0031_bulk_operations.sql`
-  строго аддитивны и позволяют откатить образ на предыдущую схему
-  (`MIGRATOR.set_ignore_missing(true)`).
+  следующем релизе. Например, `0030_saved_views.sql`, `0031_bulk_operations.sql`
+  и `0032_shopping_categories.sql` (PG 15+, `ON DELETE SET NULL (category_id)`
+  и `gen_random_uuid()`) строго аддитивны и позволяют откатить образ на
+  предыдущую схему (`MIGRATOR.set_ignore_missing(true)`).
 - Откат приложения — на предыдущий образ; схема остаётся совместимой.
 - Разрушительные изменения не выполняются в одном релизе с кодом, который
   перестаёт использовать старые поля.

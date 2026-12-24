@@ -23,7 +23,7 @@
 | `POST` | `/api/v1/lists` | `ha:write` | Создать список. |
 | `PATCH` | `/api/v1/lists/{id}` | `ha:write` | Переименовать/архивировать. |
 | `DELETE` | `/api/v1/lists/{id}` | `ha:write` | Мягко удалить список и его позиции. |
-| `GET` | `/api/v1/lists/{id}/items` | `ha:read` | Позиции списка. |
+| `GET` | `/api/v1/lists/{id}/items` | `ha:read` | Позиции списка (для `shopping` поддерживает `?sort=default\|category\|store&store_id=`). |
 | `POST` | `/api/v1/lists/{id}/items` | `ha:write` | Создать позицию. |
 | `GET` | `/api/v1/items/{id}` | `ha:read` | Карточка позиции. |
 | `PATCH` | `/api/v1/items/{id}` | `ha:write` | Изменить позицию (нужна `version`). |
@@ -42,6 +42,16 @@
 | `PATCH` | `/api/v1/views/{id}` | `ha:write` | Переименовать и/или обновить `filter` сохранённого вида. |
 | `DELETE` | `/api/v1/views/{id}` | `ha:write` | Удалить сохранённый вид. |
 | `GET` | `/api/v1/views/{id}/items` | `ha:read` | Выполнить сохранённый вид (курсорная пагинация). |
+| `GET` | `/api/v1/shopping/categories` | `ha:read` | Список категорий (отделов) покупок household. |
+| `POST` | `/api/v1/shopping/categories` | `ha:write` | Создать категорию покупок (лимит 50). |
+| `PATCH` | `/api/v1/shopping/categories/{id}` | `ha:write` | Переименовать категорию покупок. |
+| `DELETE` | `/api/v1/shopping/categories/{id}` | `ha:write` | Удалить категорию покупок (сброс `items.category_id` и обновление `updated_at`). |
+| `PUT` | `/api/v1/shopping/categories/order` | `ha:write` | Задать полный порядок категорий покупок household. |
+| `GET` | `/api/v1/shopping/stores` | `ha:read` | Список магазинов покупок household с порядками отделов. |
+| `POST` | `/api/v1/shopping/stores` | `ha:write` | Создать магазин покупок (лимит 20). |
+| `PATCH` | `/api/v1/shopping/stores/{id}` | `ha:write` | Переименовать магазин покупок. |
+| `DELETE` | `/api/v1/shopping/stores/{id}` | `ha:write` | Удалить магазин покупок. |
+| `PUT` | `/api/v1/shopping/stores/{id}/order` | `ha:write` | Задать (или сбросить `[]`) порядок отделов магазина. |
 | `POST` | `/api/v1/capture` | `capture:write` | Внешний capture текста. |
 | `POST` | `/api/v1/captures/{id}/confirm` | `capture:write` | Подтвердить черновик. |
 | `POST` | `/api/v1/captures/{id}/cancel` | `capture:write` | Отменить черновик. |
@@ -71,8 +81,8 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 | Scope | Что разрешает |
 | --- | --- |
-| `ha:read` | `GET /household`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`, `GET /search`, `GET /views`, `GET /views/{id}`, `GET /views/{id}/items`. |
-| `ha:write` | `POST/PATCH/DELETE` списков, позиций и сохранённых видов (`/views*`), `complete`, `reopen`, `undo` позиции. |
+| `ha:read` | `GET /household`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`, `GET /search`, `GET /views`, `GET /views/{id}`, `GET /views/{id}/items`, `GET /shopping/categories`, `GET /shopping/stores`. |
+| `ha:write` | `POST/PATCH/DELETE` списков, позиций и сохранённых видов (`/views*`), `POST/PATCH/DELETE/PUT` категорий и магазинов покупок (`/shopping/*`), `POST /items/bulk*`, `complete`, `reopen`, `undo` позиции. |
 | `capture:write` | Все `/capture` и `/captures/*`. Не даёт доступа к спискам, позициям и видам. |
 
 Компоненту нужен токен со всеми тремя scope, если он использует capture;
@@ -83,7 +93,7 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | Заголовок | Где обязателен | Правила |
 | --- | --- | --- |
 | `Authorization` | Всегда | `Bearer <token>`. |
-| `Content-Type` | Тела с JSON (`POST /lists`, `PATCH /lists/{id}`, `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /views`, `PATCH /views/{id}`, `POST /capture`), а также непустые тела `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`, `POST /captures/undo-last`) | Для обязательного JSON — `application/json` (параметры вроде `charset` допускаются axum). Для эндпоинтов с `OptionalApiJson`: пустое или состоящее только из ASCII-пробелов тело принимается при любом `Content-Type` или без него как отсутствие тела; непустое тело требует `application/json` или `application/<tchar>+json` (регистронезависимо, параметры вроде `charset` допустимы), иначе `415`. |
+| `Content-Type` | Тела с JSON (`POST /lists`, `PATCH /lists/{id}`, `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /items/bulk`, `POST /views`, `PATCH /views/{id}`, `POST/PATCH/PUT /shopping/*`, `POST /capture`), а также непустые тела `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`, `POST /items/bulk/{id}/undo`, `POST /captures/undo-last`) | Для обязательного JSON — `application/json` (параметры вроде `charset` допускаются axum). Для эндпоинтов с `OptionalApiJson`: пустое или состоящее только из ASCII-пробелов тело принимается при любом `Content-Type` или без него как отсутствие тела; непустое тело требует `application/json` или `application/<tchar>+json` (регистронезависимо, параметры вроде `charset` допустимы), иначе `415`. |
 | `Idempotency-Key` | Нет; только `POST /capture` | 1..128 видимых ASCII-символов (`0x21..0x7E`, без пробелов). Пустой = без ключа. Несколько заголовков → `422`. |
 | `X-Request-Id` | Нет | 1..128 символов `[A-Za-z0-9._:-]`. Валидное значение возвращается в ответе; невалидное заменяется сгенерированным UUIDv7. |
 
@@ -154,26 +164,37 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 **Ошибки уровня фреймворка.** Не все отказы проходят через конверт:
 
-- невалидный UUID в пути (`/items/not-a-uuid`) → `400` с текстовым телом
-  (axum `Path` rejection), без `error.code`;
-- битый JSON или неверные типы в теле `POST /lists`, `PATCH /lists/{id}`,
-  `POST /lists/{id}/items`, `PATCH /items/{id}` → `400`/`415`/`422` с
-  текстовым телом axum (`Json` rejection), без конверта;
-- на `POST /capture`, `POST /views`, `PATCH /views/{id}` (`ApiJson`) и на
-  эндпоинтах с `OptionalApiJson` (`POST /captures/undo-last`,
-  `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`) отказы тела
-  перехвачены и всегда отдают единый JSON-конверт `{"error": ...}`:
+- на маршрутах с `Path<Uuid>` (`/lists/{id}`, `GET/DELETE /items/{id}`,
+  `/items/{id}/{complete,reopen,undo}`, `/captures/{id}/*`) невалидный UUID в
+  пути → `400` с текстовым телом (axum `Path` rejection), без `error.code`;
+- битый JSON или неверные типы в теле `POST /lists` и `PATCH /lists/{id}` →
+  `400`/`415`/`422` с текстовым телом axum (`Json` rejection), без конверта;
+- на `POST /capture`, `POST /views`, `PATCH /views/{id}`, `POST /items/bulk`,
+  `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST/PATCH/PUT /shopping/*`
+  (`ApiJson`) и на эндпоинтах с `OptionalApiJson` (`POST /captures/undo-last`,
+  `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`,
+  `POST /items/bulk/{id}/undo`) отказы тела перехвачены и всегда отдают единый
+  JSON-конверт `{"error": ...}`:
   - битый JSON, невалидный тип/UUID или неизвестное поле (там, где включён
-    `deny_unknown_fields`: `CaptureRequest`, `UndoLastRequest` и
-    `UpdateSavedViewRequest`) → `422 validation_error`;
+    `deny_unknown_fields`: `CaptureRequest`, `UndoLastRequest`,
+    `UpdateSavedViewRequest`, `BulkRequest`, `BulkOperationDto` и все DTO
+    `/api/v1/shopping/*`; на `CreateItemRequest` и `UpdateItemRequest`
+    `deny_unknown_fields` намеренно **не** включён для обратной совместимости)
+    → `422 validation_error`;
   - непустое тело без `application/json` (или `application/<tchar>+json`
     для `OptionalApiJson`) → `415 unsupported_media_type`;
   - превышение лимита тела (`16 КиБ` на `POST /capture` и
     `POST /captures/undo-last`; стандартный лимит axum `2 МиБ` на
-    `/items/{id}/*` и `/views*`) → `413 payload_too_large`.
-- на маршрутах `/api/v1/views/{id}` и `/api/v1/views/{id}/items` невалидный
-  UUID в пути `{id}` тоже разбирается вручную и отдаёт JSON-конверт
-  `422 validation_error`, а не `400` с текстовым телом.
+    `/items/*`, `/lists/{id}/items`, `/views*` и `/shopping/*`) →
+    `413 payload_too_large`.
+- на маршрутах `/api/v1/views/{id}`, `/api/v1/views/{id}/items`,
+  `/api/v1/items/bulk/{id}/undo`, `GET/POST /api/v1/lists/{id}/items`,
+  `PATCH /api/v1/items/{id}` и `/api/v1/shopping/{categories,stores}/{id}*`
+  невалидный UUID в пути `{id}` разбирается вручную (`Path<String>` +
+  `parse_uuid`) и отдаёт JSON-конверт `422 validation_error`, а не `400` с
+  текстовым телом; проверка scope (`AuthContext` + `require_read` / `WriteAuth`)
+  на них выполняется **до** разбора пути, query-параметров и тела (`403` раньше
+  `422`/`415`/`413`).
 
 Клиенту стоит обрабатывать оба варианта: наличие `error.code` и «сырой»
 текст с 4xx.
@@ -231,13 +252,16 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 - Все id — UUID в строковом виде (в коде генерируются UUIDv7). Регистр в
   ответах — нижний.
-- Невалидный UUID в пути даёт `400` (текстовое тело axum), а не `404`.
+- Невалидный UUID в пути даёт `422 validation_error` в JSON-конверте на
+  маршрутах с `Path<String>` + `parse_uuid` (`GET/POST /lists/{id}/items`,
+  `PATCH /items/{id}`, `/views/{id}*`, `/items/bulk/{id}/undo`,
+  `/shopping/{categories,stores}/{id}*`) и `400` (текстовое тело axum) на
+  остальных маршрутах, а не `404`.
 - Невалидный UUID в теле `POST /capture`, `POST /captures/undo-last`,
-  `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}` и в
-  query-параметрах `GET /search`, `GET /calendar` даёт `422 validation_error`
-  в JSON-конверте; в телах `POST /lists/{id}/items` и `PATCH /items/{id}`
-  (`assignee_user_id`, `actor_user_id`, `list_id`) — `422` от axum без
-  конверта (см. §1.4).
+  `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /items/bulk`,
+  `PUT /shopping/*`, `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`
+  и в query-параметрах `GET /lists/{id}/items`, `GET /search`, `GET /calendar`
+  даёт `422 validation_error` в JSON-конверте (см. §1.4).
 
 ### 1.8 Перечисления и общие ограничения
 
@@ -264,15 +288,19 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | Подзадач | Не более 50; заголовок 1..200. |
 | Название списка | 1..64. |
 | Списков в household | Не более 20 (включая списки по умолчанию и архивные). |
+| Название категории / магазина покупок | 1..64; уникально в household без учёта регистра. |
+| Категорий / магазинов покупок в household | Не более 50 категорий и не более 20 магазинов. |
 | `text` capture | 1..`CAPTURE_MAX_TEXT_CHARS` (по умолчанию 2000; конфиг допускает 100..2000). |
 
-Неизвестные поля в теле `POST/PATCH` списков и позиций, а также
-`DELETE /items/{id}` и `POST /items/{id}/{complete,reopen,undo}`
-(`VersionRequest`, `ActorRequest`) **игнорируются** `serde` без ошибки
-(структуры без `deny_unknown_fields`). В теле `POST /capture`
-(`CaptureRequest`) и `POST /captures/undo-last` (`UndoLastRequest`) включён
-`#[serde(deny_unknown_fields)]`: любое неизвестное поле даёт
-`422 validation_error`.
+Неизвестные поля в теле `POST/PATCH` списков и позиций (`CreateItemRequest`,
+`UpdateItemRequest`), а также `DELETE /items/{id}` и
+`POST /items/{id}/{complete,reopen,undo}` (`VersionRequest`, `ActorRequest`)
+**игнорируются** `serde` без ошибки (структуры без `deny_unknown_fields`).
+В теле `POST /capture` (`CaptureRequest`), `POST /captures/undo-last`
+(`UndoLastRequest`), `PATCH /views/{id}` (`UpdateSavedViewRequest`),
+`POST /items/bulk` (`BulkRequest`, `BulkOperationDto`) и всех запросов
+`/api/v1/shopping/*` включён `#[serde(deny_unknown_fields)]`: любое неизвестное
+поле даёт `422 validation_error`.
 
 ## 2. Household
 
@@ -535,6 +563,7 @@ Scope: `ha:write`. Тела нет.
 | `completed_by_user_id` | uuid | да | Кто завершил; заполняется при передаче `actor_user_id` в `complete`, иначе `null`. |
 | `quantity` | number | да | Количество; только для `shopping`/`checklist`, иначе `null`. |
 | `unit` | string | да | Единица; только для `shopping`/`checklist`, иначе `null`. |
+| `category_id` | uuid | да | Категория (отдел) покупки; только для `shopping`, у остальных видов `null`. |
 | `position` | integer | нет | Порядок в списке. |
 | `version` | integer | нет | Версия для оптимистичной блокировки. |
 | `recurrence` | object | да | Правило повторения (см. ниже) или `null`. |
@@ -594,6 +623,7 @@ Scope: `ha:write`. Тела нет.
   "completed_by_user_id": null,
   "quantity": null,
   "unit": null,
+  "category_id": null,
   "position": 3,
   "version": 2,
   "recurrence": {
@@ -635,7 +665,16 @@ Scope: `ha:write`. Тела нет.
 
 ### 4.1 `GET /api/v1/lists/{id}/items`
 
-Scope: `ha:read`. Параметров нет.
+Scope: `ha:read` (проверяется через `AuthContext` + `require_read` **до**
+разбора пути и query-параметров). Невалидный UUID `{id}` отдаёт JSON-конверт
+`422 validation_error` (`Path<String>` + `parse_uuid`).
+
+Query-параметры (разбираются через `RawQuery`; неизвестные ключи игнорируются):
+
+| Параметр | Тип | Обязателен | Описание |
+| --- | --- | --- | --- |
+| `sort` | string | нет | `default` (по умолчанию, для обратной совместимости с `tasklerq-ha`), `category` (по `shopping_categories.position`) или `store` (по порядку отделов магазина `store_id`). Значения `category` и `store` допустимы **только** для списков вида `shopping`. |
+| `store_id` | uuid | только при `sort=store` | Идентификатор магазина household. Обязателен при `sort=store` и запрещён при `sort=default`/`category` (`422`). |
 
 Ответ `200`:
 
@@ -645,15 +684,32 @@ Scope: `ha:read`. Параметров нет.
 
 Элементы массива — объекты `ItemResponse` (пример выше).
 
-Порядок: открытые (`open`) раньше завершённых (`done`), затем `position`,
-`created_at`, `id`.
+Порядок:
 
-Коды: `200`; `400` (невалидный UUID в пути); `401`; `403`; `404` (список не
-существует, чужой, удалён или архивирован); `500`.
+- `sort=default`: открытые (`open`) раньше завершённых (`done`), затем
+  `position`, `created_at`, `id`;
+- `sort=category`: открытые сверху, отсортированные по
+  `shopping_categories.position` (позиции без категории — в конце открытых),
+  затем завершённые плоским списком по `position`, `created_at`, `id`;
+- `sort=store&store_id=<uuid>`: открытые сверху — сначала отделы из порядка
+  магазина (`shopping_store_categories.position`), затем остальные отделы
+  household по `shopping_categories.position`, затем «Без категории»; внизу —
+  завершённые плоским списком.
+
+Коды: `200`; `401`; `403` (до разбора пути/параметров); `404` (список не
+существует, чужой, удалён или архивирован; либо чужой/несуществующий
+`store_id`); `422` (невалидный UUID `{id}` или `store_id`, дубликат `sort` или
+`store_id`, неизвестное значение `sort`, `sort=store` без `store_id`,
+`store_id` при `sort != store`, либо `sort != default` для не-`shopping`
+списка); `500`.
 
 ### 4.2 `POST /api/v1/lists/{id}/items`
 
-Scope: `ha:write`. `Content-Type: application/json`.
+Scope: `ha:write` (`WriteAuth` проверяется **до** разбора пути и тела).
+`Content-Type: application/json` (`ApiJson<CreateItemRequest>` без
+`deny_unknown_fields` ради совместимости с внешними клиентами; ошибки тела и
+невалидный UUID `{id}` отдаются в JSON-конверте `422`/`415`/`413`). Время
+запроса берётся из `state.now()`.
 
 Тело:
 
@@ -669,6 +725,7 @@ Scope: `ha:write`. `Content-Type: application/json`.
 | `assignee_user_id` | uuid | нет | Должен быть активным участником household, иначе `422`. |
 | `quantity` | number | нет | Только для `shopping`/`checklist`: `> 0`, `<= 9999.999`, не более 3 знаков после запятой; по умолчанию `1`. Для `tasks` игнорируется, у события отклоняется (`422`). |
 | `unit` | string | нет | Только для `shopping`/`checklist`: до 16 символов; по умолчанию `шт`. Для `tasks` игнорируется, у события отклоняется (`422`). |
+| `category_id` | uuid \| null | нет (`Field<Uuid>`) | Только для `shopping`: **опущено** → автокатегоризация по памяти household (`shopping_category_memory`), иначе `null`; **`null`** → создать без категории, без автокатегоризации и без изменения памяти; **`<uuid>`** → явный отдел household (проверяется через `FOR KEY SHARE`, иначе `422`) и обучение памяти household. Для `checklist`, `tasks` и `events` непустое значение отклоняется (`422`). |
 | `tags` | array[string] | нет | До 10 тегов, каждый 1..32; приводится к нижнему регистру, дубликаты удаляются. По умолчанию `[]`. |
 | `subtasks` | array[object] | нет | До 50; элемент `{"title": string 1..200, "status"?: "open"\|"done"}`; `status` по умолчанию `open`. У события непустой список отклоняется (`422`). |
 | `recurrence` | object | нет | Только для списков `tasks` и `events`; поля — как у `recurrence` в ответе, но `interval`, `byweekday`, `until`, `timezone`, `anchor_date`, `month_rule` необязательны. |
@@ -779,8 +836,9 @@ Scope: `ha:write`. `Content-Type: application/json`.
 
 Ответ `201` — созданный `ItemResponse`.
 
-Коды: `201`; `400` (невалидный UUID в пути); `401`; `403`; `404` (список не
-существует, чужой, удалён или архивирован); `422`; `500`.
+Коды: `201`; `401`; `403` (до разбора пути/тела); `404` (список не существует,
+чужой, удалён или архивирован); `413`; `415`; `422` (JSON-конверт: невалидный
+UUID `{id}`, битое тело, валидация); `500`.
 
 Причины `422` (`validation_error`, `message` — как в коде):
 
@@ -799,6 +857,8 @@ Scope: `ha:write`. `Content-Type: application/json`.
 | `due_at` и `due_date` сразу | `due_at and due_date are mutually exclusive` |
 | Чужой исполнитель | `assignee must be an active member of the household` |
 | Чужой/удалённый `actor_user_id` | `actor_user_id is not an active household member` |
+| `category_id` у не-`shopping` списка | `category_id is only allowed for shopping lists` |
+| Чужой/несуществующий `category_id` | `category does not belong to household` |
 | Пустое название | `title must not be empty` |
 
 ### 4.3 `GET /api/v1/items/{id}`
@@ -813,7 +873,11 @@ Scope: `ha:read`. Параметров нет. Ответ `200` — `ItemRespons
 
 ### 4.4 `PATCH /api/v1/items/{id}`
 
-Scope: `ha:write`. `Content-Type: application/json`.
+Scope: `ha:write` (`WriteAuth` проверяется **до** разбора пути и тела).
+`Content-Type: application/json` (`ApiJson<UpdateItemRequest>` без
+`deny_unknown_fields` ради совместимости; ошибки тела и невалидный UUID `{id}`
+отдаются в JSON-конверте `422`/`415`/`413`). Время запроса берётся из
+`state.now()`.
 
 Тело:
 
@@ -830,6 +894,7 @@ Scope: `ha:write`. `Content-Type: application/json`.
 | `assignee_user_id` | uuid | да | `null` снимает исполнителя; значение проверяется на активного участника. |
 | `quantity` | number | да | `null` → `1`; только для `shopping`/`checklist`, для `tasks` игнорируется, у события отклоняется. |
 | `unit` | string | да | `null` → `шт`; только для `shopping`/`checklist`, для `tasks` игнорируется, у события отклоняется. |
+| `category_id` | uuid | да (`Field<Uuid>`) | Только для `shopping`: **опущено** → без изменений (правка опечатки в `title` сохраняет отдел); **`null`** → сброс `category_id` и удаление правила из `shopping_category_memory` (даже если у позиции уже `category_id = null`); **`<uuid>`** → явный отдел household (проверяется через `FOR KEY SHARE`) и обучение памяти household. Для `checklist`, `tasks` и `events` непустое значение → `422`. |
 | `tags` | array[string] | да | Заменяет весь набор тегов. `null` игнорируется. |
 | `subtasks` | array[object] | да | Заменяет весь набор подзадач. `null` игнорируется; у события непустой набор отклоняется. |
 | `recurrence` | object | да | `null` удаляет повторение; объект заменяет правило. Только для `tasks` и `events`. |
@@ -880,10 +945,11 @@ Scope: `ha:write`. `Content-Type: application/json`.
 Ответ `200` содержит `"due_at": "2026-11-12T13:00:00Z"` и
 `"end_at": "2026-11-12T14:30:00Z"` — конец сдвинут на те же два часа.
 
-Коды: `200`; `400` (невалидный UUID); `401`; `403`; `404` (нет, чужой,
-удалён или список архивный); `409` (несовпадение `version`, см. §1.4);
-`422` (валидация, оба срока, `end_*` вне события или не того вида, чужой
-исполнитель, чужой/удалённый `actor_user_id`, перенос в список другого
+Коды: `200`; `401`; `403` (до разбора пути/тела); `404` (нет, чужой, удалён
+или список архивный); `409` (несовпадение `version`, см. §1.4); `413`; `415`;
+`422` (JSON-конверт: невалидный UUID `{id}`, битое тело, валидация, оба срока,
+`end_*` вне события или не того вида, чужой исполнитель, чужой/удалённый
+`actor_user_id`, чужой/недопустимый `category_id`, перенос в список другого
 `kind`); `500`.
 
 ### 4.5 `DELETE /api/v1/items/{id}`
@@ -2431,7 +2497,191 @@ Scope: `ha:write` (проверяется до валидации UUID в пут
 или `"undo_window_expired"`); `413`; `415`; `422` (невалидный UUID `{id}`,
 битый JSON, невалидный `actor_user_id`); `500`.
 
-## 11. Чего в API нет
+## 11. Категории и магазины покупок (`/api/v1/shopping/*`)
+
+Все маршруты `/api/v1/shopping/*` используют `AuthContext` + `require_read`
+(для `GET`) или `WriteAuth` (для `POST`/`PATCH`/`DELETE`/`PUT`, `403` до
+разбора пути и тела), `Path<String>` + `parse_uuid` (`422 validation_error` в
+JSON-конверте), `ApiJson<T>` с `#[serde(deny_unknown_fields)]` и `state.now()`.
+Названия категорий и магазинов — от 1 до 64 символов, уникальны в household без
+учёта регистра.
+
+### Объекты `ShoppingCategoryResponse` и `ShoppingStoreResponse`
+
+`ShoppingCategoryResponse`:
+
+| Поле | Тип | Nullable | Описание |
+| --- | --- | --- | --- |
+| `id` | uuid | нет | Идентификатор отдела. |
+| `name` | string | нет | Название отдела (1..64). |
+| `position` | integer | нет | Порядковый номер отдела в household (`0..n-1`). |
+| `created_at` | string | нет | RFC 3339 UTC. |
+| `updated_at` | string | нет | RFC 3339 UTC. |
+
+`ShoppingStoreResponse`:
+
+| Поле | Тип | Nullable | Описание |
+| --- | --- | --- | --- |
+| `id` | uuid | нет | Идентификатор магазина. |
+| `name` | string | нет | Название магазина (1..64). |
+| `category_ids` | array[uuid] | нет | Настроенные отделы в порядке обхода магазина (`[]`, если порядок не задан). |
+| `created_at` | string | нет | RFC 3339 UTC. |
+| `updated_at` | string | нет | RFC 3339 UTC. |
+
+### 11.1 `GET /api/v1/shopping/categories`
+
+Scope: `ha:read`. Параметров нет.
+
+Ответ `200`:
+
+```json
+{
+  "categories": [
+    {
+      "id": "019a1b2c-1111-7000-8000-000000000001",
+      "name": "Овощи и фрукты",
+      "position": 0,
+      "created_at": "2026-10-01T08:00:00Z",
+      "updated_at": "2026-10-01T08:00:00Z"
+    }
+  ]
+}
+```
+
+Коды: `200`; `401`; `403`; `500`.
+
+### 11.2 `POST /api/v1/shopping/categories`
+
+Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
+
+Тело: `{"name": "Зоотовары"}`.
+
+Ответ `201` — `ShoppingCategoryResponse`.
+
+Коды: `201`; `401`; `403` (до разбора тела); `409` (дубликат имени без учёта
+регистра или достигнут лимит 50 категорий); `413`; `415`; `422` (пустое/>64
+имя, битый JSON, неизвестное поле); `500`.
+
+### 11.3 `PATCH /api/v1/shopping/categories/{id}`
+
+Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
+
+Тело: `{"name": "Зоомагазин"}`.
+
+Ответ `200` — обновлённый `ShoppingCategoryResponse`.
+
+Коды: `200`; `401`; `403` (до разбора пути/тела); `404` (нет или чужой
+household); `409` (дубликат имени); `413`; `415`; `422` (невалидный UUID `{id}`,
+пустое/>64 имя, битый JSON, неизвестное поле); `500`.
+
+### 11.4 `DELETE /api/v1/shopping/categories/{id}`
+
+Scope: `ha:write`. Тела нет.
+
+В одной транзакции блокирует категорию (`FOR UPDATE`), сбрасывает
+`items.category_id = NULL` и продвигает `items.updated_at = now` у живых
+позиций **без инкремента `version`** (чтобы инкрементальный снапшот HA увидел
+сброс `category_id`, не ломая открытые редакторы), затем удаляет категорию
+(связанные записи `shopping_category_memory` и `shopping_store_categories`
+удаляются каскадом).
+
+Ответ `204` без тела.
+
+Коды: `204`; `401`; `403` (до разбора пути); `404` (нет или чужой household);
+`422` (невалидный UUID `{id}`); `500`.
+
+### 11.5 `PUT /api/v1/shopping/categories/order`
+
+Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
+
+Тело: `{"category_ids": ["<uuid>", ...]}` — **точный полный** набор всех
+идентификаторов категорий household без дубликатов. Выставляет
+`position = 0..n-1` и обновляет `updated_at`.
+
+Ответ `200` — `{"categories": [...]}` в новом порядке.
+
+Коды: `200`; `401`; `403` (до разбора тела); `413`; `415`; `422` (дубликаты ID,
+неполный набор, чужой/несуществующий ID, битый JSON, неизвестное поле); `500`.
+
+### 11.6 `GET /api/v1/shopping/stores`
+
+Scope: `ha:read`. Параметров нет.
+
+Ответ `200`:
+
+```json
+{
+  "stores": [
+    {
+      "id": "019a1b2c-2222-7000-8000-000000000001",
+      "name": "Пятёрочка",
+      "category_ids": [
+        "019a1b2c-1111-7000-8000-000000000004",
+        "019a1b2c-1111-7000-8000-000000000002"
+      ],
+      "created_at": "2026-10-01T08:00:00Z",
+      "updated_at": "2026-10-01T08:05:00Z"
+    }
+  ]
+}
+```
+
+Коды: `200`; `401`; `403`; `500`.
+
+### 11.7 `POST /api/v1/shopping/stores`
+
+Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
+
+Тело: `{"name": "Пятёрочка"}`.
+
+Ответ `201` — `ShoppingStoreResponse` (с `category_ids: []`).
+
+Коды: `201`; `401`; `403` (до разбора тела); `409` (дубликат имени без учёта
+регистра или достигнут лимит 20 магазинов); `413`; `415`; `422` (пустое/>64
+имя, битый JSON, неизвестное поле); `500`.
+
+### 11.8 `PATCH /api/v1/shopping/stores/{id}`
+
+Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
+
+Тело: `{"name": "ВкусВилл"}`.
+
+Ответ `200` — обновлённый `ShoppingStoreResponse`.
+
+Коды: `200`; `401`; `403` (до разбора пути/тела); `404` (нет или чужой
+household); `409` (дубликат имени); `413`; `415`; `422` (невалидный UUID `{id}`,
+пустое/>64 имя, битый JSON, неизвестное поле); `500`.
+
+### 11.9 `DELETE /api/v1/shopping/stores/{id}`
+
+Scope: `ha:write`. Тела нет.
+
+Удаляет магазин и его индивидуальный порядок отделов
+(`shopping_store_categories` каскадом). Участники, выбравшие этот магазин в
+личных настройках Telegram, мягко деградируют в режим «По отделам».
+
+Ответ `204` без тела.
+
+Коды: `204`; `401`; `403` (до разбора пути); `404` (нет или чужой household);
+`422` (невалидный UUID `{id}`); `500`.
+
+### 11.10 `PUT /api/v1/shopping/stores/{id}/order`
+
+Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
+
+Тело: `{"category_ids": ["<uuid>", ...]}`. Допускается частичный список
+отделов household (ненастроенные пойдут после настроенных в порядке
+`shopping_categories.position`), а пустой массив `{"category_ids": []}`
+сбрасывает индивидуальный порядок магазина. Атомарно заменяет порядок и
+обновляет `shopping_stores.updated_at`.
+
+Ответ `200` — обновлённый `ShoppingStoreResponse`.
+
+Коды: `200`; `401`; `403` (до разбора пути/тела); `404` (магазин не найден или
+чужой household); `413`; `415`; `422` (невалидный UUID `{id}`, дубликаты ID,
+чужой/несуществующий `category_id`, битый JSON, неизвестное поле); `500`.
+
+## 12. Чего в API нет
 
 Чтобы клиент не изобретал несуществующие вызовы:
 
@@ -2444,12 +2694,12 @@ Scope: `ha:write` (проверяется до валидации UUID в пут
 | `GET /api/v1/lists/{id}` (один список) | Брать список из `GET /lists` или `snapshot.lists`. |
 | `GET /api/v1/captures/{id}` (просмотр черновика) | Использовать ответ `POST /capture` (`status=draft`) и действия `confirm`/`cancel`. |
 | Пагинация `GET /lists` и `GET /lists/{id}/items` | Ответы возвращаются целиком. |
-| `PUT` | Использовать `PATCH`. |
+| `PUT` на списках/позициях/видах | Использовать `PATCH` (`PUT` используется только для замены порядка `/api/v1/shopping/categories/order` и `/api/v1/shopping/stores/{id}/order`). |
 | Server push / webhook из Tasklerq в HA | Только polling (`snapshot`, `calendar`). |
 | Отдельный заголовок версии API | Версия зашита в путь `/api/v1`. |
 | `Retry-After` на успешных ответах | Только на `429` и `409` с занятым ключом. |
 
-## 12. Минимальный сценарий клиента
+## 13. Минимальный сценарий клиента
 
 1. `GET /household` — получить timezone и `household.id` для `unique_id`.
 2. `GET /snapshot?calendar_end=<today+horizon>` без `since` — полная

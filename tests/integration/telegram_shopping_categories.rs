@@ -173,7 +173,7 @@ async fn shopping_grouping_default_and_store_modes_with_unconfigured_category() 
         .find(|c| c.name == "Хлеб и выпечка")
         .expect("bread");
 
-    // Открытые позиции в двух отделах + без категории.
+    // Открытые позиции в трёх отделах + без категории.
     let mut apples = new_item(hh.shopping_list_id, "Яблоки");
     apples.category_id = Field::Value(veggies.id);
     create_item(&db.pool, &hh, hh.shopping_list_id, &actor, apples).await;
@@ -313,6 +313,14 @@ async fn shopping_grouping_default_and_store_modes_with_unconfigured_category() 
             && s_zoo < s_none
             && s_none < s_done,
         "store order must put configured categories first, then unconfigured/new, then no-category, then flat done:\n{store_screen}"
+    );
+    let store_after_done = &store_screen[s_done..];
+    assert!(store_after_done.contains("☑ Сыр"), "{store_after_done}");
+    assert!(store_after_done.contains("☑ Булочка"), "{store_after_done}");
+    assert!(
+        !store_after_done.contains("<b>Молочное и яйца</b>")
+            && !store_after_done.contains("<b>Хлеб и выпечка</b>"),
+        "done section in store mode must stay flat without category headers:\n{store_after_done}"
     );
 }
 
@@ -521,6 +529,8 @@ async fn manage_categories_and_stores_duplicates_delete_and_materialized_store_r
     // 1. Вход из «⚙️ Настройки» → «🛒 Магазины и отделы» доступен обоим ролям.
     owner.press("Настройки").await;
     owner.assert_has_button("🛒 Магазины и отделы");
+    owner.press("🛒 Магазины и отделы").await;
+    owner.assert_screen_contains("Настройки › Магазины и отделы");
 
     member.press("Настройки").await;
     member.assert_has_button("🛒 Магазины и отделы");
@@ -543,6 +553,7 @@ async fn manage_categories_and_stores_duplicates_delete_and_materialized_store_r
     member.press("✏️ Переименовать").await;
     member.text("Аптека").await;
     member.assert_screen_contains("Отдел с таким названием уже есть.");
+    member.assert_screen_contains("Напишите название отдела");
     member.text("Зоомагазин").await;
     member.assert_screen_contains("Отдел переименован.");
     member.assert_screen_contains("Зоомагазин");
@@ -578,6 +589,7 @@ async fn manage_categories_and_stores_duplicates_delete_and_materialized_store_r
     member.press("✏️ Переименовать").await;
     member.text("Пятёрочка").await;
     member.assert_screen_contains("Магазин с таким названием уже есть.");
+    member.assert_screen_contains("Напишите название магазина");
     member.text("Лента").await;
     member.assert_screen_contains("Магазин переименован.");
     member.assert_screen_contains("Лента");
@@ -690,9 +702,10 @@ async fn card_category_learns_and_clears_memory_and_is_absent_on_done_and_other_
     // а кнопки «🗂 Категория» нет.
     bot.press("Куплено").await;
     bot.press("Сырники").await;
+    bot.assert_screen_contains("✅ Выполнено");
     bot.assert_screen_contains("🗂 Отдел: Заморозка");
     assert!(
-        !bot.screen().contains("🗂 Категория"),
+        bot.find_button("🗂 Категория").is_none(),
         "done shopping card must not show category button:\n{}",
         bot.screen()
     );
@@ -784,7 +797,7 @@ async fn card_category_learns_and_clears_memory_and_is_absent_on_done_and_other_
     bot.press("Править").await;
     bot.press("Паспорт").await;
     assert!(
-        !bot.screen().contains("🗂 Категория"),
+        bot.find_button("🗂 Категория").is_none(),
         "checklist card must not show category button:\n{}",
         bot.screen()
     );
@@ -794,7 +807,7 @@ async fn card_category_learns_and_clears_memory_and_is_absent_on_done_and_other_
     bot.press("Задачи").await;
     bot.press("Позвонить врачу").await;
     assert!(
-        !bot.screen().contains("🗂 Категория"),
+        bot.find_button("🗂 Категория").is_none(),
         "task card must not show category button:\n{}",
         bot.screen()
     );
@@ -805,7 +818,7 @@ async fn card_category_learns_and_clears_memory_and_is_absent_on_done_and_other_
     bot.press("Календарь").await;
     bot.press("Созвон").await;
     assert!(
-        !bot.screen().contains("🗂 Категория"),
+        bot.find_button("🗂 Категория").is_none(),
         "event card must not show category button:\n{}",
         bot.screen()
     );
@@ -931,6 +944,17 @@ async fn editor_step_category_paginated_for_new_item_draft_and_switch_list_to_ch
         stand.bot.screen()
     );
 
+    // Переключение обратно в Shopping до сохранения не должно восстановить сброшенный отдел.
+    stand.bot.press("📋 Список").await;
+    stand.bot.press("Покупки").await;
+    assert!(
+        !stand.bot.screen().contains("Отдел: Аптека"),
+        "switching back to shopping must not restore reset category_id:\n{}",
+        stand.bot.screen()
+    );
+
+    stand.bot.press("📋 Список").await;
+    stand.bot.press("В дорогу").await;
     stand.bot.press("Сохранить").await;
     {
         let mut conn = db.pool.acquire().await.expect("conn");
