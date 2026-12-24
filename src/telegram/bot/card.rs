@@ -13,7 +13,7 @@ use crate::domain::models::{
     RecurrenceFreq,
 };
 use crate::domain::recurrence::{Due, resolve_local};
-use crate::storage::repositories::{items, lists, saved_views, users};
+use crate::storage::repositories::{items, lists, saved_views, shopping, users};
 use crate::telegram::rich::{Span, button};
 use crate::telegram::ru;
 
@@ -156,6 +156,7 @@ fn parent_ref_in_chain(screen: &Screen) -> Option<ParentRef> {
         }
         Screen::History { back, .. }
         | Screen::Item { back, .. }
+        | Screen::ItemCategory { back, .. }
         | Screen::Due { back, .. }
         | Screen::Editor { back, .. }
         | Screen::Deleted { back, .. }
@@ -231,7 +232,8 @@ pub async fn view(
     let (item, list) = load(ctx, item_id).await?;
     let names = names(ctx).await?;
     let events = list.kind == ListKind::Events;
-    let shopping = !matches!(list.kind, ListKind::Tasks | ListKind::Events);
+    let is_shopping = list.kind == ListKind::Shopping;
+    let shopping_like = !matches!(list.kind, ListKind::Tasks | ListKind::Events);
     let completions = if list.kind == ListKind::Tasks {
         let household_id = ctx.household()?.id;
         items::completions::recent_for_item(
@@ -255,11 +257,21 @@ pub async fn view(
     if done {
         ui = ui.text("✅ Выполнено");
     }
-    if shopping && let Some(quantity) = item.quantity {
+    if shopping_like && let Some(quantity) = item.quantity {
         ui = ui.text(format!(
             "Количество: {}",
             ru::quantity_label(quantity, item.unit.as_deref())
         ));
+    }
+    if is_shopping && let Some(category_id) = item.category_id {
+        let household_id = ctx.household()?.id;
+        match shopping::get_category(&mut *ctx.conn, household_id, category_id).await {
+            Ok(category) => {
+                ui = ui.text(format!("🗂 Отдел: {}", clip(&category.name, 40)));
+            }
+            Err(DomainError::NotFound) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     if events {
         // У события карточка показывает начало и конец отдельными строками:
@@ -284,7 +296,7 @@ pub async fn view(
             }
         ));
     }
-    if !shopping && !events {
+    if !shopping_like && !events {
         ui = ui.text(format!("Приоритет: {}", priority_label(item.priority)));
     }
     if !item.tags.is_empty() {
@@ -372,7 +384,11 @@ pub async fn view(
 
     // Для задачи возврат ведёт туда, откуда открыли карточку (журнал, список
     // или «Выполнено сегодня»); у покупки остаётся прежнее поведение.
-    let origin = if shopping { here.clone() } else { back.clone() };
+    let origin = if shopping_like {
+        here.clone()
+    } else {
+        back.clone()
+    };
     let revert = |completion_id: Option<Uuid>| {
         button(
             "↩️ Вернуть",
@@ -404,14 +420,14 @@ pub async fn view(
         },
     );
     let main = if done {
-        if shopping {
+        if shopping_like {
             Some(revert(None))
         } else {
             revertible.then(|| revert(completion_id))
         }
     } else {
         Some(button(
-            if shopping {
+            if shopping_like {
                 ru::BOUGHT_BUTTON
             } else {
                 ru::DONE_BUTTON
@@ -441,7 +457,21 @@ pub async fn view(
         },
     );
 
-    if done || shopping {
+    if is_shopping && !done {
+        let category_button = button(
+            "🗂 Категория",
+            Action::Go {
+                to: Screen::ItemCategory {
+                    item_id,
+                    page: 0,
+                    back: Box::new(here.clone()),
+                },
+            },
+        );
+        let mut row: Vec<_> = main.into_iter().collect();
+        row.push(category_button);
+        ui = ui.row(row).row(vec![edit, delete]);
+    } else if done || shopping_like {
         let mut row: Vec<_> = main.into_iter().collect();
         row.push(edit);
         ui = ui.row(row).row(vec![delete]);

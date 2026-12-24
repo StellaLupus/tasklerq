@@ -1032,7 +1032,11 @@ fn seed(raw: &RawItem, view: &DraftView) -> ItemDraft {
         // событие хранит конец датой, и время, оставшееся от ответа модели,
         // форма не должна принимать за заполненный конец.
         end_time: time.and(raw.end_time.as_deref().and_then(parse_time)),
-        category_id: raw.category_id.clone(),
+        category_id: if raw.target_kind == ListKind::Shopping {
+            raw.category_id.clone()
+        } else {
+            Field::Missing
+        },
     }
 }
 
@@ -1102,7 +1106,11 @@ fn to_raw(
         priority: Some(priority.to_owned()),
         assignee: None,
         assignee_id: draft.assignee,
-        category_id: Field::Missing,
+        category_id: if kind == ListKind::Shopping {
+            draft.category_id.clone()
+        } else {
+            Field::Missing
+        },
         tags: draft.tags.clone(),
         quantity: shopping.then_some(draft.quantity).flatten(),
         unit: shopping.then(|| draft.unit.clone()).flatten(),
@@ -1170,5 +1178,32 @@ mod tests {
             "a time-only end belongs to the start day at validation"
         );
         assert_eq!(raw.end_time.as_deref(), Some("16:00"));
+    }
+
+    #[test]
+    fn to_raw_preserves_category_id_only_for_shopping() {
+        let cat_id = Uuid::now_v7();
+        let draft = ItemDraft {
+            title: "Молоко".into(),
+            category_id: Field::Value(cat_id),
+            ..ItemDraft::default()
+        };
+
+        let shopping_raw = to_raw(&draft, ListKind::Shopping, "Покупки", None, false);
+        assert_eq!(shopping_raw.category_id, Field::Value(cat_id));
+
+        let checklist_raw = to_raw(&draft, ListKind::Checklist, "Чек-лист", None, false);
+        assert_eq!(checklist_raw.category_id, Field::Missing);
+
+        let task_raw = to_raw(&draft, ListKind::Tasks, "Задачи", None, false);
+        assert_eq!(task_raw.category_id, Field::Missing);
+
+        let null_draft = ItemDraft {
+            title: "Губки".into(),
+            category_id: Field::Null,
+            ..ItemDraft::default()
+        };
+        let null_shopping_raw = to_raw(&null_draft, ListKind::Shopping, "Покупки", None, false);
+        assert_eq!(null_shopping_raw.category_id, Field::Null);
     }
 }

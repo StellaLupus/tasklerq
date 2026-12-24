@@ -1,18 +1,22 @@
 //! Экраны покупок: список, очистка выполненных и возврат.
 
+use std::collections::HashMap;
+
 use uuid::Uuid;
 
+use crate::domain::error::DomainError;
 use crate::domain::models::{Field, Item, ItemPatch, ItemStatus, List, ListKind};
+use crate::domain::shopping::{ShoppingSortMode, ShoppingUserSettings};
 use crate::domain::validation::validate_new_item;
-use crate::storage::repositories::{items, lists};
+use crate::storage::repositories::{items, lists, shopping};
 use crate::telegram::rich::button;
 use crate::telegram::ru;
 use crate::telegram::views;
 
 use super::card::{self, UndoOutcome};
 use super::model::{
-    Action, DuplicateChoice, ItemDraft, PAGE_SIZE, Screen, Ui, addition_rows, duplicate_notice,
-    screen_heading, status_rows,
+    Action, DuplicateChoice, ItemDraft, PAGE_SIZE, SHOPPING_PAGE_SIZE, Screen, Ui, addition_rows,
+    duplicate_notice, screen_heading, status_rows,
 };
 use super::screens::{back_button, clip, list_back, nav_row};
 use super::{Ctx, Fail};
@@ -43,9 +47,58 @@ pub async fn list_view(
     from_lists: bool,
 ) -> Result<Ui, Fail> {
     let household_id = ctx.household()?.id;
-    let mut all = items::list_by_list(&mut *ctx.conn, household_id, list.id).await?;
-    // Сначала «Купить», затем «Куплено»; порядок внутри групп задан репозиторием.
-    all.sort_by_key(|item| item.status == ItemStatus::Done);
+    let is_shopping = list.kind == ListKind::Shopping;
+
+    let (all, effective_mode, mode_button, category_names) = if is_shopping {
+        let raw_mode =
+            ShoppingUserSettings::from_user_settings(&ctx.user()?.settings).mode_for(list.id);
+        let categories = shopping::list_categories(&mut *ctx.conn, household_id).await?;
+        let category_names: HashMap<Uuid, String> = categories
+            .into_iter()
+            .map(|cat| (cat.id, cat.name))
+            .collect();
+        let (effective_mode, mode_label) = match raw_mode {
+            ShoppingSortMode::Store(store_id) => {
+                match shopping::get_store(&mut *ctx.conn, household_id, store_id).await {
+                    Ok(store) => (
+                        ShoppingSortMode::Store(store_id),
+                        format!("🏪 {}", clip(&store.name, 24)),
+                    ),
+                    Err(DomainError::NotFound) => (
+                        ShoppingSortMode::Category,
+                        ru::SHOPPING_MODE_CATEGORY.to_owned(),
+                    ),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            ShoppingSortMode::Category => (
+                ShoppingSortMode::Category,
+                ru::SHOPPING_MODE_CATEGORY.to_owned(),
+            ),
+            ShoppingSortMode::Default => (
+                ShoppingSortMode::Default,
+                ru::SHOPPING_MODE_DEFAULT.to_owned(),
+            ),
+        };
+        let all = items::list_by_list_sorted(&mut *ctx.conn, household_id, list.id, effective_mode)
+            .await?;
+        let mode_button = button(
+            mode_label,
+            Action::Go {
+                to: Screen::ShoppingMode {
+                    list_id: list.id,
+                    from_lists,
+                },
+            },
+        );
+        (all, effective_mode, Some(mode_button), category_names)
+    } else {
+        let mut all = items::list_by_list(&mut *ctx.conn, household_id, list.id).await?;
+        // Сначала «Купить», затем «Куплено»; порядок внутри групп задан репозиторием.
+        all.sort_by_key(|item| item.status == ItemStatus::Done);
+        (all, ShoppingSortMode::Default, None, HashMap::new())
+    };
+
     let open = all
         .iter()
         .filter(|item| item.status == ItemStatus::Open)
@@ -87,16 +140,22 @@ pub async fn list_view(
             },
             list_back(from_lists),
         ));
-        return Ok(Ui::new()
-            .heading(trail)
-            .text("Список покупок пуст")
-            .row(row));
+        let mut ui = Ui::new().heading(trail).text("Список покупок пуст");
+        if let Some(mode_button) = mode_button {
+            ui = ui.row(vec![mode_button]);
+        }
+        return Ok(ui.row(row));
     }
     let mut ui = Ui::new().heading(trail);
 
-    let pages = all.len().div_ceil(PAGE_SIZE).max(1);
+    let page_size = if is_shopping {
+        SHOPPING_PAGE_SIZE
+    } else {
+        PAGE_SIZE
+    };
+    let pages = all.len().div_ceil(page_size).max(1);
     let page = usize::try_from(page).unwrap_or(0).min(pages - 1);
-    let (start, end) = (page * PAGE_SIZE, ((page + 1) * PAGE_SIZE).min(all.len()));
+    let (start, end) = (page * page_size, ((page + 1) * page_size).min(all.len()));
     let here = |page: usize| Screen::List {
         list_id: list.id,
         page: u32::try_from(page).unwrap_or(0),
@@ -104,15 +163,35 @@ pub async fn list_view(
         from_lists,
     };
 
-    let mut current: Option<ItemStatus> = None;
+    let grouped = is_shopping && effective_mode != ShoppingSortMode::Default;
+    let mut current_status: Option<ItemStatus> = None;
+    let mut current_open_category: Option<Option<Uuid>> = None;
+    let mut shown_done_header = false;
     for item in &all[start..end] {
-        if current != Some(item.status) {
+        if grouped {
+            if item.status == ItemStatus::Open {
+                if current_open_category != Some(item.category_id) {
+                    let cat_heading = item
+                        .category_id
+                        .and_then(|id| category_names.get(&id))
+                        .map_or_else(
+                            || ru::SHOPPING_NO_CATEGORY.to_owned(),
+                            |name| clip(name, 32),
+                        );
+                    ui = ui.bold(cat_heading);
+                    current_open_category = Some(item.category_id);
+                }
+            } else if !shown_done_header {
+                ui = ui.bold("Куплено");
+                shown_done_header = true;
+            }
+        } else if current_status != Some(item.status) {
             ui = ui.bold(if item.status == ItemStatus::Open {
                 "Купить"
             } else {
                 "Куплено"
             });
-            current = Some(item.status);
+            current_status = Some(item.status);
         }
         let action = if edit {
             Action::Go {
@@ -151,6 +230,10 @@ pub async fn list_view(
         ui = ui
             .text(format!("Страница {} из {pages}", page + 1))
             .row(row);
+    }
+
+    if let Some(mode_button) = mode_button {
+        ui = ui.row(vec![mode_button]);
     }
 
     let mut footer = vec![add];

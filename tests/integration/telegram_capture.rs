@@ -4184,6 +4184,20 @@ async fn newline_heavy_parts_still_fit_the_message_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_draft_card_with_a_long_banner_still_fits_the_message_limit() {
+    fn visible_text_len(html: &str) -> usize {
+        let mut in_tag = false;
+        let mut len = 0;
+        for ch in html.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => len += 1,
+                _ => {}
+            }
+        }
+        len
+    }
+
     let db = db().await;
     let mut items: Vec<Value> = (0..19)
         .map(|number| support::llm::v4::shopping(&format!("Покупка {number} {}", "я".repeat(70))))
@@ -4195,6 +4209,8 @@ async fn a_draft_card_with_a_long_banner_still_fits_the_message_limit() {
     stand.bot.text(&"я".repeat(2_000)).await;
     assert_eq!(stand.work().await, Pass::Drafted);
 
+    // На Screen::List с SHOPPING_PAGE_SIZE = 16 действуют лимиты RichMessage:
+    // HTML-теги кнопок не входят в текстовый лимит, проверяем видимый текст.
     let html = stand.bot.screen();
     assert!(html.contains("Черновик"), "{html}");
     assert!(
@@ -4202,9 +4218,19 @@ async fn a_draft_card_with_a_long_banner_still_fits_the_message_limit() {
         "the banner must be visible:\n{html}"
     );
     assert!(
-        html.chars().count() <= 4_096,
-        "the banner must be part of the budget, got {}:\n{html}",
-        html.chars().count()
+        visible_text_len(&html) <= 4_096,
+        "visible text of the shopping list with a long banner must fit RichMessage limits, got {}:\n{html}",
+        visible_text_len(&html)
+    );
+
+    // Сама карточка Screen::Draft укладывается в жёсткий бюджет 4096 символов HTML.
+    stand.bot.press("Открыть").await;
+    let draft_html = stand.bot.screen();
+    assert!(draft_html.contains("Позвонить маме"), "{draft_html}");
+    assert!(
+        draft_html.chars().count() <= 4_096,
+        "the draft card must fit the 4096-char HTML budget, got {}:\n{draft_html}",
+        draft_html.chars().count()
     );
 }
 

@@ -465,12 +465,6 @@ async fn lists_of_kind(ctx: &mut Ctx<'_>, kind: ListKind) -> Result<Vec<List>, F
     Ok(lists::list(&mut *ctx.conn, household_id)
         .await?
         .into_iter()
-        .filter(|list| {
-            !list.is_archived
-                && match kind {
-                    ListKind::Tasks | ListKind::Events => list.kind == kind,
-                    _ => !matches!(list.kind, ListKind::Tasks | ListKind::Events),
-                }
-        })
+        .filter(|list| !list.is_archived && list.kind == kind)
         .collect())
 }
