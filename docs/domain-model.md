@@ -41,6 +41,8 @@ erDiagram
     HOUSEHOLDS ||--o{ AUDIT_EVENTS : records
     HOUSEHOLDS ||--o{ SAVED_VIEWS : saves
     USERS |o--o{ SAVED_VIEWS : owns
+    HOUSEHOLDS ||--o{ BULK_OPERATIONS : records
+    USERS |o--o{ BULK_OPERATIONS : initiates
     HOUSEHOLDS ||--o{ SETTINGS : configures
     SETTINGS {
         text scope
@@ -650,6 +652,34 @@ expires_at > now()) RETURNING ...` в одной транзакции с дей�
   активный участник; при чтении и переименовании без изменения `filter`
   устаревшие ссылки не вызывают ошибок.
 
+### 3.17 `bulk_operations`
+
+| Поле | Тип | Ограничения |
+| --- | --- | --- |
+| `id` | `uuid` | PK, UUIDv7. |
+| `household_id` | `uuid` | FK → `households(id) ON DELETE CASCADE`, NOT NULL. |
+| `actor_user_id` | `uuid` | FK → `users(id) ON DELETE SET NULL`, NULL для системного/интеграционного актора или удалённого пользователя. |
+| `actor_type` | `actor_type` | NOT NULL. |
+| `operation` | `text` | NOT NULL, `CHECK (operation IN ('reschedule', 'move_list', 'assign', 'delete', 'complete'))`. |
+| `entries` | `jsonb` | NOT NULL, массив `[{"item_id": "<uuid>", "event_id": "<uuid>"}]` применённых элементов. |
+| `created_at` | `timestamptz` | NOT NULL, по умолчанию `now()`. |
+| `undone_at` | `timestamptz` | NULL; заполняется только после успешного отката с `undone_count > 0`. |
+
+Ограничения, индексы и жизненный цикл (миграция `0031_bulk_operations.sql`):
+
+- **Индексы:** `bulk_operations_household_created_idx (household_id, created_at DESC)` и
+  `bulk_operations_created_at_idx (created_at)` (для очистки retention).
+- **Создание:** строка вставляется в той же транзакции, что и применение
+  массовой операции, **только** при `!dry_run && !entries.is_empty()`.
+- **Отмена (`bulk::undo`):** окно `UNDO_WINDOW_MINUTES` (10 минут); `undone_at`
+  проставляется **только при `undone_count > 0`** (если все элементы были
+  пропущены, например из-за временно архивного списка, повторный откат в
+  пределах 10 минут допустим).
+- **Экспорт (`admin::export`):** `bulk_operations` **не включается** в
+  пользовательский экспорт household.
+- **Retention:** физически очищается фоновой задачей `retention` по порогу
+  `drafts_cutoff` (`RETENTION_DRAFTS_DAYS`, счётчик `purged_bulk_operations`).
+
 ## 4. Перечисления
 
 | Тип | Значения |
@@ -941,6 +971,7 @@ slot_time: time | null — время суток серии при заданн�
 | `capture_jobs` (finished) | 7 дней | retention job. |
 | `capture_drafts` | 30 дней | retention job. |
 | `capture_requests` | 30 дней | retention job вместе с черновиками. |
+| `bulk_operations` | 30 дней (`drafts_cutoff`, `RETENTION_DRAFTS_DAYS`) | retention job (`purged_bulk_operations`). |
 | `llm_runs` | 90 дней | retention job. |
 | `item_events` | 365 дней | retention job. |
 | `outbox` sent, skipped, dead | 30 дней от `sent_at`/`dead_at` (для `skipped` — от `created_at`), не меньше 48 часов | retention job. |
@@ -1028,17 +1059,24 @@ CREATE UNIQUE INDEX saved_views_personal_name_uq
   WHERE scope = 'personal';
 CREATE INDEX saved_views_household_scope_idx
   ON saved_views (household_id, scope, owner_user_id, created_at, id);
+
+-- bulk_operations (0031)
+CREATE INDEX bulk_operations_household_created_idx
+  ON bulk_operations (household_id, created_at DESC);
+CREATE INDEX bulk_operations_created_at_idx
+  ON bulk_operations (created_at);
 ```
 
 ## 13. Миграции
 
 - Инструмент: `sqlx migrate`.
 - Имена: `0001_init.sql`, `0002_indexes.sql`, `0003_identity.sql`, …,
-  `0030_saved_views.sql`.
+  `0030_saved_views.sql`, `0031_bulk_operations.sql`.
 - Применяются при старте под `pg_advisory_lock` или командой `tasklerq migrate`.
 - Схема expand/contract: добавление → двойная запись/чтение → удаление в
-  следующем релизе. Например, `0030_saved_views.sql` строго аддитивна и
-  позволяет откатить образ на `v0.3.2` (`MIGRATOR.set_ignore_missing(true)`).
+  следующем релизе. Например, `0030_saved_views.sql` и `0031_bulk_operations.sql`
+  строго аддитивны и позволяют откатить образ на предыдущую схему
+  (`MIGRATOR.set_ignore_missing(true)`).
 - Откат приложения — на предыдущий образ; схема остаётся совместимой.
 - Разрушительные изменения не выполняются в одном релизе с кодом, который
   перестаёт использовать старые поля.

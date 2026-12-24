@@ -579,6 +579,18 @@ async fn bulk_apply_dry_run_and_zero_applied_do_not_write_bulk_operations() {
     assert_eq!(dry.bulk_operation_id, None);
     assert_eq!(dry.applied_ids, vec![open_task.id]);
     assert_eq!(dry.skipped.len(), 3);
+    assert!(dry.skipped.contains(&BulkSkipped {
+        item_id: already_assigned.id,
+        reason: BulkSkipReason::Unchanged,
+    }));
+    assert!(dry.skipped.contains(&BulkSkipped {
+        item_id: done_task.id,
+        reason: BulkSkipReason::AlreadyDone,
+    }));
+    assert!(dry.skipped.contains(&BulkSkipped {
+        item_id: shop_item.id,
+        reason: BulkSkipReason::UnsupportedForKind,
+    }));
 
     let events_after_dry: i64 =
         sqlx::query_scalar("SELECT count(*) FROM item_events WHERE household_id = $1")
@@ -1358,6 +1370,15 @@ async fn bulk_api_auth_validation_and_error_order() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["applied_ids"], json!([task_for_null_reschedule.id]));
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let rescheduled_null = items::get(&mut conn, hh.household_id, task_for_null_reschedule.id)
+        .await
+        .expect("reload task_for_null_reschedule");
+    assert_eq!(
+        rescheduled_null.due_date,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 20).unwrap())
+    );
+    assert!(rescheduled_null.due_at.is_none());
 
     // 403 на /items/bulk/{id}/undo без ha:write (проверяется до валидации UUID).
     let (status, body) = send_raw(
@@ -1373,7 +1394,6 @@ async fn bulk_api_auth_validation_and_error_order() {
     assert_eq!(body["error"]["code"], "forbidden");
 
     // Чужой personal view с assignee = mine без user_id -> 404 ДО mine 422!
-    let mut conn = db.pool.acquire().await.expect("conn");
     let personal_mine = saved_views::create(
         &mut conn,
         hh.household_id,
@@ -2408,6 +2428,14 @@ async fn bulk_assign_six_open_tasks_delivers_single_batch_with_pagination_and_no
     assert_eq!(block_count(&page2, "👤 назначение"), 1, "{page2}");
     let page2_labels: Vec<String> = buttons(&page2).into_iter().map(|(l, _)| l).collect();
     assert!(
+        page2_labels.iter().any(|l| l.contains("✓ Выполнить все")),
+        "page 2 must keep complete_all: {page2_labels:?}"
+    );
+    assert!(
+        page2_labels.iter().any(|l| l.contains("🗑 Убрать")),
+        "page 2 must keep dismiss: {page2_labels:?}"
+    );
+    assert!(
         !page2_labels
             .iter()
             .any(|l| l.contains("Отложить все на час")),
@@ -2416,7 +2444,7 @@ async fn bulk_assign_six_open_tasks_delivers_single_batch_with_pagination_and_no
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_deleted() {
+async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_and_deleted_after() {
     let db = support::isolated_db().await;
     let hh = support::create_household(&db.pool).await;
     let owner = hh.owner();
@@ -2440,7 +2468,8 @@ async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_de
     let mut petya_bot = Harness::new(&db.pool, petya_chat).named("Петя");
     petya_bot.freeze_at(at);
 
-    // 3 открытые задачи и 1 завершённая задача изначально на Пете (созданы самим Петей -> 0 начальных доставок).
+    // 3 открытые задачи, 1 открытая задача (будет удалена до bulk::undo) и 1 завершённая задача
+    // изначально на Пете (созданы самим Петей -> 0 начальных доставок).
     let mut open_ids = Vec::new();
     for idx in 1..=3 {
         let mut input = support::new_item(hh.tasks_list_id, &format!("Задача Пети {idx}"));
@@ -2456,6 +2485,18 @@ async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_de
         .await;
         open_ids.push(item.id);
     }
+
+    let mut deleted_after_input = support::new_item(hh.tasks_list_id, "Удалённая до undo");
+    deleted_after_input.assignee_user_id = Some(hh.member_id);
+    let deleted_after_item = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &petya,
+        deleted_after_input,
+        at - Duration::minutes(10),
+    )
+    .await;
 
     let mut done_input = support::new_item(hh.tasks_list_id, "Выполненная Пети");
     done_input.assignee_user_id = Some(hh.member_id);
@@ -2499,12 +2540,14 @@ async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_de
     .bulk_operation_id
     .unwrap();
 
-    // Массовое снятие Пети с 3 открытых задач, затем откат -> 3 доставки Assignment с batched = true.
+    // Массовое снятие Пети с 4 открытых задач; одну из них затем удаляем до bulk::undo.
+    let mut unassign_ids = open_ids.clone();
+    unassign_ids.push(deleted_after_item.id);
     let unassign_op = bulk::apply(
         &mut conn,
         hh.household_id,
         &owner,
-        &BulkTarget::ItemIds(open_ids.clone()),
+        &BulkTarget::ItemIds(unassign_ids),
         None,
         &BulkOperation::Assign {
             assignee_user_id: None,
@@ -2516,6 +2559,16 @@ async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_de
     .await
     .unwrap()
     .bulk_operation_id
+    .unwrap();
+
+    items::soft_delete(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        deleted_after_item.id,
+        at + Duration::seconds(30),
+    )
+    .await
     .unwrap();
 
     let before_undo: i64 = sqlx::query_scalar(
@@ -2549,6 +2602,8 @@ async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_de
     .unwrap();
     assert_eq!(done_deliveries, 0);
 
+    // Откат массового снятия: 3 нетронутые задачи откатываются с batched = true,
+    // а удалённая до undo задача пропускается с ModifiedAfter и не создаёт доставку Assignment.
     let undo_open_res = bulk::undo(
         &mut conn,
         hh.household_id,
@@ -2559,6 +2614,23 @@ async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_de
     .await
     .unwrap();
     assert_eq!(undo_open_res.undone_count, 3);
+    assert_eq!(
+        undo_open_res.skipped,
+        vec![BulkSkipped {
+            item_id: deleted_after_item.id,
+            reason: BulkSkipReason::ModifiedAfter,
+        }]
+    );
+
+    let deleted_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE item_id = $1 AND kind = 'assignment'",
+    )
+    .bind(deleted_after_item.id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(deleted_deliveries, 0);
 
     let batched_rows: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM notification_deliveries
@@ -2653,12 +2725,6 @@ async fn bulk_assign_single_open_task_delivers_ordinary_notice_and_quiet_hours_a
     // 2. Регрессия: отложенные тихими часами Assignment (deferred = true) сохраняют
     // заголовок «🌙 Пока были тихие часы» и кнопку «😴 Отложить все на час».
     quiet_settings(&db.pool, hh.member_id, false).await;
-    set_notifications(
-        &db.pool,
-        hh.owner_id,
-        json!({"digest_enabled": false, "quiet_hours_enabled": false}),
-    )
-    .await;
     let night = local_utc(moscow, day, 23, 0);
     let morning = local_utc(moscow, day + Duration::days(1), 8, 0);
 

@@ -7,7 +7,7 @@ use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use support::telegram::{Harness, button_rows, buttons, present_with_banner};
 use support::{TestHousehold, create_item, db, new_item, next_telegram_id, recurrence};
-use tasklerq::domain::models::{ItemStatus, ListKind, RecurrenceFreq};
+use tasklerq::domain::models::{ItemPatch, ItemStatus, ListKind, RecurrenceFreq};
 use tasklerq::domain::recurrence::parse_timezone;
 use tasklerq::domain::search::{FilterSpec, SavedViewScope};
 use tasklerq::storage::repositories::{items, lists, saved_views};
@@ -113,7 +113,7 @@ async fn select_button_visibility_and_placement_across_screens() {
 
     // 2. SavedView: при пустой выдаче кнопки «☑️ Выбрать» нет.
     let mut conn = db.pool.acquire().await.expect("conn");
-    let saved_view = saved_views::create(
+    saved_views::create(
         &mut conn,
         hh.household_id,
         SavedViewScope::Household,
@@ -156,6 +156,8 @@ async fn select_button_visibility_and_placement_across_screens() {
         new_item(hh.tasks_list_id, "Уже сделанная сегодня"),
     )
     .await;
+    let frozen_now = Utc::now() + Duration::seconds(1);
+    bot.freeze_at(frozen_now);
     let mut conn = db.pool.acquire().await.expect("conn");
     items::complete(
         &mut conn,
@@ -164,7 +166,7 @@ async fn select_button_visibility_and_placement_across_screens() {
         done_only.id,
         None,
         "Europe/Moscow",
-        now,
+        frozen_now,
     )
     .await
     .expect("complete done_only");
@@ -217,7 +219,6 @@ async fn select_button_visibility_and_placement_across_screens() {
         "`[☑️ Выбрать]` row ({select_row_idx}) must be above `[🎛 Изменить] [🗑 Удалить]` ({edit_delete_row_idx}):\n{}",
         bot.screen()
     );
-    let _ = saved_view;
     bot.press("🏠 Меню").await;
 
     // Results (непустой) -> есть «☑️ Выбрать».
@@ -277,6 +278,7 @@ async fn select_button_visibility_and_placement_across_screens() {
     bot.press("⬅️ Назад").await;
 
     // Checklist: через «🗂 Все списки» -> «В поездку»: нет «☑️ Выбрать», есть ☐/☑ и «🧹 Очистить».
+    bot.text("/menu").await;
     bot.press("🗂 Все списки").await;
     bot.press("В поездку").await;
     assert_no_button(&bot, ru::BULK_SELECT_BUTTON);
@@ -296,9 +298,8 @@ async fn overdue_bulk_reschedule_tomorrow_and_undo_window_and_forbidden() {
 
     let moscow = parse_timezone("Europe/Moscow").expect("moscow tz");
     let now_for_seed = Utc::now();
-    let today = now_for_seed.with_timezone(&moscow).date_naive();
-    let yesterday = today - Duration::days(1);
-    let tomorrow = today + Duration::days(1);
+    let seed_today = now_for_seed.with_timezone(&moscow).date_naive();
+    let yesterday = seed_today - Duration::days(1);
 
     let mut date_task = new_item(hh.tasks_list_id, "Просроченный отчёт");
     date_task.due_date = Some(yesterday);
@@ -308,9 +309,16 @@ async fn overdue_bulk_reschedule_tomorrow_and_undo_window_and_forbidden() {
     let mut time_task = new_item(hh.tasks_list_id, "Просроченный звонок");
     time_task.due_at = Some(original_due_at);
     let time_task = create_item(&db.pool, &hh, hh.tasks_list_id, &hh.owner(), time_task).await;
+    let expected_local_time = time_task
+        .due_at
+        .expect("persisted due_at")
+        .with_timezone(&moscow)
+        .time();
 
-    // Замораживаем часы строго ПОСЛЕ создания задач, чтобы события bulk_apply были новее create_item.
+    // Замораживаем часы строго ПОСЛЕ создания задач, чтобы события bulk_apply были новее create_item,
+    // и вычисляем ожидаемое «Завтра» от замороженного `base_now` (без риска полуночного флака по MSK).
     let base_now = Utc::now() + Duration::seconds(1);
+    let tomorrow = base_now.with_timezone(&moscow).date_naive() + Duration::days(1);
     owner.freeze_at(base_now);
     member.freeze_at(base_now);
 
@@ -342,14 +350,9 @@ async fn overdue_bulk_reschedule_tomorrow_and_undo_window_and_forbidden() {
         .await
         .expect("time_task");
     assert_eq!(updated_date.due_date, Some(tomorrow));
-    assert_eq!(
-        updated_time
-            .due_at
-            .expect("due_at")
-            .with_timezone(&moscow)
-            .date_naive(),
-        tomorrow
-    );
+    let updated_time_local = updated_time.due_at.expect("due_at").with_timezone(&moscow);
+    assert_eq!(updated_time_local.date_naive(), tomorrow);
+    assert_eq!(updated_time_local.time(), expected_local_time);
     let bulk_op_id: Uuid = sqlx::query_scalar(
         "SELECT id FROM bulk_operations WHERE household_id = $1 ORDER BY created_at DESC LIMIT 1",
     )
@@ -385,6 +388,14 @@ async fn overdue_bulk_reschedule_tomorrow_and_undo_window_and_forbidden() {
         .await
         .expect("date_task after forbidden undo");
     assert_eq!(still_tomorrow.due_date, Some(tomorrow));
+    let still_tomorrow_time = items::get(&mut conn, hh.household_id, time_task.id)
+        .await
+        .expect("time_task after forbidden undo")
+        .due_at
+        .expect("due_at")
+        .with_timezone(&moscow);
+    assert_eq!(still_tomorrow_time.date_naive(), tomorrow);
+    assert_eq!(still_tomorrow_time.time(), expected_local_time);
     drop(conn);
 
     // 3. Автор нажимает «↩️ Отменить» в пределах 10 минут -> задачи откатываются к прежним срокам.
@@ -422,14 +433,12 @@ async fn overdue_bulk_reschedule_tomorrow_and_undo_window_and_forbidden() {
         .await
         .expect("time_task after expired undo");
     assert_eq!(after_expired_date.due_date, Some(tomorrow));
-    assert_eq!(
-        after_expired_time
-            .due_at
-            .expect("due_at")
-            .with_timezone(&moscow)
-            .date_naive(),
-        tomorrow
-    );
+    let after_expired_time_local = after_expired_time
+        .due_at
+        .expect("due_at")
+        .with_timezone(&moscow);
+    assert_eq!(after_expired_time_local.date_naive(), tomorrow);
+    assert_eq!(after_expired_time_local.time(), expected_local_time);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -839,17 +848,20 @@ async fn source_deleted_during_selection_before_apply_and_before_undo_preserves_
     let db = db().await;
     let mut bot = onboarded(&db.pool, "Петя").await;
     let hh = household_for(&db.pool, bot.chat).await;
-    let now = bot.now;
     let moscow = parse_timezone("Europe/Moscow").expect("moscow tz");
-    let today = now.with_timezone(&moscow).date_naive();
-    let yesterday = today - Duration::days(1);
-    let tomorrow = today + Duration::days(1);
 
     // 1. Удаление SavedView во время выбора -> форма закрывается и возвращает на Views с баннером.
+    let seed_yesterday = Utc::now().with_timezone(&moscow).date_naive() - Duration::days(1);
     let mut task_a = new_item(hh.tasks_list_id, "Задача для вида");
-    task_a.due_date = Some(yesterday);
+    task_a.due_date = Some(seed_yesterday);
     task_a.tags = vec!["вид".into()];
     let task_a = create_item(&db.pool, &hh, hh.tasks_list_id, &hh.owner(), task_a).await;
+
+    // Замораживаем часы после create_item, чтобы дата «Завтра»/«Сегодня» не зависела от полуночи MSK.
+    let now = Utc::now() + Duration::seconds(1);
+    bot.freeze_at(now);
+    let today = now.with_timezone(&moscow).date_naive();
+    let tomorrow = today + Duration::days(1);
 
     let mut conn = db.pool.acquire().await.expect("conn");
     let view_during = saved_views::create(
@@ -910,6 +922,7 @@ async fn source_deleted_during_selection_before_apply_and_before_undo_preserves_
     .await;
 
     bot.press("⬅️ Назад").await;
+    bot.text("/menu").await;
     bot.press("🗂 Все списки").await;
     bot.press("Временный список").await;
     bot.press(ru::BULK_SELECT_BUTTON).await;
@@ -1036,6 +1049,78 @@ async fn source_deleted_during_selection_before_apply_and_before_undo_preserves_
         Some(tomorrow),
         "DB undo must NOT be rolled back when back SavedView is deleted"
     );
+
+    // 5. TaskList заархивирован ПОСЛЕ входа в выбор (задача перенесена в другой видимый список),
+    // ПЕРЕД применением действия: `resolve_safe_back` (ветка `Screen::List`) возвращает в Menu
+    // с баннером итога, а изменение в БД сохраняется.
+    let arch_before_apply = lists::create(
+        &mut conn,
+        hh.household_id,
+        ListKind::Tasks,
+        "Архив до применения",
+        now,
+    )
+    .await
+    .expect("arch_before_apply");
+    drop(conn);
+
+    let mut list_task = new_item(arch_before_apply.id, "Задача из архивируемого списка");
+    list_task.due_date = Some(seed_yesterday);
+    let list_task = create_item(&db.pool, &hh, arch_before_apply.id, &hh.owner(), list_task).await;
+    let now = Utc::now() + Duration::seconds(1);
+    bot.freeze_at(now);
+    let tomorrow = now.with_timezone(&moscow).date_naive() + Duration::days(1);
+
+    bot.text("/menu").await;
+    bot.press("🗂 Все списки").await;
+    bot.press("Архив до применения").await;
+    bot.press(ru::BULK_SELECT_BUTTON).await;
+    bot.press("☑️ Все (1)").await;
+    bot.press(ru::BULK_DUE_BUTTON).await;
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    items::update(
+        &mut conn,
+        hh.household_id,
+        &hh.owner(),
+        list_task.id,
+        list_task.version,
+        ItemPatch {
+            list_id: Some(hh.tasks_list_id),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("move list_task out before archiving");
+    lists::update(
+        &mut conn,
+        hh.household_id,
+        arch_before_apply.id,
+        None,
+        Some(true),
+        true,
+        now,
+    )
+    .await
+    .expect("archive arch_before_apply");
+    drop(conn);
+
+    bot.press(ru::BULK_DUE_TOMORROW_BUTTON).await;
+    bot.assert_screen_contains("Перенесено: 1");
+    bot.assert_has_button("📌 Виды");
+    bot.assert_has_button(ru::BULK_UNDO_BUTTON);
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let persisted_list_task = items::get(&mut conn, hh.household_id, list_task.id)
+        .await
+        .expect("list_task persisted");
+    assert_eq!(
+        persisted_list_task.due_date,
+        Some(tomorrow),
+        "DB update must NOT be rolled back when back TaskList is archived"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1096,6 +1181,10 @@ async fn free_text_blocked_in_bulk_select_and_form_ttl_expiry() {
     assert!(
         blocked_substep.contains("Перенести срок"),
         "PickDue substep must remain on screen:\n{blocked_substep}"
+    );
+    assert!(
+        !blocked_substep.contains("позвонить врачу"),
+        "free text on substep must not be parsed:\n{blocked_substep}"
     );
 
     // Ни одной лишней задачи или черновика не создалось.
