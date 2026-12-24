@@ -1909,6 +1909,7 @@ mod tests {
             completed_by_user_id: None,
             quantity: None,
             unit: None,
+            category_id: None,
             position: 0,
             version: 1,
             recurrence: None,

@@ -16,7 +16,7 @@ use crate::domain::models::{
 };
 use crate::domain::recurrence::{Due, parse_timezone, resolve_local};
 
-use super::{events, items, lists, saved_views, users};
+use super::{events, items, lists, saved_views, shopping, users};
 
 /// Машиночитаемая причина конфликта: массовая операция уже отменена.
 pub const ALREADY_UNDONE: &str = "already_undone";
@@ -374,6 +374,25 @@ pub async fn undo(
     let mut entries: Vec<BulkEntry> = serde_json::from_value(row.entries)
         .map_err(|_| DomainError::conflict("stored bulk operation entries are invalid"))?;
     entries.sort_unstable_by_key(|entry| entry.item_id);
+
+    let event_ids: Vec<Uuid> = entries.iter().map(|entry| entry.event_id).collect();
+    if !event_ids.is_empty() {
+        let raw_category_ids: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT payload->'before'->>'category_id'
+             FROM item_events
+             WHERE household_id = $1 AND id = ANY($2)",
+        )
+        .bind(household_id)
+        .bind(&event_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let category_ids: Vec<Uuid> = raw_category_ids
+            .into_iter()
+            .flatten()
+            .filter_map(|raw| Uuid::parse_str(&raw).ok())
+            .collect();
+        shopping::lock_categories_for_share(conn, household_id, &category_ids).await?;
+    }
 
     let mut undone_ids = Vec::new();
     let mut skipped = Vec::new();
@@ -819,6 +838,7 @@ mod tests {
             completed_by_user_id: None,
             quantity: None,
             unit: None,
+            category_id: None,
             position: 1,
             version: 1,
             recurrence: None,

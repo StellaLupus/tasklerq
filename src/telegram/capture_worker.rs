@@ -1032,6 +1032,7 @@ impl CaptureWorker {
 mod tests {
     use super::*;
     use crate::capture::schema::ClarificationTopic;
+    use crate::domain::models::Field;
 
     fn raw(title: &str) -> RawItem {
         RawItem {
@@ -1048,6 +1049,7 @@ mod tests {
             priority: None,
             assignee: None,
             assignee_id: None,
+            category_id: Field::Missing,
             tags: Vec::new(),
             quantity: None,
             unit: None,

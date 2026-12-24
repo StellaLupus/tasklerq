@@ -2,6 +2,7 @@
 
 use chrono::{Datelike, NaiveDate};
 
+use crate::domain::models::Field;
 use crate::domain::validation::{
     MAX_NOTES, MAX_SUBTASKS, MAX_TAG, MAX_TAGS, MAX_TITLE, MAX_UNIT, sanitize,
 };
@@ -95,6 +96,9 @@ pub(super) fn apply_choice(
         }
         Choice::Quantity(quantity) => draft.quantity = Some(quantity),
         Choice::Unit(unit) => draft.unit = Some(unit),
+        Choice::Category(category_id) => {
+            draft.category_id = category_id.map_or(Field::Null, Field::Value);
+        }
     }
     Ok(())
 }
@@ -208,7 +212,8 @@ pub(super) fn apply_text(
         | Step::Tags
         | Step::Recurrence
         | Step::Weekdays
-        | Step::MonthRule => {
+        | Step::MonthRule
+        | Step::Category => {
             return Err("Здесь нужно нажать кнопку.".to_owned());
         }
     }
@@ -353,5 +358,22 @@ mod tests {
             draft.recurrence.as_ref().map(|rule| rule.weekdays.clone()),
             Some(vec![1])
         );
+    }
+
+    #[test]
+    fn category_choice_sets_value_and_explicit_null() {
+        let today = date(2026, 10, 30);
+        let category_id = uuid::Uuid::now_v7();
+        let mut draft = ItemDraft::default();
+        assert_eq!(draft.category_id, crate::domain::models::Field::Missing);
+
+        apply_choice(&mut draft, Choice::Category(Some(category_id)), today).expect("set category");
+        assert_eq!(
+            draft.category_id,
+            crate::domain::models::Field::Value(category_id)
+        );
+
+        apply_choice(&mut draft, Choice::Category(None), today).expect("clear category");
+        assert_eq!(draft.category_id, crate::domain::models::Field::Null);
     }
 }

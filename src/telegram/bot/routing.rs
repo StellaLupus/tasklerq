@@ -31,6 +31,10 @@ pub enum TextRoute {
     FilterBlocked,
     /// Режим массового выбора открыт и не принимает свободный текст.
     BulkBlocked,
+    /// Форма ввода названия отдела или магазина покупок.
+    ShoppingTextField,
+    /// Экран настройки порядка отделов магазина: свободный текст заблокирован.
+    ShoppingBlocked,
     /// Список покупок или чек-лист.
     ///
     /// Покупки (`direct: true`) добавляются сразу в этот список, с ним же
@@ -80,6 +84,7 @@ impl TextRoute {
                     _ => Self::FilterBlocked,
                 },
                 Some(Form::BulkSelect(_)) => Self::BulkBlocked,
+                Some(Form::ShoppingText { .. }) => Self::ShoppingTextField,
                 _ => Self::General,
             },
             Screen::Results { .. } => Self::Search,
@@ -96,6 +101,7 @@ impl TextRoute {
                 None => Self::General,
             },
             Screen::Agenda { .. } => Self::Menu,
+            Screen::ShoppingStoreOrder { .. } => Self::ShoppingBlocked,
             Screen::Welcome
             | Screen::FirstContact(_)
             | Screen::Lists
@@ -127,6 +133,15 @@ impl TextRoute {
             | Screen::Member { .. }
             | Screen::Invites
             | Screen::Journal { .. }
+            | Screen::ShoppingMode { .. }
+            | Screen::ShoppingManage { .. }
+            | Screen::ShoppingCategories { .. }
+            | Screen::ShoppingCategory { .. }
+            | Screen::ConfirmDeleteCategory { .. }
+            | Screen::ShoppingStores { .. }
+            | Screen::ShoppingStore { .. }
+            | Screen::ConfirmDeleteStore { .. }
+            | Screen::ItemCategory { .. }
             | Screen::Processing { .. }
             | Screen::Draft { .. } => Self::General,
         }
@@ -172,6 +187,8 @@ impl TextRoute {
             | Self::EditorBlocked
             | Self::FilterBlocked
             | Self::BulkBlocked
+            | Self::ShoppingTextField
+            | Self::ShoppingBlocked
             | Self::General => None,
         }
     }
@@ -261,6 +278,7 @@ mod tests {
             conflict: None,
             conflict_seen: None,
             duplicate: None,
+            category_page: 0,
         }
     }
 
@@ -555,6 +573,96 @@ mod tests {
                 None,
             ),
             (Screen::Form, Some(bulk_select(BulkStep::Selecting)), None),
+            (
+                Screen::Form,
+                Some(Form::ShoppingText {
+                    target: crate::telegram::bot::model::ShoppingTextTarget::NewCategory,
+                    back: Screen::Settings,
+                }),
+                None,
+            ),
+            (
+                Screen::ShoppingMode {
+                    list_id: Uuid::nil(),
+                    from_lists: false,
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ShoppingManage {
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ShoppingCategories {
+                    page: 0,
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ShoppingCategory {
+                    category_id: Uuid::nil(),
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ConfirmDeleteCategory {
+                    category_id: Uuid::nil(),
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ShoppingStores {
+                    page: 0,
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ShoppingStore {
+                    store_id: Uuid::nil(),
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ShoppingStoreOrder {
+                    store_id: Uuid::nil(),
+                    selected_category_id: None,
+                    page: 0,
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ConfirmDeleteStore {
+                    store_id: Uuid::nil(),
+                    back: Box::new(Screen::Settings),
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ItemCategory {
+                    item_id: Uuid::nil(),
+                    page: 0,
+                    back: Box::new(Screen::Menu),
+                },
+                None,
+                None,
+            ),
             (Screen::Processing { job_id: None }, None, None),
             (
                 Screen::Draft {
@@ -634,6 +742,16 @@ mod tests {
                 | Screen::Member { .. }
                 | Screen::Invites
                 | Screen::Journal { .. }
+                | Screen::ShoppingMode { .. }
+                | Screen::ShoppingManage { .. }
+                | Screen::ShoppingCategories { .. }
+                | Screen::ShoppingCategory { .. }
+                | Screen::ConfirmDeleteCategory { .. }
+                | Screen::ShoppingStores { .. }
+                | Screen::ShoppingStore { .. }
+                | Screen::ShoppingStoreOrder { .. }
+                | Screen::ConfirmDeleteStore { .. }
+                | Screen::ItemCategory { .. }
                 | Screen::Processing { .. }
                 | Screen::Draft { .. } => None,
             };
@@ -818,6 +936,79 @@ mod tests {
             let form = bulk_select(step);
             let route = TextRoute::classify(&Screen::Form, Some(&form), None);
             assert_eq!(route, TextRoute::BulkBlocked, "step={step:?}");
+            for llm_capture in [true, false] {
+                assert_eq!(route.hint(llm_capture), None);
+            }
+        }
+    }
+
+    #[test]
+    fn shopping_text_form_and_store_order_route_text_correctly() {
+        use crate::telegram::bot::model::ShoppingTextTarget;
+
+        let form = Form::ShoppingText {
+            target: ShoppingTextTarget::NewCategory,
+            back: Screen::Settings,
+        };
+        let route = TextRoute::classify(&Screen::Form, Some(&form), None);
+        assert_eq!(route, TextRoute::ShoppingTextField);
+        for llm_capture in [true, false] {
+            assert_eq!(route.hint(llm_capture), None);
+        }
+
+        let order_screen = Screen::ShoppingStoreOrder {
+            store_id: Uuid::nil(),
+            selected_category_id: None,
+            page: 0,
+            back: Box::new(Screen::Settings),
+        };
+        let route = TextRoute::classify(&order_screen, None, None);
+        assert_eq!(route, TextRoute::ShoppingBlocked);
+        for llm_capture in [true, false] {
+            assert_eq!(route.hint(llm_capture), None);
+        }
+
+        let general_screens = [
+            Screen::ShoppingMode {
+                list_id: Uuid::nil(),
+                from_lists: false,
+            },
+            Screen::ShoppingManage {
+                back: Box::new(Screen::Settings),
+            },
+            Screen::ShoppingCategories {
+                page: 0,
+                back: Box::new(Screen::Settings),
+            },
+            Screen::ShoppingCategory {
+                category_id: Uuid::nil(),
+                back: Box::new(Screen::Settings),
+            },
+            Screen::ConfirmDeleteCategory {
+                category_id: Uuid::nil(),
+                back: Box::new(Screen::Settings),
+            },
+            Screen::ShoppingStores {
+                page: 0,
+                back: Box::new(Screen::Settings),
+            },
+            Screen::ShoppingStore {
+                store_id: Uuid::nil(),
+                back: Box::new(Screen::Settings),
+            },
+            Screen::ConfirmDeleteStore {
+                store_id: Uuid::nil(),
+                back: Box::new(Screen::Settings),
+            },
+            Screen::ItemCategory {
+                item_id: Uuid::nil(),
+                page: 0,
+                back: Box::new(Screen::Menu),
+            },
+        ];
+        for screen in general_screens {
+            let route = TextRoute::classify(&screen, None, None);
+            assert_eq!(route, TextRoute::General, "{screen:?}");
             for llm_capture in [true, false] {
                 assert_eq!(route.hint(llm_capture), None);
             }

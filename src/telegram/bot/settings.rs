@@ -173,6 +173,12 @@ fn settings(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
             back_button("👤 Профиль", Screen::Profile),
             back_button("🔔 Уведомления", Screen::Notifications),
         ])
+        .row(vec![back_button(
+            ru::SHOPPING_MANAGE_BUTTON,
+            Screen::ShoppingManage {
+                back: Box::new(Screen::Settings),
+            },
+        )])
         .row(vec![back_button("⚠️ Опасное", Screen::Danger)]);
 
     if user.role == UserRole::Owner {

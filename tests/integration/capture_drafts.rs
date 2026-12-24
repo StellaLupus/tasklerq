@@ -30,6 +30,7 @@ fn raw(title: &str, kind: ListKind) -> RawItem {
         priority: None,
         assignee: None,
         assignee_id: None,
+        category_id: Field::Missing,
         tags: Vec::new(),
         quantity: None,
         unit: None,
@@ -2122,4 +2123,67 @@ async fn an_unknown_list_name_does_not_close_the_list_question() {
         !view.validated.items[0].list_auto_selected,
         "the chosen list is not an automatic fallback"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_degrades_deleted_shopping_category_to_missing() {
+    use tasklerq::storage::repositories::shopping;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let now = Utc::now();
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let existing_cat =
+        shopping::create_category(&mut conn, household.household_id, "Фермерское", now)
+            .await
+            .expect("create existing category");
+    let deleted_cat =
+        shopping::create_category(&mut conn, household.household_id, "Временный отдел", now)
+            .await
+            .expect("create category to delete");
+    shopping::delete_category(
+        &mut conn,
+        household.household_id,
+        deleted_cat.id,
+        now + Duration::seconds(1),
+    )
+    .await
+    .expect("delete category");
+    let foreign_cat =
+        shopping::create_category(&mut conn, foreign.household_id, "Чужой отдел", now)
+            .await
+            .expect("create foreign category");
+
+    let mut milk = raw("Молоко", ListKind::Shopping);
+    milk.category_id = Field::Value(deleted_cat.id);
+    let mut cheese = raw("Сыр фермерский", ListKind::Shopping);
+    cheese.category_id = Field::Value(existing_cat.id);
+    let mut tea = raw("Чай", ListKind::Shopping);
+    tea.category_id = Field::Value(foreign_cat.id);
+
+    let id = draft::create(&mut conn, capture(&household, vec![milk, cheese, tea]), now)
+        .await
+        .expect("draft")
+        .id;
+
+    let confirmed = draft::confirm(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        id,
+        now + Duration::minutes(1),
+    )
+    .await
+    .expect("confirm must degrade deleted/foreign categories and keep existing ones");
+
+    assert!(!confirmed.replayed);
+    assert_eq!(confirmed.items.len(), 3);
+    assert_eq!(confirmed.items[0].title, "Молоко");
+    assert_eq!(confirmed.items[0].category_id, None);
+    assert_eq!(confirmed.items[1].title, "Сыр фермерский");
+    assert_eq!(confirmed.items[1].category_id, Some(existing_cat.id));
+    assert_eq!(confirmed.items[2].title, "Чай");
+    assert_eq!(confirmed.items[2].category_id, None);
 }

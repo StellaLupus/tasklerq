@@ -18,7 +18,7 @@ use super::schema::{RawDateError, RawItem, RawRecurrence};
 use super::validate::{MAX_INTERVAL, parse_time};
 use super::wire::{DateExpr, EventItem, Item, Repeat, ShoppingItem, TaskItem};
 use crate::domain::events::end_day;
-use crate::domain::models::{ListKind, MonthRule, RecurrenceFreq, RecurrenceInput};
+use crate::domain::models::{Field, ListKind, MonthRule, RecurrenceFreq, RecurrenceInput};
 use crate::domain::recurrence::Due;
 
 /// Преобразовать элемент ответа в элемент черновика.
@@ -91,6 +91,7 @@ fn convert_task(item: &TaskItem, context: &CaptureContext) -> RawItem {
         priority: item.priority.map(priority_name).map(ToOwned::to_owned),
         assignee: item.assignee.clone(),
         assignee_id: None,
+        category_id: Field::Missing,
         tags: item.tags.clone(),
         quantity: None,
         unit: None,
@@ -116,6 +117,7 @@ fn convert_shopping(item: &ShoppingItem, kind: ListKind, context: &CaptureContex
         priority: item.priority.map(priority_name).map(ToOwned::to_owned),
         assignee: item.assignee.clone(),
         assignee_id: None,
+        category_id: Field::Missing,
         tags: item.tags.clone(),
         quantity: item.quantity,
         unit: item.unit.clone(),
@@ -147,6 +149,7 @@ fn convert_event(item: &EventItem, context: &CaptureContext) -> RawItem {
         priority: None,
         assignee: item.assignee.clone(),
         assignee_id: None,
+        category_id: Field::Missing,
         tags: item.tags.clone(),
         quantity: None,
         unit: None,

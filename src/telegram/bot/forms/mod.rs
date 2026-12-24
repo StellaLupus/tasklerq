@@ -14,8 +14,8 @@ use crate::storage::repositories::{admin_accounts, households, items, lists};
 use crate::telegram::views::{self, Lookup};
 
 use super::model::{
-    Editor, EditorTarget, FirstContactScreen, Form, ItemDraft, ItemSnapshot, Screen, Step,
-    TimeField,
+    Editor, EditorTarget, FirstContactScreen, Form, ItemDraft, ItemSnapshot, Screen,
+    ShoppingTextTarget, Step, TimeField,
 };
 use super::{Ctx, Fail};
 
@@ -162,6 +162,7 @@ pub async fn start_new_editor(
         conflict: None,
         conflict_seen: None,
         duplicate: None,
+        category_page: 0,
     };
     editor::show(ctx, editor).await
 }
@@ -216,6 +217,7 @@ pub async fn quick_add_in_list(
         conflict: None,
         conflict_seen: None,
         duplicate: None,
+        category_page: 0,
     };
     editor::show(ctx, editor).await
 }
@@ -286,6 +288,7 @@ pub async fn start_editor(ctx: &mut Ctx<'_>, item_id: Uuid, back: Screen) -> Res
         conflict: None,
         conflict_seen: None,
         duplicate: None,
+        category_page: 0,
     };
     editor::show(ctx, editor).await
 }
@@ -359,6 +362,16 @@ pub async fn start_draft_time(ctx: &mut Ctx<'_>, draft_id: Uuid, index: usize) -
 pub async fn start_draft_due(ctx: &mut Ctx<'_>, draft_id: Uuid, index: usize) -> Result<(), Fail> {
     ctx.user()?;
     open(ctx, Form::DraftDue { draft_id, index }).await
+}
+
+/// Начать ввод названия отдела или магазина покупок.
+pub async fn start_shopping_text(
+    ctx: &mut Ctx<'_>,
+    target: ShoppingTextTarget,
+    back: Screen,
+) -> Result<(), Fail> {
+    ctx.user()?;
+    open(ctx, Form::ShoppingText { target, back }).await
 }
 
 /// Начать первый контакт: онбординг или информационный экран.
@@ -452,12 +465,6 @@ async fn lists_of_kind(ctx: &mut Ctx<'_>, kind: ListKind) -> Result<Vec<List>, F
     Ok(lists::list(&mut *ctx.conn, household_id)
         .await?
         .into_iter()
-        .filter(|list| {
-            !list.is_archived
-                && match kind {
-                    ListKind::Tasks | ListKind::Events => list.kind == kind,
-                    _ => !matches!(list.kind, ListKind::Tasks | ListKind::Events),
-                }
-        })
+        .filter(|list| !list.is_archived && list.kind == kind)
         .collect())
 }

@@ -7290,3 +7290,649 @@ async fn mine_screen_excludes_archived_deleted_lists_and_foreign_or_non_task_ite
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_manage_settings_forms_and_text_routing() {
+    let db = db().await;
+    let mut owner = onboarded_named(&db.pool, "Alice").await;
+    let mut member = invite(&mut owner, &db.pool, "Bob").await;
+
+    // Владелец видит «🛒 Магазины и отделы» в настройках.
+    owner.press("Настройки").await;
+    owner.assert_has_button("🛒 Магазины и отделы");
+
+    // Участник (member) тоже видит «🛒 Магазины и отделы» в настройках.
+    member.press("Настройки").await;
+    member.assert_has_button("🛒 Магазины и отделы");
+
+    // Переходим в управление отделами и магазинами от имени участника.
+    member.press("🛒 Магазины и отделы").await;
+    member.assert_screen_contains("Настройки › Магазины и отделы");
+    member.assert_has_button("🗂 Отделы (11)");
+    member.assert_has_button("🏪 Магазины (0)");
+
+    // Создание нового отдела через Form::ShoppingText и проверка дубликата без 25P02.
+    member.press("Отделы").await;
+    member.assert_screen_contains("Отделы · 11");
+    member.press("➕ Новый отдел").await;
+    member.assert_screen_contains("Напишите название отдела");
+
+    // Дубликат имени оставляет форму активной с inline-баннером.
+    member.text("Аптека").await;
+    member.assert_screen_contains("Отдел с таким названием уже есть.");
+    member.assert_screen_contains("Напишите название отдела");
+
+    // Валидное имя создаёт отдел и возвращает в список отделов.
+    member.text("Зоотовары").await;
+    member.assert_screen_contains("Отдел создан.");
+    member.assert_screen_contains("Отделы · 12");
+
+    // Находим и открываем «Зоотовары» на 2-й странице, сдвигаем вверх и удаляем.
+    member.press("→").await;
+    member.press("Зоотовары").await;
+    member.assert_screen_contains("Позиция: 12 из 12");
+    member.press("⬆️ Выше").await;
+    member.assert_screen_contains("Позиция: 11 из 12");
+    member.press("🗑 Удалить").await;
+    member.assert_screen_contains("Без категории");
+    member.press("🗑 Да, удалить").await;
+    member.assert_screen_contains("Отдел удалён.");
+    member.assert_screen_contains("Отделы · 11");
+
+    // Создаём магазин, открываем «Порядок отделов», проверяем блокировку текста и сдвиг.
+    member.press("Назад").await;
+    member.press("Магазины").await;
+    member.press("➕ Новый магазин").await;
+    member.assert_screen_contains("Напишите название магазина");
+    member.text("Пятёрочка").await;
+    member.assert_screen_contains("Магазин создан.");
+    member.assert_screen_contains("Магазины · 1");
+
+    member.press("Пятёрочка").await;
+    member.press("📋 Порядок отделов").await;
+    member.assert_screen_contains("Порядок отделов");
+
+    // Свободный текст на ShoppingStoreOrder блокируется баннером, экран остаётся тем же.
+    member.text("купить молоко").await;
+    member.assert_screen_contains("Сначала завершите или отмените настройку");
+    member.assert_screen_contains("Порядок отделов");
+
+    // Выбираем 2-й отдел «Молочное и яйца» и двигаем вверх.
+    member.press("2. Молочное и яйца").await;
+    member.assert_has_button("⬆️ Выше");
+    member.assert_has_button("⬇️ Ниже");
+    member.press("⬆️ Выше").await;
+    member.assert_screen_contains("● 1. Молочное и яйца");
+
+    // Удаляем магазин.
+    member.press("Назад").await;
+    member.press("🗑 Удалить").await;
+    member.press("🗑 Да, удалить").await;
+    member.assert_screen_contains("Магазин удалён.");
+    member.assert_screen_contains("Магазины · 0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_manage_edge_cases_version_paging_and_safe_back() {
+    use tasklerq::domain::shopping::{ShoppingSortMode, ShoppingUserSettings};
+    use tasklerq::storage::repositories::{shopping, users};
+
+    let db = db().await;
+    let mut owner = onboarded_named(&db.pool, "Alice").await;
+    let household = household_for(&db.pool, owner.chat).await;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+
+    // 1. Form::ShoppingText: ошибка длины (>64), отмена, переименование и NotFound.
+    owner.press("Настройки").await;
+    owner.press("🛒 Магазины и отделы").await;
+    owner.press("Отделы").await;
+    owner.press("➕ Новый отдел").await;
+    owner.text(&"а".repeat(65)).await;
+    owner.assert_screen_contains("Название — от 1 до 64 символов.");
+    owner.press("Отмена").await;
+    owner.assert_screen_contains("Отделы · 11");
+
+    // Переименовываем первый отдел, затем удаляем его в БД во время открытой формы переименования.
+    owner.press("Овощи и фрукты").await;
+    owner.press("✏️ Переименовать").await;
+    owner.text("Свежие овощи").await;
+    owner.assert_screen_contains("Отдел переименован.");
+    owner.assert_screen_contains("Свежие овощи");
+
+    owner.press("✏️ Переименовать").await;
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let cats = shopping::list_categories(&mut conn, household.household_id)
+            .await
+            .expect("list categories");
+        let first_id = cats[0].id;
+        shopping::delete_category(
+            &mut conn,
+            household.household_id,
+            first_id,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("delete category");
+    }
+    owner.text("Несуществующий").await;
+    owner.assert_screen_contains("Отдел уже удалён.");
+    owner.assert_screen_contains("Отделы · 10");
+
+    // 2. Сдвиг через границу страницы (8 <-> 9) в ShoppingStoreOrder.
+    owner.press("Назад").await;
+    owner.press("Магазины").await;
+    owner.press("➕ Новый магазин").await;
+    owner.text("Ашан").await;
+    owner.press("Ашан").await;
+    owner.press("📋 Порядок отделов").await;
+    owner.press("8. ").await;
+    owner.press("⬇️ Ниже").await;
+    owner.assert_screen_contains("● 9. ");
+    owner.assert_screen_contains("Страница 2 из 2");
+    owner.press("⬆️ Выше").await;
+    owner.assert_screen_contains("● 8. ");
+    owner.assert_screen_contains("Страница 1 из 2");
+
+    // 3. set_mode: валидный выбор и конкурентно удалённый магазин.
+    let (store_id, cat_id) = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let stores = shopping::list_stores(&mut conn, household.household_id)
+            .await
+            .expect("stores");
+        let cats = shopping::list_categories(&mut conn, household.household_id)
+            .await
+            .expect("cats");
+        (stores[0].id, cats[0].id)
+    };
+    let (msg_id, _) = owner.active();
+    let set_default = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ShoppingSetMode {
+            list_id: household.shopping_list_id,
+            from_lists: false,
+            mode: ShoppingSortMode::Default,
+        },
+    )
+    .await;
+    owner.press_data(&set_default, msg_id).await;
+    owner.assert_screen_contains("Покупки");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let u = users::get(&mut conn, household.household_id, household.owner_id)
+            .await
+            .expect("user");
+        assert_eq!(
+            ShoppingUserSettings::from_user_settings(&u.settings)
+                .mode_for(household.shopping_list_id),
+            ShoppingSortMode::Default
+        );
+    }
+
+    // Удаляем магазин и пробуем выбрать его: режим не должен перезаписаться висячим store_id.
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        shopping::delete_store(&mut conn, household.household_id, store_id)
+            .await
+            .expect("delete store");
+    }
+    let (msg_id, _) = owner.active();
+    let set_deleted_store = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ShoppingSetMode {
+            list_id: household.shopping_list_id,
+            from_lists: false,
+            mode: ShoppingSortMode::Store(store_id),
+        },
+    )
+    .await;
+    owner.press_data(&set_deleted_store, msg_id).await;
+    owner.assert_screen_contains("Магазин уже удалён.");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let u = users::get(&mut conn, household.household_id, household.owner_id)
+            .await
+            .expect("user");
+        assert_eq!(
+            ShoppingUserSettings::from_user_settings(&u.settings)
+                .mode_for(household.shopping_list_id),
+            ShoppingSortMode::Default
+        );
+    }
+
+    // 4. item_set_category: установка, снятие, устаревшая версия и выполненная позиция.
+    let created = create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        new_item(household.shopping_list_id, "Сырники"),
+    )
+    .await;
+    let card_back = Screen::Item {
+        item_id: created.id,
+        back: Box::new(Screen::List {
+            list_id: household.shopping_list_id,
+            page: 0,
+            edit: true,
+            from_lists: false,
+        }),
+        completion_id: None,
+    };
+
+    // Установка отдела с актуальной версией.
+    let (msg_id, _) = owner.active();
+    let set_cat = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ItemSetCategory {
+            item_id: created.id,
+            version: created.version,
+            category_id: Some(cat_id),
+            back: card_back.clone(),
+        },
+    )
+    .await;
+    owner.press_data(&set_cat, msg_id).await;
+    owner.assert_screen_contains("Отдел обновлён.");
+    let updated = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        items::get(&mut conn, household.household_id, created.id)
+            .await
+            .expect("item")
+    };
+    assert_eq!(updated.category_id, Some(cat_id));
+
+    // Устаревшая версия (created.version вместо updated.version) отклоняется без изменения.
+    let (msg_id, _) = owner.active();
+    let stale_clear = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ItemSetCategory {
+            item_id: created.id,
+            version: created.version,
+            category_id: None,
+            back: card_back.clone(),
+        },
+    )
+    .await;
+    owner.press_data(&stale_clear, msg_id).await;
+    owner.assert_screen_contains("Данные уже изменились.");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let after_stale = items::get(&mut conn, household.household_id, created.id)
+            .await
+            .expect("item");
+        assert_eq!(after_stale.category_id, Some(cat_id));
+    }
+
+    // Снятие отдела с актуальной версией.
+    let (msg_id, _) = owner.active();
+    let clear_cat = action_callback(
+        &db.pool,
+        owner.chat,
+        household.household_id,
+        Action::ItemSetCategory {
+            item_id: created.id,
+            version: updated.version,
+            category_id: None,
+            back: card_back,
+        },
+    )
+    .await;
+    owner.press_data(&clear_cat, msg_id).await;
+    owner.assert_screen_contains("Категория снята.");
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let cleared = items::get(&mut conn, household.household_id, created.id)
+            .await
+            .expect("item");
+        assert_eq!(cleared.category_id, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_list_groups_by_category_paginates_by_16_and_checklist_stays_flat_by_8() {
+    let db = db().await;
+    let mut owner = onboarded_named(&db.pool, "Алексей").await;
+    let household = household_for(&db.pool, owner.chat).await;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+
+    // Пустой список покупок тоже показывает кнопку переключения режима.
+    owner.press("Покупки").await;
+    owner.assert_screen_contains("Список покупок пуст");
+    owner.assert_has_button("🗂 По отделам");
+
+    // Добавляем категории и 18 позиций (категоризированные, без категории, выполненная).
+    let categories = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        tasklerq::storage::repositories::shopping::list_categories(
+            &mut conn,
+            household.household_id,
+        )
+        .await
+        .expect("categories")
+    };
+    let dairy = categories
+        .iter()
+        .find(|c| c.name == "Молочное и яйца")
+        .expect("dairy");
+    let bread = categories
+        .iter()
+        .find(|c| c.name == "Хлеб и выпечка")
+        .expect("bread");
+
+    let mut milk = new_item(household.shopping_list_id, "Молоко");
+    milk.category_id = Field::Value(dairy.id);
+    create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        milk,
+    )
+    .await;
+
+    let mut loaf = new_item(household.shopping_list_id, "Батон");
+    loaf.category_id = Field::Value(bread.id);
+    create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        loaf,
+    )
+    .await;
+
+    let mut done_item = new_item(household.shopping_list_id, "Сыр");
+    done_item.category_id = Field::Value(dairy.id);
+    let done_created = create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        done_item,
+    )
+    .await;
+    sqlx::query("UPDATE items SET status = 'done', completed_at = now() WHERE id = $1")
+        .bind(done_created.id)
+        .execute(&db.pool)
+        .await
+        .expect("mark done");
+
+    // 14 позиций без категории → всего 16 открытых + 1 выполненная = 17 позиций (2 страницы по 16).
+    for n in 1..=14 {
+        create_item(
+            &db.pool,
+            &household,
+            household.shopping_list_id,
+            &actor,
+            new_item(household.shopping_list_id, &format!("Товар {n:02}")),
+        )
+        .await;
+    }
+
+    // Битый/удалённый store_id в настройках пользователя мягко деградирует в «По отделам».
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        tasklerq::storage::repositories::users::set_shopping_mode(
+            &mut conn,
+            household.household_id,
+            household.owner_id,
+            household.shopping_list_id,
+            tasklerq::domain::shopping::ShoppingSortMode::Store(Uuid::now_v7()),
+            Utc::now(),
+        )
+        .await
+        .expect("set deleted store mode");
+    }
+
+    owner.press("Назад").await;
+    owner.press("Покупки").await;
+    let screen = owner.screen();
+    assert!(screen.contains("<b>Молочное и яйца</b>"), "{screen}");
+    assert!(screen.contains("<b>Хлеб и выпечка</b>"), "{screen}");
+    assert!(screen.contains("<b>Без категории</b>"), "{screen}");
+    assert!(screen.contains("Страница 1 из 2"), "{screen}");
+    owner.assert_has_button("🗂 По отделам");
+    // На первой странице все 16 открытых; выполненная «Сыр» ушла на вторую страницу.
+    assert!(!screen.contains("<b>Куплено</b>"), "{screen}");
+
+    owner.press("→").await;
+    let page2 = owner.screen();
+    assert!(page2.contains("Страница 2 из 2"), "{page2}");
+    assert!(page2.contains("<b>Куплено</b>"), "{page2}");
+    assert!(page2.contains("☑ Сыр"), "{page2}");
+
+    // Чек-лист остаётся плоским с пагинацией по 8 и без кнопки режима.
+    let checklist = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        lists::create(
+            &mut conn,
+            household.household_id,
+            ListKind::Checklist,
+            "Дача",
+            Utc::now(),
+        )
+        .await
+        .expect("checklist")
+    };
+    for n in 1..=10 {
+        create_item(
+            &db.pool,
+            &household,
+            checklist.id,
+            &actor,
+            new_item(checklist.id, &format!("Дело {n:02}")),
+        )
+        .await;
+    }
+
+    owner.text("/start").await;
+    owner.press("Все списки").await;
+    owner.press("Дача").await;
+    let checklist_screen = owner.screen();
+    assert!(
+        checklist_screen.contains("<b>Купить</b>"),
+        "{checklist_screen}"
+    );
+    assert!(
+        !checklist_screen.contains("Без категории"),
+        "{checklist_screen}"
+    );
+    assert!(
+        !checklist_screen.contains("По отделам"),
+        "{checklist_screen}"
+    );
+    assert!(
+        checklist_screen.contains("Страница 1 из 2"),
+        "{checklist_screen}"
+    );
+    assert!(checklist_screen.contains("Дело 08"), "{checklist_screen}");
+    assert!(!checklist_screen.contains("Дело 09"), "{checklist_screen}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_card_shows_category_line_and_category_button_only_for_open_shopping() {
+    let db = db().await;
+    let mut owner = onboarded_named(&db.pool, "Алексей").await;
+    let household = household_for(&db.pool, owner.chat).await;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+
+    let dairy = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        tasklerq::storage::repositories::shopping::list_categories(
+            &mut conn,
+            household.household_id,
+        )
+        .await
+        .expect("categories")
+        .into_iter()
+        .find(|c| c.name == "Молочное и яйца")
+        .expect("dairy")
+    };
+
+    let mut milk = new_item(household.shopping_list_id, "Кефир");
+    milk.category_id = Field::Value(dairy.id);
+    create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        milk,
+    )
+    .await;
+
+    let mut done_milk = new_item(household.shopping_list_id, "Творог");
+    done_milk.category_id = Field::Value(dairy.id);
+    let done_item = create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        done_milk,
+    )
+    .await;
+    sqlx::query("UPDATE items SET status = 'done', completed_at = now() WHERE id = $1")
+        .bind(done_item.id)
+        .execute(&db.pool)
+        .await
+        .expect("mark done");
+
+    // Открытая карточка покупки: строка отдела + кнопка «🗂 Категория».
+    owner.press("Покупки").await;
+    owner.press("Править").await;
+    owner.press("Кефир").await;
+    owner.assert_screen_contains("🗂 Отдел: Молочное и яйца");
+    owner.assert_has_button("🗂 Категория");
+
+    // Нажатие «🗂 Категория» открывает экран выбора отдела с крошкой родительского списка.
+    owner.press("🗂 Категория").await;
+    owner.assert_screen_contains("Покупки › Кефир › Отдел");
+    owner.press("Назад").await;
+    owner.press("Назад").await;
+
+    // Выполненная карточка покупки: строка отдела есть, кнопки «🗂 Категория» нет.
+    owner.press("Творог").await;
+    owner.assert_screen_contains("🗂 Отдел: Молочное и яйца");
+    assert!(
+        !owner.screen().contains("🗂 Категория"),
+        "done shopping card must not show category button:\n{}",
+        owner.screen()
+    );
+
+    // Открытая карточка чек-листа: кнопки «🗂 Категория» нет.
+    let checklist = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        lists::create(
+            &mut conn,
+            household.household_id,
+            ListKind::Checklist,
+            "В дорогу",
+            Utc::now(),
+        )
+        .await
+        .expect("checklist")
+    };
+    create_item(
+        &db.pool,
+        &household,
+        checklist.id,
+        &actor,
+        new_item(checklist.id, "Паспорт"),
+    )
+    .await;
+
+    owner.text("/start").await;
+    owner.press("Все списки").await;
+    owner.press("В дорогу").await;
+    owner.press("Править").await;
+    owner.press("Паспорт").await;
+    assert!(
+        !owner.screen().contains("🗂 Категория"),
+        "checklist card must not show category button:\n{}",
+        owner.screen()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editor_step_category_paginates_and_is_hidden_on_checklist() {
+    let db = db().await;
+    let mut owner = onboarded_named(&db.pool, "Алексей").await;
+    let household = household_for(&db.pool, owner.chat).await;
+
+    // В редакторе новой покупки есть кнопка «🗂 Отдел» и пагинация по 8 отделов (11 стартовых → 2 страницы).
+    owner.press("Покупки").await;
+    owner.press("Добавить").await;
+    owner.text("Витамины").await;
+    owner.assert_screen_contains("Отдел: авто");
+    owner.assert_has_button("🗂 Отдел");
+
+    owner.press("🗂 Отдел").await;
+    owner.assert_screen_contains("Страница 1 из 2");
+    owner.assert_has_button("✖ Без категории");
+    owner.press("→").await;
+    owner.assert_screen_contains("Страница 2 из 2");
+    owner.press("Аптека").await;
+    owner.assert_screen_contains("Отдел: Аптека");
+    owner.press("Сохранить").await;
+
+    // Сохранённая позиция получила категорию «Аптека».
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let list_items = items::list_by_list(
+            &mut conn,
+            household.household_id,
+            household.shopping_list_id,
+        )
+        .await
+        .expect("items");
+        let cats = tasklerq::storage::repositories::shopping::list_categories(
+            &mut conn,
+            household.household_id,
+        )
+        .await
+        .expect("categories");
+        let pharmacy = cats.iter().find(|c| c.name == "Аптека").expect("pharmacy");
+        let item = list_items
+            .iter()
+            .find(|i| i.title == "Витамины")
+            .expect("saved item");
+        assert_eq!(item.category_id, Some(pharmacy.id));
+    }
+
+    // В редакторе чек-листа нет поля и кнопки «🗂 Отдел».
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        lists::create(
+            &mut conn,
+            household.household_id,
+            ListKind::Checklist,
+            "Чек-лист",
+            Utc::now(),
+        )
+        .await
+        .expect("checklist");
+    }
+    owner.text("/start").await;
+    owner.press("Все списки").await;
+    owner.press("Чек-лист").await;
+    owner.press("Добавить").await;
+    owner.text("Фонарик").await;
+    assert!(
+        !owner.screen().contains("🗂 Отдел"),
+        "checklist editor must not show category button:\n{}",
+        owner.screen()
+    );
+    assert!(
+        !owner.screen().contains("Отдел:"),
+        "checklist editor must not show category line:\n{}",
+        owner.screen()
+    );
+}

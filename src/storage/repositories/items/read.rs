@@ -8,6 +8,7 @@ use super::row::{ITEM_COLUMNS, ItemRow, hydrate_many, load_item, row_by_id};
 use crate::domain::calendar::CalendarItem;
 use crate::domain::error::DomainError;
 use crate::domain::models::{Item, ListKind};
+use crate::domain::shopping::ShoppingSortMode;
 use crate::storage::repositories::lists;
 
 /// Получить активный элемент.
@@ -49,6 +50,81 @@ pub async fn list_by_list(
     .bind(list_id)
     .fetch_all(&mut *conn)
     .await?;
+
+    hydrate_many(conn, rows).await
+}
+
+/// Элементы списка с сортировкой покупок по выбранному режиму.
+///
+/// Открытые позиции всегда сверху (в режимах `Category` и `Store` — сгруппированы
+/// по отделам, «Без категории» в конце открытых), выполненные («Куплено») —
+/// плоским списком внизу по `position, created_at, id`.
+pub async fn list_by_list_sorted(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    list_id: Uuid,
+    mode: ShoppingSortMode,
+) -> Result<Vec<Item>, DomainError> {
+    lists::get_visible(conn, household_id, list_id).await?;
+
+    let rows = match mode {
+        ShoppingSortMode::Default => {
+            sqlx::query_as::<_, ItemRow>(&format!(
+                "SELECT {ITEM_COLUMNS}
+                 FROM items i
+                 WHERE i.household_id = $1 AND i.list_id = $2 AND i.deleted_at IS NULL
+                 ORDER BY CASE WHEN i.status = 'open' THEN 0 ELSE 1 END,
+                          i.position ASC, i.created_at ASC, i.id ASC"
+            ))
+            .bind(household_id)
+            .bind(list_id)
+            .fetch_all(&mut *conn)
+            .await?
+        }
+        ShoppingSortMode::Category => {
+            sqlx::query_as::<_, ItemRow>(&format!(
+                "SELECT {ITEM_COLUMNS}
+                 FROM items i
+                 LEFT JOIN shopping_categories c
+                        ON c.id = i.category_id AND c.household_id = i.household_id
+                 WHERE i.household_id = $1 AND i.list_id = $2 AND i.deleted_at IS NULL
+                 ORDER BY CASE WHEN i.status = 'open' THEN 0 ELSE 1 END,
+                          CASE WHEN i.status = 'open' THEN (i.category_id IS NULL) END ASC,
+                          CASE WHEN i.status = 'open' THEN c.position END ASC NULLS LAST,
+                          CASE WHEN i.status = 'open' THEN c.id END ASC NULLS LAST,
+                          i.position ASC, i.created_at ASC, i.id ASC"
+            ))
+            .bind(household_id)
+            .bind(list_id)
+            .fetch_all(&mut *conn)
+            .await?
+        }
+        ShoppingSortMode::Store(store_id) => {
+            sqlx::query_as::<_, ItemRow>(&format!(
+                "SELECT {ITEM_COLUMNS}
+                 FROM items i
+                 LEFT JOIN shopping_categories c
+                        ON c.id = i.category_id AND c.household_id = i.household_id
+                 LEFT JOIN shopping_store_categories sc
+                        ON sc.store_id = $3
+                       AND sc.category_id = i.category_id
+                       AND sc.household_id = i.household_id
+                 WHERE i.household_id = $1 AND i.list_id = $2 AND i.deleted_at IS NULL
+                 ORDER BY CASE WHEN i.status = 'open' THEN 0 ELSE 1 END,
+                          CASE WHEN i.status = 'open' THEN (i.category_id IS NULL) END ASC,
+                          CASE WHEN i.status = 'open' THEN (sc.position IS NULL) END ASC,
+                          CASE WHEN i.status = 'open' THEN sc.position END ASC NULLS LAST,
+                          CASE WHEN i.status = 'open' THEN c.position END ASC NULLS LAST,
+                          CASE WHEN i.status = 'open' THEN c.id END ASC NULLS LAST,
+                          i.position ASC, i.created_at ASC, i.id ASC"
+            ))
+            .bind(household_id)
+            .bind(list_id)
+            .bind(store_id)
+            .fetch_all(&mut *conn)
+            .await?
+        }
+    };
 
     hydrate_many(conn, rows).await
 }

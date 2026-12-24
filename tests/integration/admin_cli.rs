@@ -2513,3 +2513,153 @@ async fn an_invalid_admin_bind_addr_does_not_fail_the_cli() {
         "the hint must point to the recovery page without a port:\n{hint}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_includes_shopping_categories_stores_memory_and_isolates_households() {
+    use tasklerq::config::TenancyMode;
+    use tasklerq::domain::models::Field;
+    use tasklerq::storage::repositories::shopping;
+
+    let db = cli_database().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let now = Utc::now();
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let cats = shopping::list_categories(&mut conn, household.household_id)
+        .await
+        .expect("categories");
+    assert_eq!(cats.len(), 11);
+    let custom_cat = shopping::create_category(&mut conn, household.household_id, "Зоотовары", now)
+        .await
+        .expect("create custom category");
+    let store = shopping::create_store(&mut conn, household.household_id, "Пятёрочка", now)
+        .await
+        .expect("create store");
+    let store_order = vec![custom_cat.id, cats[0].id];
+    shopping::set_store_order(
+        &mut conn,
+        household.household_id,
+        store.id,
+        &store_order,
+        now,
+    )
+    .await
+    .expect("set store order");
+
+    // Позиция с категорией также обучает память.
+    let mut food = support::new_item(household.shopping_list_id, "Корм для кота");
+    food.category_id = Field::Value(custom_cat.id);
+    let food = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &household.owner(),
+        food,
+    )
+    .await;
+    shopping::remember_category(
+        &mut conn,
+        household.household_id,
+        "Авокадо",
+        cats[0].id,
+        now,
+    )
+    .await
+    .expect("remember avocado");
+
+    // Данные чужого household не должны попасть в выгрузку.
+    let foreign_cat =
+        shopping::create_category(&mut conn, foreign.household_id, "ЧУЖОЙ ОТДЕЛ", now)
+            .await
+            .expect("foreign category");
+    let foreign_store =
+        shopping::create_store(&mut conn, foreign.household_id, "ЧУЖОЙ МАГАЗИН", now)
+            .await
+            .expect("foreign store");
+    shopping::set_store_order(
+        &mut conn,
+        foreign.household_id,
+        foreign_store.id,
+        &[foreign_cat.id],
+        now,
+    )
+    .await
+    .expect("foreign store order");
+    shopping::remember_category(
+        &mut conn,
+        foreign.household_id,
+        "чужой товар памяти",
+        foreign_cat.id,
+        now,
+    )
+    .await
+    .expect("foreign memory");
+
+    let exported = tasklerq::admin::export(
+        &db.pool,
+        TenancyMode::Multi,
+        Some(household.household_id),
+        now,
+    )
+    .await
+    .expect("export");
+    let json = serde_json::to_value(&exported).expect("serialize export");
+    let text = json.to_string();
+
+    let exported_cats = json["shopping_categories"]
+        .as_array()
+        .expect("shopping_categories array");
+    assert_eq!(exported_cats.len(), 12);
+    let found_cat = exported_cats
+        .iter()
+        .find(|c| c["id"] == custom_cat.id.to_string())
+        .expect("custom category exported");
+    assert_eq!(found_cat["name"], "Зоотовары");
+    assert_eq!(found_cat["position"], 11);
+    assert!(found_cat.get("created_at").is_some());
+    assert!(found_cat.get("updated_at").is_some());
+
+    let exported_stores = json["shopping_stores"]
+        .as_array()
+        .expect("shopping_stores array");
+    assert_eq!(exported_stores.len(), 1);
+    assert_eq!(exported_stores[0]["id"], store.id.to_string());
+    assert_eq!(exported_stores[0]["name"], "Пятёрочка");
+    assert_eq!(
+        exported_stores[0]["category_ids"],
+        serde_json::json!([custom_cat.id, cats[0].id])
+    );
+    assert!(exported_stores[0].get("created_at").is_some());
+    assert!(exported_stores[0].get("updated_at").is_some());
+
+    let exported_memory = json["shopping_category_memory"]
+        .as_array()
+        .expect("shopping_category_memory array");
+    assert_eq!(exported_memory.len(), 2);
+    assert_eq!(exported_memory[0]["normalized_title"], "авокадо");
+    assert_eq!(exported_memory[0]["category_id"], cats[0].id.to_string());
+    assert!(exported_memory[0].get("updated_at").is_some());
+    assert_eq!(exported_memory[1]["normalized_title"], "корм для кота");
+    assert_eq!(exported_memory[1]["category_id"], custom_cat.id.to_string());
+
+    let exported_items = json["items"].as_array().expect("items array");
+    let exported_food = exported_items
+        .iter()
+        .find(|i| i["id"] == food.id.to_string())
+        .expect("food item exported");
+    assert_eq!(exported_food["category_id"], custom_cat.id.to_string());
+
+    for forbidden in [
+        "ЧУЖОЙ ОТДЕЛ",
+        "ЧУЖОЙ МАГАЗИН",
+        "чужой товар памяти",
+        &foreign_cat.id.to_string(),
+        &foreign_store.id.to_string(),
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "export leaked foreign data {forbidden}"
+        );
+    }
+}

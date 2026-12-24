@@ -17,7 +17,9 @@ use crate::domain::validation::{
     normalize_subtasks, normalize_tags, normalize_text, normalize_text_allow_empty, normalize_unit,
     validate_fields_for_kind, validate_quantity,
 };
-use crate::storage::repositories::{active_member, events, lists, notifications, subtasks, tags};
+use crate::storage::repositories::{
+    active_member, events, lists, notifications, shopping, subtasks, tags,
+};
 
 /// Как внутренний `update` относится к серии при смене срока.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +57,29 @@ pub async fn create(
         subtasks: subtask_inputs,
         recurrence,
         source,
+        category_id,
     } = item;
+
+    let (resolved_category_id, remember_cat_id) = if list.kind != ListKind::Shopping {
+        if matches!(category_id, Field::Value(_)) {
+            return Err(DomainError::Validation(
+                "category_id is only allowed for shopping lists".into(),
+            ));
+        }
+        (None, None)
+    } else {
+        match category_id {
+            Field::Value(cat_id) => {
+                shopping::ensure_category(conn, household_id, cat_id).await?;
+                (Some(cat_id), Some(cat_id))
+            }
+            Field::Null => (None, None),
+            Field::Missing => (
+                shopping::lookup_memory(conn, household_id, &title).await?,
+                None,
+            ),
+        }
+    };
 
     let position: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position), 0) + 1
@@ -83,7 +107,7 @@ pub async fn create(
         "INSERT INTO items (
              id, household_id, list_id, title, notes, status, priority, due_at, due_date,
              end_at, end_date, assignee_user_id, created_by_user_id, source, quantity, unit,
-             position, recurrence_freq, recurrence_interval, recurrence_byweekday,
+             category_id, position, recurrence_freq, recurrence_interval, recurrence_byweekday,
              recurrence_until, recurrence_timezone, recurrence_anchor_date,
              recurrence_month_rule, recurrence_occurrence_date, recurrence_occurrence_time,
              created_at, updated_at
@@ -91,7 +115,7 @@ pub async fn create(
          VALUES (
              $1, $2, $3, $4, $5, 'open', $6, $7, $8, $9, $10, $11, $12, $13,
              $14::float8::numeric, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-             $25, $26, $26
+             $25, $26, $27, $27
          )",
     )
     .bind(item_id)
@@ -109,6 +133,7 @@ pub async fn create(
     .bind(source)
     .bind(quantity)
     .bind(unit)
+    .bind(resolved_category_id)
     .bind(position)
     .bind(recurrence_freq)
     .bind(recurrence_interval)
@@ -122,6 +147,10 @@ pub async fn create(
     .bind(now)
     .execute(&mut *conn)
     .await?;
+
+    if let Some(cat_id) = remember_cat_id {
+        shopping::remember_category(conn, household_id, &title, cat_id, now).await?;
+    }
 
     tags::set_item_tags(conn, household_id, item_id, &tag_names).await?;
     subtasks::replace(conn, item_id, &subtask_inputs, now).await?;
@@ -289,6 +318,10 @@ async fn update_inner(
     due_change: DueChange,
     batched_assignment: bool,
 ) -> Result<(Item, Option<Uuid>), DomainError> {
+    if let Field::Value(cat_id) = patch.category_id {
+        let _ = shopping::category_exists_for_share(conn, household_id, cat_id).await?;
+    }
+
     let row = row_by_id(conn, household_id, item_id, false, true).await?;
     let current = hydrate_one(conn, row.clone()).await?;
     if row.version != version {
@@ -569,6 +602,28 @@ async fn update_inner(
     };
     ensure_assignee(conn, household_id, assignee_user_id).await?;
 
+    let category_patch = patch.category_id;
+    let category_id = if target_list.kind != ListKind::Shopping {
+        match category_patch {
+            Field::Value(_) => {
+                return Err(DomainError::Validation(
+                    "category_id is only allowed for shopping lists".into(),
+                ));
+            }
+            Field::Null => None,
+            Field::Missing => row.category_id,
+        }
+    } else {
+        match category_patch {
+            Field::Value(cat_id) => {
+                shopping::ensure_category(conn, household_id, cat_id).await?;
+                Some(cat_id)
+            }
+            Field::Null => None,
+            Field::Missing => row.category_id,
+        }
+    };
+
     let tag_names = match patch.tags {
         Some(names) => normalize_tags(names)?,
         None => current.tags.iter().map(|tag| tag.name.clone()).collect(),
@@ -595,7 +650,20 @@ async fn update_inner(
         quantity_supplied,
         unit_supplied,
         !subtask_inputs.is_empty(),
+        category_id.is_some(),
     )?;
+
+    if target_list.kind == ListKind::Shopping {
+        match category_patch {
+            Field::Value(cat_id) => {
+                shopping::remember_category(conn, household_id, &title, cat_id, now).await?;
+            }
+            Field::Null => {
+                shopping::forget_memory(conn, household_id, &title).await?;
+            }
+            Field::Missing => {}
+        }
+    }
 
     let (
         recurrence_freq,
@@ -634,6 +702,7 @@ async fn update_inner(
         && assignee_user_id == current.assignee_user_id
         && quantity == current.quantity
         && unit == current.unit
+        && category_id == current.category_id
         && recurrence == current.recurrence
         && tags_unchanged
         && subtasks_unchanged;
@@ -649,12 +718,13 @@ async fn update_inner(
          SET list_id = $3, title = $4, notes = $5, priority = $6,
              due_at = $7, due_date = $8, end_at = $9, end_date = $10,
              assignee_user_id = $11, quantity = $12::float8::numeric, unit = $13,
-             recurrence_freq = $14, recurrence_interval = $15,
-             recurrence_byweekday = $16, recurrence_until = $17,
-             recurrence_timezone = $18, recurrence_anchor_date = $19,
-             recurrence_month_rule = $20, recurrence_occurrence_date = $21,
-             recurrence_occurrence_time = $22,
-             version = version + 1, updated_at = $23
+             category_id = $14,
+             recurrence_freq = $15, recurrence_interval = $16,
+             recurrence_byweekday = $17, recurrence_until = $18,
+             recurrence_timezone = $19, recurrence_anchor_date = $20,
+             recurrence_month_rule = $21, recurrence_occurrence_date = $22,
+             recurrence_occurrence_time = $23,
+             version = version + 1, updated_at = $24
          WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL",
     )
     .bind(item_id)
@@ -670,6 +740,7 @@ async fn update_inner(
     .bind(assignee_user_id)
     .bind(quantity)
     .bind(&unit)
+    .bind(category_id)
     .bind(recurrence_freq)
     .bind(recurrence_interval)
     .bind(recurrence_byweekday)

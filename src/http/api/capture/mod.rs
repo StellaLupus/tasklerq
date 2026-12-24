@@ -31,7 +31,7 @@ use crate::capture::schema::{ParseError, ParsedResponse, RawItem};
 use crate::capture::validate::{DraftItem, ValidationMode, event_without_start, validate_items_in};
 use crate::config::CaptureConfig;
 use crate::domain::error::DomainError;
-use crate::domain::models::{CaptureMode, CaptureSource, Item, List, ListKind};
+use crate::domain::models::{CaptureMode, CaptureSource, Field, Item, List, ListKind};
 use crate::domain::validation::{MAX_TITLE, sanitize};
 use crate::llm::LlmHandle;
 use crate::security_audit::{self, LimitKey, LlmValidation, RateLimitEvent};
@@ -843,6 +843,7 @@ async fn apply_fallback(
             priority: None,
             assignee: None,
             assignee_id: None,
+            category_id: Field::Missing,
             tags: Vec::new(),
             quantity: None,
             unit: None,
@@ -1354,6 +1355,7 @@ mod tests {
             completed_by_user_id: None,
             quantity: None,
             unit: None,
+            category_id: None,
             position: 0,
             version: 1,
             recurrence: None,

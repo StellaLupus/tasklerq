@@ -2817,3 +2817,672 @@ async fn search_mine_for_filters_personal_and_shared_tasks_and_validates_member(
         "archived tasks list must be excluded from mine_for: {body}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_categories_and_stores_crud_and_order_contract() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let read_token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+    let foreign_token =
+        support::issue_token(&db.pool, foreign.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    // GET /shopping/categories возвращает 11 стартовых отделов.
+    let (status, initial) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/shopping/categories",
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    let initial_cats = initial["categories"].as_array().expect("categories");
+    assert_eq!(initial_cats.len(), 11);
+
+    // POST /shopping/categories: создание, дубликат (409), пустое / >64 / неизвестное поле (422).
+    let (status, created_cat) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/shopping/categories",
+        Some(&token),
+        Some(json!({"name": "Зоотовары"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_cat}");
+    let cat_id = created_cat["id"].as_str().expect("cat id").to_owned();
+    assert_eq!(created_cat["name"], "Зоотовары");
+    assert_eq!(created_cat["position"], 11);
+
+    let (status, dup) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/shopping/categories",
+        Some(&token),
+        Some(json!({"name": "зоотовары"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(dup["error"]["code"], "conflict");
+
+    for bad_body in [
+        json!({"name": "   "}),
+        json!({"name": "а".repeat(65)}),
+        json!({"name": "Новый", "extra": 1}),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::POST,
+            "/api/v1/shopping/categories",
+            Some(&token),
+            Some(bad_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // PATCH /shopping/categories/{id}: переименование, чужой household (404), невалидный UUID (422), дубликат (409).
+    let (status, renamed_cat) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/shopping/categories/{cat_id}"),
+        Some(&token),
+        Some(json!({"name": "Товары для животных"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed_cat}");
+    assert_eq!(renamed_cat["name"], "Товары для животных");
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/shopping/categories/{cat_id}"),
+        Some(&foreign_token),
+        Some(json!({"name": "Чужое"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        "/api/v1/shopping/categories/not-a-uuid",
+        Some(&token),
+        Some(json!({"name": "Тест"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/shopping/categories/{cat_id}"),
+        Some(&token),
+        Some(json!({"name": "Овощи и фрукты"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // PUT /shopping/categories/order: полный обратный порядок (200), дубликат / неполный / чужой / неизвестное поле (422).
+    let (status, all_cats_resp) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/shopping/categories",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut all_ids: Vec<String> = all_cats_resp["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .map(|c| c["id"].as_str().expect("id").to_owned())
+        .collect();
+    all_ids.reverse();
+
+    let (status, reordered) = support::request(
+        &app,
+        Method::PUT,
+        "/api/v1/shopping/categories/order",
+        Some(&token),
+        Some(json!({"category_ids": all_ids})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reordered}");
+    let reordered_ids: Vec<String> = reordered["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .map(|c| c["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(reordered_ids, all_ids);
+
+    // Неполный набор, дубликат и чужой ID -> 422.
+    let (status, foreign_cats) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/shopping/categories",
+        Some(&foreign_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let foreign_cat_id = foreign_cats["categories"][0]["id"]
+        .as_str()
+        .expect("foreign cat id")
+        .to_owned();
+
+    let mut with_dup = all_ids.clone();
+    with_dup[0] = with_dup[1].clone();
+    let mut with_foreign = all_ids.clone();
+    with_foreign[0] = foreign_cat_id.clone();
+
+    for bad_order in [
+        json!({"category_ids": &all_ids[1..]}),
+        json!({"category_ids": with_dup}),
+        json!({"category_ids": with_foreign}),
+        json!({"category_ids": all_ids, "extra": true}),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::PUT,
+            "/api/v1/shopping/categories/order",
+            Some(&token),
+            Some(bad_order),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // Магазины: CRUD + PUT /shopping/stores/{id}/order.
+    let (status, empty_stores) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/shopping/stores",
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_stores}");
+    assert!(
+        empty_stores["stores"]
+            .as_array()
+            .expect("stores")
+            .is_empty()
+    );
+
+    let (status, store) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/shopping/stores",
+        Some(&token),
+        Some(json!({"name": "Пятёрочка"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{store}");
+    let store_id = store["id"].as_str().expect("store id").to_owned();
+    assert_eq!(store["name"], "Пятёрочка");
+    assert_eq!(store["category_ids"], json!([]));
+
+    let (status, dup_store) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/shopping/stores",
+        Some(&token),
+        Some(json!({"name": "пятёрочка"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup_store}");
+
+    let (status, bad_store) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/shopping/stores",
+        Some(&token),
+        Some(json!({"name": "Лента", "extra": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_store}");
+
+    let (status, renamed_store) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/shopping/stores/{store_id}"),
+        Some(&token),
+        Some(json!({"name": "Пятёрочка у дома"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed_store}");
+    assert_eq!(renamed_store["name"], "Пятёрочка у дома");
+
+    // PUT /shopping/stores/{id}/order: частичный порядок, затем сброс [].
+    let partial_order = vec![all_ids[2].clone(), all_ids[0].clone()];
+    let (status, ordered_store) = support::request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/shopping/stores/{store_id}/order"),
+        Some(&token),
+        Some(json!({"category_ids": partial_order})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ordered_store}");
+    assert_eq!(ordered_store["category_ids"], json!(partial_order));
+
+    // Чужой магазин -> 404; дубликат или чужая категория -> 422; невалидный UUID -> 422.
+    let (status, _) = support::request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/shopping/stores/{store_id}/order"),
+        Some(&foreign_token),
+        Some(json!({"category_ids": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for bad_store_order in [
+        json!({"category_ids": [all_ids[0], all_ids[0]]}),
+        json!({"category_ids": [foreign_cat_id]}),
+        json!({"category_ids": [], "unknown": 1}),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/shopping/stores/{store_id}/order"),
+            Some(&token),
+            Some(bad_store_order),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    let (status, body) = support::request(
+        &app,
+        Method::PUT,
+        "/api/v1/shopping/stores/not-a-uuid/order",
+        Some(&token),
+        Some(json!({"category_ids": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Сброс порядка через category_ids: [].
+    let (status, reset_store) = support::request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/shopping/stores/{store_id}/order"),
+        Some(&token),
+        Some(json!({"category_ids": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reset_store}");
+    assert_eq!(reset_store["category_ids"], json!([]));
+
+    // DELETE магазина и категории -> 204, повторно -> 404, невалидный UUID -> 422.
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shopping/stores/{store_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shopping/stores/{store_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        "/api/v1/shopping/stores/not-a-uuid",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shopping/categories/{cat_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shopping/categories/{cat_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shopping_items_sort_and_category_id_contract() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let foreign_token =
+        support::issue_token(&db.pool, foreign.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    // Находим 2 стартовых отдела: Молочное (pos 1) и Хлеб (pos 3).
+    let (status, cats) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/shopping/categories",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cats = cats["categories"].as_array().expect("categories");
+    let dairy_id = cats
+        .iter()
+        .find(|c| c["name"] == "Молочное и яйца")
+        .expect("dairy")["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let bakery_id = cats
+        .iter()
+        .find(|c| c["name"] == "Хлеб и выпечка")
+        .expect("bakery")["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Создаём магазин с обратным порядком [Хлеб, Молочное].
+    let (status, store) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/shopping/stores",
+        Some(&token),
+        Some(json!({"name": "Пятёрочка"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let store_id = store["id"].as_str().expect("store id").to_owned();
+
+    let (status, _) = support::request(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/shopping/stores/{store_id}/order"),
+        Some(&token),
+        Some(json!({"category_ids": [&bakery_id, &dairy_id]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Чужой магазин для проверки 404.
+    let (status, foreign_store) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/shopping/stores",
+        Some(&foreign_token),
+        Some(json!({"name": "Чужой магазин"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let foreign_store_id = foreign_store["id"].as_str().expect("id").to_owned();
+
+    // POST с неизвестным полем в CreateItemRequest по-прежнему допустим (обратная совместимость),
+    // category_id = Value обучает память, category_id = null отключает автокатегоризацию.
+    let (status, bread) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.shopping_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Хлеб",
+            "category_id": bakery_id,
+            "unknown_client_field": "ignored"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bread}");
+    assert_eq!(bread["category_id"], bakery_id);
+
+    let (status, milk) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.shopping_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Молоко",
+            "category_id": dairy_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{milk}");
+    assert_eq!(milk["category_id"], dairy_id);
+
+    // Повторное «молоко» без category_id (Missing) -> автокатегоризация из памяти.
+    let (status, milk_auto) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.shopping_list_id),
+        Some(&token),
+        Some(json!({"title": "молоко"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{milk_auto}");
+    assert_eq!(milk_auto["category_id"], dairy_id);
+
+    // Явный null при создании отключает автокатегоризацию.
+    let (status, sponges) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.shopping_list_id),
+        Some(&token),
+        Some(json!({"title": "молоко", "category_id": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{sponges}");
+    assert!(sponges["category_id"].is_null());
+
+    // PATCH с неизвестным полем допустим; снятие category_id = null работает.
+    let milk_auto_id = milk_auto["id"].as_str().expect("id").to_owned();
+    let (status, patched) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/items/{milk_auto_id}"),
+        Some(&token),
+        Some(json!({
+            "version": 1,
+            "title": "Губки",
+            "category_id": null,
+            "unknown_client_field": 123
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert!(patched["category_id"].is_null());
+
+    // Удалим лишний «молоко» (sponges), чтобы остались: Хлеб (bakery), Молоко (dairy), Губки (None).
+    let sponges_id = sponges["id"].as_str().expect("id").to_owned();
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/items/{sponges_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // GET /lists/{id}/items: дефолт = sort=default (порядок создания: Хлеб, Молоко, Губки).
+    let (status, default_list) = support::request(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/lists/{}/items?unknown_param=1",
+            household.shopping_list_id
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{default_list}");
+    let default_titles: Vec<&str> = default_list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i["title"].as_str().expect("title"))
+        .collect();
+    assert_eq!(default_titles, vec!["Хлеб", "Молоко", "Губки"]);
+
+    // sort=category: Молочное (pos 1) -> Хлеб (pos 3) -> Губки (без категории).
+    let (status, cat_list) = support::request(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/lists/{}/items?sort=category",
+            household.shopping_list_id
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cat_list}");
+    let cat_titles: Vec<&str> = cat_list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i["title"].as_str().expect("title"))
+        .collect();
+    assert_eq!(cat_titles, vec!["Молоко", "Хлеб", "Губки"]);
+
+    // sort=store&store_id=...: Хлеб -> Молоко -> Губки.
+    let (status, store_list) = support::request(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/lists/{}/items?sort=store&store_id={store_id}",
+            household.shopping_list_id
+        ),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{store_list}");
+    let store_titles: Vec<&str> = store_list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i["title"].as_str().expect("title"))
+        .collect();
+    assert_eq!(store_titles, vec!["Хлеб", "Молоко", "Губки"]);
+
+    // Невалидные query/path параметры -> 422 JSON.
+    for uri in [
+        "/api/v1/lists/not-a-uuid/items".to_owned(),
+        format!(
+            "/api/v1/lists/{}/items?sort=weird",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=store",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=category&store_id={store_id}",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=default&store_id={store_id}",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?store_id={store_id}",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=store&store_id=not-a-uuid",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=category&sort=default",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=store&store_id={store_id}&store_id={store_id}",
+            household.shopping_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=category",
+            household.tasks_list_id
+        ),
+        format!(
+            "/api/v1/lists/{}/items?sort=store&store_id={store_id}",
+            household.tasks_list_id
+        ),
+    ] {
+        let (status, body) = support::request(&app, Method::GET, &uri, Some(&token), None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {uri}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // Чужой или несуществующий store_id -> 404.
+    for missing_store in [foreign_store_id, Uuid::now_v7().to_string()] {
+        let (status, body) = support::request(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/lists/{}/items?sort=store&store_id={missing_store}",
+                household.shopping_list_id
+            ),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+
+    // Невалидный UUID в path для POST /lists/{id}/items и PATCH /items/{id} -> 422 JSON.
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/lists/not-a-uuid/items",
+        Some(&token),
+        Some(json!({"title": "Тест"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        "/api/v1/items/not-a-uuid",
+        Some(&token),
+        Some(json!({"version": 1, "title": "Тест"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+}

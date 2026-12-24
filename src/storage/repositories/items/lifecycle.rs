@@ -14,7 +14,7 @@ use super::{
 use crate::domain::error::DomainError;
 use crate::domain::models::{Actor, EventType, Item, ItemStatus, ListKind, UserRole};
 use crate::domain::recurrence::Due;
-use crate::storage::repositories::{events, lists, notifications, subtasks, tags, users};
+use crate::storage::repositories::{events, lists, notifications, shopping, subtasks, tags, users};
 
 /// Завершить элемент.
 pub async fn complete(
@@ -393,6 +393,19 @@ pub async fn undo_last(
     item_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Item, DomainError> {
+    let mut prelocked_category_id = None;
+    if let Some(event) = events::latest_undoable(conn, household_id, item_id).await?
+        && let Some(cat_id) = event
+            .payload
+            .get("before")
+            .and_then(|before| before.get("category_id"))
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+    {
+        let _ = shopping::category_exists_for_share(conn, household_id, cat_id).await?;
+        prelocked_category_id = Some(cat_id);
+    }
+
     let row = row_by_id(conn, household_id, item_id, true, true).await?;
     let current = hydrate_one(conn, row).await?;
 
@@ -467,6 +480,14 @@ pub async fn undo_last(
     let before: Item = serde_json::from_value(before.expect("checked object"))
         .map_err(|_| DomainError::conflict("stored undo snapshot is invalid"))?;
 
+    if let Some(cat_id) = before.category_id
+        && prelocked_category_id != Some(cat_id)
+    {
+        return Err(DomainError::conflict(
+            "the item was modified concurrently; retry undo",
+        ));
+    }
+
     restore_from_snapshot(
         conn,
         household_id,
@@ -505,6 +526,11 @@ pub(crate) async fn restore_from_snapshot(
             Err(error) => return Err(error),
         }
     }
+    if let Some(category_id) = before.category_id
+        && !shopping::category_exists_for_share(conn, household_id, category_id).await?
+    {
+        before.category_id = None;
+    }
 
     let (
         recurrence_freq,
@@ -524,13 +550,13 @@ pub(crate) async fn restore_from_snapshot(
              due_at = $8, due_date = $9, end_at = $10, end_date = $11,
              assignee_user_id = $12, created_by_user_id = $13, source = $14,
              capture_id = $15, completed_at = $16, completed_by_user_id = $17,
-             quantity = $18::float8::numeric, unit = $19, position = $20,
-             recurrence_freq = $21, recurrence_interval = $22,
-             recurrence_byweekday = $23, recurrence_until = $24,
-             recurrence_timezone = $25, recurrence_anchor_date = $26,
-             recurrence_month_rule = $27, recurrence_occurrence_date = $28,
-             recurrence_occurrence_time = $29,
-             deleted_at = $30, version = $31, updated_at = $32
+             quantity = $18::float8::numeric, unit = $19, category_id = $20, position = $21,
+             recurrence_freq = $22, recurrence_interval = $23,
+             recurrence_byweekday = $24, recurrence_until = $25,
+             recurrence_timezone = $26, recurrence_anchor_date = $27,
+             recurrence_month_rule = $28, recurrence_occurrence_date = $29,
+             recurrence_occurrence_time = $30,
+             deleted_at = $31, version = $32, updated_at = $33
          WHERE id = $1 AND household_id = $2",
     )
     .bind(item_id)
@@ -552,6 +578,7 @@ pub(crate) async fn restore_from_snapshot(
     .bind(before.completed_by_user_id)
     .bind(before.quantity)
     .bind(&before.unit)
+    .bind(before.category_id)
     .bind(before.position)
     .bind(recurrence_freq)
     .bind(recurrence_interval)

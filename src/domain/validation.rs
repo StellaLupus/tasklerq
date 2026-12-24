@@ -1,11 +1,12 @@
 //! Валидация доменных полей.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use uuid::Uuid;
 
 use super::error::DomainError;
 use super::events::MAX_EVENT_DAYS;
 use super::models::{
-    ItemPriority, ItemSource, ListKind, MonthRule, NewItem, Recurrence, RecurrenceFreq,
+    Field, ItemPriority, ItemSource, ListKind, MonthRule, NewItem, Recurrence, RecurrenceFreq,
     RecurrenceInput, SubtaskInput,
 };
 use super::recurrence::{Due, last_day_of_month, parse_timezone, resolve_local};
@@ -52,6 +53,8 @@ pub struct ValidatedItem {
     pub recurrence: Option<Recurrence>,
     /// Источник.
     pub source: ItemSource,
+    /// Категория покупки (только для списков покупок).
+    pub category_id: Field<Uuid>,
 }
 
 /// Проверить и нормализовать новый элемент.
@@ -83,6 +86,7 @@ pub fn validate_new_item(
         item.quantity.is_some(),
         item.unit.is_some(),
         !item.subtasks.is_empty(),
+        matches!(item.category_id, Field::Value(_)),
     )?;
 
     // У события нет полей покупки: количество и единица не поддерживаются.
@@ -138,6 +142,7 @@ pub fn validate_new_item(
         subtasks,
         recurrence,
         source: item.source,
+        category_id: item.category_id,
     })
 }
 
@@ -158,7 +163,13 @@ pub fn validate_fields_for_kind(
     quantity_supplied: bool,
     unit_supplied: bool,
     has_subtasks: bool,
+    has_category: bool,
 ) -> Result<(), DomainError> {
+    if list_kind != ListKind::Shopping && has_category {
+        return Err(DomainError::Validation(
+            "category_id is only allowed for shopping lists".into(),
+        ));
+    }
     if list_kind != ListKind::Events {
         if end_at.is_some() || end_date.is_some() {
             return Err(DomainError::Validation(
@@ -446,6 +457,7 @@ mod tests {
             tags: Vec::new(),
             subtasks: Vec::new(),
             recurrence: None,
+            category_id: Field::Missing,
         }
     }
 
@@ -605,5 +617,43 @@ mod tests {
         let mut item = new_item(None, Some(date(2026, 11, 11)));
         item.end_date = Some(date(2026, 11, 11));
         assert_rejected(ListKind::Tasks, item);
+    }
+
+    #[test]
+    fn shopping_list_accepts_all_category_field_variants() {
+        let cat_id = Uuid::now_v7();
+        for category_id in [Field::Missing, Field::Null, Field::Value(cat_id)] {
+            let mut item = new_item(None, None);
+            item.category_id = category_id.clone();
+            let validated = validate(ListKind::Shopping, item).expect("shopping accepts category");
+            assert_eq!(validated.category_id, category_id);
+        }
+    }
+
+    #[test]
+    fn non_shopping_lists_reject_category_value_and_accept_missing_or_null() {
+        let cat_id = Uuid::now_v7();
+        let cases = [
+            (ListKind::Checklist, None),
+            (ListKind::Tasks, None),
+            (ListKind::Events, Some(date(2026, 11, 11))),
+        ];
+
+        for (kind, due_date) in cases {
+            let mut with_value = new_item(None, due_date);
+            with_value.category_id = Field::Value(cat_id);
+            let error = validate(kind, with_value).expect_err("non-shopping must reject category");
+            assert!(
+                matches!(error, DomainError::Validation(ref msg) if msg == "category_id is only allowed for shopping lists"),
+                "{kind:?}: {error:?}"
+            );
+
+            for allowed in [Field::Missing, Field::Null] {
+                let mut item = new_item(None, due_date);
+                item.category_id = allowed.clone();
+                let validated = validate(kind, item).expect("missing/null allowed");
+                assert_eq!(validated.category_id, allowed);
+            }
+        }
     }
 }

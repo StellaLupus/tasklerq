@@ -11,7 +11,7 @@ use crate::domain::models::{
 };
 use crate::domain::recurrence::rule_changed;
 use crate::domain::validation::validate_new_item;
-use crate::storage::repositories::{items, lists, users};
+use crate::storage::repositories::{items, lists, shopping, users};
 use crate::telegram::rich::Button;
 use crate::telegram::ru;
 
@@ -25,7 +25,7 @@ use crate::telegram::bot::model::{
     Action, Choice, Duplicate, Editor, EditorField, EditorTarget, Form, FormAct, ItemDraft,
     ItemSnapshot, RecurrenceDraft, Screen, Step, Ui, screen_heading_names,
 };
-use crate::telegram::bot::screens::clip;
+use crate::telegram::bot::screens::{clip, page_bounds};
 use crate::telegram::bot::{Ctx, Fail, into_sqlx};
 
 impl Editor {
@@ -205,7 +205,8 @@ async fn list_of_editor(
 async fn main_view(ctx: &mut Ctx<'_>, editor: &Editor) -> Result<Ui, Fail> {
     let list = list_of_editor(ctx, editor).await?;
     let kind = list.kind;
-    let shopping = !matches!(kind, ListKind::Tasks | ListKind::Events);
+    let is_shopping = kind == ListKind::Shopping;
+    let shopping_like = !matches!(kind, ListKind::Tasks | ListKind::Events);
     let events = kind == ListKind::Events;
     let screen = editor.screen();
     let back = editor.back();
@@ -241,12 +242,15 @@ async fn main_view(ctx: &mut Ctx<'_>, editor: &Editor) -> Result<Ui, Fail> {
                 field_button("📋 Список", Step::List),
                 field_button("✏️ Название", Step::Title),
             ]);
-    } else if shopping {
+    } else if shopping_like {
+        ui = ui.row(vec![
+            field_button("🔢 Количество", Step::Quantity),
+            field_button("📏 Единица", Step::Unit),
+        ]);
+        if is_shopping {
+            ui = ui.row(vec![field_button("🗂 Отдел", Step::Category)]);
+        }
         ui = ui
-            .row(vec![
-                field_button("🔢 Количество", Step::Quantity),
-                field_button("📏 Единица", Step::Unit),
-            ])
             .row(vec![
                 field_button("📝 Заметка", Step::Notes),
                 field_button("👤 Исполнитель", Step::Assignee),
@@ -322,10 +326,11 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
                 lists.retain(|list| !list.is_archived && list.kind != ListKind::Events);
                 lists.sort_by_key(|list| list.kind != ListKind::Tasks);
                 for list in lists {
-                    let icon = if list.kind == ListKind::Tasks {
-                        "📋"
-                    } else {
-                        "🛒"
+                    let icon = match list.kind {
+                        ListKind::Tasks => "📋",
+                        ListKind::Shopping => "🛒",
+                        ListKind::Checklist => "☑️",
+                        ListKind::Events => "🗓",
                     };
                     let mark = if list.id == editor.list_id {
                         "● "
@@ -378,6 +383,49 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
                 choice("Каждый раз", Choice::Interval(1)),
                 choice("Через раз", Choice::Interval(2)),
             ]);
+        }
+        Step::Category => {
+            let household_id = ctx.household()?.id;
+            let categories = shopping::list_categories(&mut *ctx.conn, household_id).await?;
+            let (start, end, page, pages) = page_bounds(categories.len(), editor.category_page);
+            for cat in &categories[start..end] {
+                let mark = if editor.draft.category_id == Field::Value(cat.id) {
+                    "✓ "
+                } else {
+                    ""
+                };
+                ui = ui.row(vec![choice(
+                    format!("{mark}{}", clip(&cat.name, 34)),
+                    Choice::Category(Some(cat.id)),
+                )]);
+            }
+            if pages > 1 {
+                let mut nav = Vec::new();
+                if page > 0 {
+                    nav.push(button(
+                        "←",
+                        FormAct::CategoryPage(u32::try_from(page - 1).unwrap_or(0)),
+                    ));
+                }
+                if page + 1 < pages {
+                    nav.push(button(
+                        "→",
+                        FormAct::CategoryPage(u32::try_from(page + 1).unwrap_or(0)),
+                    ));
+                }
+                ui = ui
+                    .text(format!("Страница {} из {pages}", page + 1))
+                    .row(nav);
+            }
+            let clear_mark = if editor.draft.category_id == Field::Null {
+                "✓ "
+            } else {
+                ""
+            };
+            ui = ui.row(vec![choice(
+                format!("{clear_mark}{}", ru::SHOPPING_CLEAR_CATEGORY_BUTTON),
+                Choice::Category(None),
+            )]);
         }
         Step::Title
         | Step::DueText
@@ -480,7 +528,8 @@ fn recurrence_buttons(mut ui: Ui, editor: &Editor) -> Ui {
 /// Значения полей текстом: изменённые видны сразу, ещё до сохранения.
 async fn values(ctx: &mut Ctx<'_>, editor: &Editor, kind: ListKind) -> Result<Vec<String>, Fail> {
     let draft = &editor.draft;
-    let shopping = !matches!(kind, ListKind::Tasks | ListKind::Events);
+    let is_shopping = kind == ListKind::Shopping;
+    let shopping_like = !matches!(kind, ListKind::Tasks | ListKind::Events);
     let events = kind == ListKind::Events;
     let title = if draft.title.trim().is_empty() {
         "(без названия)".to_owned()
@@ -488,7 +537,7 @@ async fn values(ctx: &mut Ctx<'_>, editor: &Editor, kind: ListKind) -> Result<Ve
         clip(&draft.title, 80)
     };
     let mut lines = vec![format!("Название: {title}")];
-    if shopping {
+    if shopping_like {
         lines.push(format!(
             "Количество: {}",
             ru::quantity_label(
@@ -500,6 +549,12 @@ async fn values(ctx: &mut Ctx<'_>, editor: &Editor, kind: ListKind) -> Result<Ve
             "Единица: {}",
             clip(draft.unit.as_deref().unwrap_or("шт"), 16)
         ));
+        if is_shopping {
+            lines.push(format!(
+                "Отдел: {}",
+                category_label(ctx, &draft.category_id).await?
+            ));
+        }
         lines.push(format!(
             "Заметка: {}",
             draft
@@ -633,6 +688,11 @@ fn value_eq(
         EditorField::List => list_id == snapshot.list_id,
         EditorField::Quantity => draft.quantity == snapshot.quantity,
         EditorField::Unit => draft.unit == snapshot.unit,
+        EditorField::Category => match draft.category_id {
+            crate::domain::models::Field::Missing => true,
+            crate::domain::models::Field::Null => snapshot.category_id.is_none(),
+            crate::domain::models::Field::Value(id) => snapshot.category_id == Some(id),
+        },
     })
 }
 
@@ -688,6 +748,7 @@ fn current_differs(field: EditorField, current: &ItemSnapshot, base: &ItemSnapsh
         EditorField::List => current.list_id != base.list_id,
         EditorField::Quantity => current.quantity != base.quantity,
         EditorField::Unit => current.unit != base.unit,
+        EditorField::Category => current.category_id != base.category_id,
     }
 }
 
@@ -735,6 +796,7 @@ fn adopt(base: &mut ItemSnapshot, seen: &ItemSnapshot, field: EditorField) {
         EditorField::List => base.list_id = seen.list_id,
         EditorField::Quantity => base.quantity = seen.quantity,
         EditorField::Unit => base.unit.clone_from(&seen.unit),
+        EditorField::Category => base.category_id = seen.category_id,
     }
 }
 
@@ -767,6 +829,12 @@ fn restore(
         EditorField::List => *list_id = seen.list_id,
         EditorField::Quantity => draft.quantity = seen.quantity,
         EditorField::Unit => draft.unit.clone_from(&seen.unit),
+        EditorField::Category => {
+            draft.category_id = seen.category_id.map_or(
+                crate::domain::models::Field::Null,
+                crate::domain::models::Field::Value,
+            );
+        }
     }
 }
 
@@ -1148,6 +1216,12 @@ async fn write(
 ) -> Result<WriteOutcome, Fail> {
     let household = ctx.household()?.clone();
     let actor = ctx.actor()?;
+    let target_list_id = if changed.contains(&EditorField::List) {
+        editor.list_id
+    } else {
+        current.list_id
+    };
+    let target_list = lists::get(&mut *ctx.conn, household.id, target_list_id).await?;
     let mut patch = ItemPatch::default();
     for field in changed {
         match field {
@@ -1157,6 +1231,11 @@ async fn write(
             }
             EditorField::End => {
                 apply_end_patch(&mut patch, &editor.draft, current, ctx.tz)?;
+            }
+            EditorField::Category => {
+                if target_list.kind == ListKind::Shopping {
+                    patch.category_id = editor.draft.category_id.clone();
+                }
             }
             _ => merge(&mut patch, editor.draft.patch_for(field.step(), ctx.tz)?),
         }
@@ -1247,7 +1326,11 @@ fn merge(target: &mut ItemPatch, source: ItemPatch) {
         subtasks,
         recurrence,
         list_id,
+        category_id,
     } = source;
+    if !category_id.is_missing() {
+        target.category_id = category_id;
+    }
     if title.is_some() {
         target.title = title;
     }
@@ -1417,6 +1500,7 @@ fn field_title(field: EditorField) -> &'static str {
         EditorField::List => "Список",
         EditorField::Quantity => "Количество",
         EditorField::Unit => "Единица",
+        EditorField::Category => "Отдел",
     }
 }
 
@@ -1487,7 +1571,23 @@ async fn field_value(
             draft.unit.as_deref().or(Some("шт")),
         ),
         EditorField::Unit => draft.unit.clone().unwrap_or_else(|| "шт".to_owned()),
+        EditorField::Category => category_label(ctx, &draft.category_id).await?,
     })
+}
+
+async fn category_label(ctx: &mut Ctx<'_>, category_id: &Field<Uuid>) -> Result<String, Fail> {
+    match category_id {
+        Field::Value(id) => {
+            let household_id = ctx.household()?.id;
+            match shopping::get_category(&mut *ctx.conn, household_id, *id).await {
+                Ok(category) => Ok(clip(&category.name, 40)),
+                Err(DomainError::NotFound) => Ok(ru::SHOPPING_NO_CATEGORY.to_owned()),
+                Err(error) => Err(Fail::Infra(into_sqlx(error))),
+            }
+        }
+        Field::Null => Ok(ru::SHOPPING_NO_CATEGORY.to_owned()),
+        Field::Missing => Ok("авто".to_owned()),
+    }
 }
 
 /// Обработать текст в открытом поле редактора.
@@ -1557,7 +1657,15 @@ pub(super) async fn on_action(
                 // откатывая уже сделанные там изменения.
                 editor.field_back = editor.field;
             }
+            if step == Step::Category {
+                editor.category_page = 0;
+            }
             editor.field = Some(step);
+            editor.error = None;
+            show(ctx, editor).await
+        }
+        FormAct::CategoryPage(page) => {
+            editor.category_page = page;
             editor.error = None;
             show(ctx, editor).await
         }
@@ -1713,6 +1821,14 @@ fn switch_list(editor: &mut Editor, list: &crate::domain::models::List) {
             editor.touched.remove(&EditorField::Unit);
         }
     }
+    if old_kind == ListKind::Shopping && list.kind != ListKind::Shopping {
+        editor.draft.category_id = Field::Missing;
+        editor.category_page = 0;
+        editor.touched.remove(&EditorField::Category);
+        if editor.field == Some(Step::Category) {
+            editor.field = None;
+        }
+    }
     match &mut editor.target {
         EditorTarget::New { kind, .. } | EditorTarget::DraftItem { kind, .. } => *kind = list.kind,
         EditorTarget::Item { .. } => {}
@@ -1780,6 +1896,7 @@ mod tests {
             recurrence: None,
             quantity: None,
             unit: None,
+            category_id: None,
         }
     }
 
@@ -1812,6 +1929,7 @@ mod tests {
             conflict: None,
             conflict_seen: None,
             duplicate: None,
+            category_page: 0,
         }
     }
 
@@ -1917,6 +2035,7 @@ mod tests {
             completed_by_user_id: None,
             quantity: None,
             unit: None,
+            category_id: None,
             position: 0,
             version: 1,
             recurrence: None,
@@ -2094,5 +2213,120 @@ mod tests {
             )
             .expect("quantity")
         );
+    }
+
+    #[test]
+    fn switch_list_from_shopping_to_checklist_clears_category_state() {
+        let cat_id = Uuid::now_v7();
+        let checklist = crate::domain::models::List {
+            id: Uuid::now_v7(),
+            household_id: Uuid::nil(),
+            name: "Чек-лист".into(),
+            kind: ListKind::Checklist,
+            is_default: false,
+            is_archived: false,
+            position: 1,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+            updated_at: chrono::DateTime::UNIX_EPOCH,
+            deleted_at: None,
+        };
+        let mut editor = Editor {
+            target: EditorTarget::New {
+                kind: ListKind::Shopping,
+                back: Screen::Menu,
+            },
+            draft: ItemDraft {
+                title: "Молоко".into(),
+                quantity: Some(2.0),
+                unit: Some("л".into()),
+                category_id: Field::Value(cat_id),
+                ..ItemDraft::default()
+            },
+            touched: BTreeSet::from([EditorField::Category, EditorField::Quantity]),
+            field: Some(Step::Category),
+            field_back: None,
+            field_backup: None,
+            list_id: Uuid::nil(),
+            error: None,
+            conflict: None,
+            conflict_seen: None,
+            duplicate: None,
+            category_page: 2,
+        };
+
+        switch_list(&mut editor, &checklist);
+
+        assert_eq!(editor.draft.category_id, Field::Missing);
+        assert_eq!(editor.category_page, 0);
+        assert!(!editor.touched.contains(&EditorField::Category));
+        assert_eq!(editor.field, None);
+        // Quantity/unit are still valid for Checklist and must stay intact.
+        assert_eq!(editor.draft.quantity, Some(2.0));
+        assert!(editor.touched.contains(&EditorField::Quantity));
+        assert!(matches!(
+            editor.target,
+            EditorTarget::New {
+                kind: ListKind::Checklist,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn category_participates_in_merge_and_conflict_resolution() {
+        let cat_a = Uuid::now_v7();
+        let cat_b = Uuid::now_v7();
+        let cat_c = Uuid::now_v7();
+
+        // 1. merge() forwards non-missing category_id and preserves target when source is Missing.
+        let mut target = ItemPatch::default();
+        merge(
+            &mut target,
+            ItemPatch {
+                category_id: Field::Value(cat_b),
+                ..ItemPatch::default()
+            },
+        );
+        assert_eq!(target.category_id, Field::Value(cat_b));
+        merge(&mut target, ItemPatch::default());
+        assert_eq!(target.category_id, Field::Value(cat_b));
+        merge(
+            &mut target,
+            ItemPatch {
+                category_id: Field::Null,
+                ..ItemPatch::default()
+            },
+        );
+        assert_eq!(target.category_id, Field::Null);
+
+        // 2. conflicts() detects concurrent category change; restore() and adopt() update it.
+        let mut base = snapshot();
+        base.category_id = Some(cat_a);
+        let mut current = base.clone();
+        current.category_id = Some(cat_c);
+        let mut ours = draft();
+        ours.category_id = Field::Value(cat_b);
+        let mut editor = editor_with(ours, &base, &[EditorField::Category]);
+
+        let changed = changed_fields(&editor, &base, chrono_tz::UTC).expect("changed");
+        assert!(changed.contains(&EditorField::Category));
+        let found =
+            conflicts(&editor, &current, &base, &changed, chrono_tz::UTC).expect("conflicts");
+        assert_eq!(found, BTreeSet::from([EditorField::Category]));
+
+        // Keeping current restores cat_c into the draft.
+        let current_draft = ItemDraft::from_snapshot(&current, chrono_tz::UTC);
+        restore(
+            &mut editor.draft,
+            &mut editor.list_id,
+            &current,
+            &current_draft,
+            EditorField::Category,
+        );
+        assert_eq!(editor.draft.category_id, Field::Value(cat_c));
+
+        // Adopting current updates base.category_id.
+        adopt(&mut base, &current, EditorField::Category);
+        assert_eq!(base.category_id, Some(cat_c));
     }
 }

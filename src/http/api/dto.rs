@@ -9,10 +9,11 @@ use crate::domain::bulk::{
 };
 use crate::domain::calendar::CalendarEvent;
 use crate::domain::models::{
-    Household, Item, ItemPatch, ItemPriority, ItemSource, List, ListKind, RecurrenceInput,
+    Field, Household, Item, ItemPatch, ItemPriority, ItemSource, List, ListKind, RecurrenceInput,
     SubtaskInput, User,
 };
 use crate::domain::search::{FilterSpec, SavedView, SavedViewScope};
+use crate::domain::shopping::{ShoppingCategory, ShoppingStore};
 
 use super::super::error::ApiError;
 
@@ -108,6 +109,9 @@ pub struct CreateItemRequest {
     /// Участник, от имени которого создаётся элемент.
     #[serde(default)]
     pub actor_user_id: Option<Uuid>,
+    /// Категория (отдел) покупки; только для `ListKind::Shopping`.
+    #[serde(default)]
+    pub category_id: Field<Uuid>,
 }
 
 /// Изменение элемента с обязательной версией.
@@ -379,6 +383,122 @@ impl From<BulkUndoResult> for BulkUndoResponse {
             skipped: result.skipped,
         }
     }
+}
+
+/// Категория (отдел) покупок в ответе API.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShoppingCategoryResponse {
+    /// Идентификатор.
+    pub id: Uuid,
+    /// Название отдела.
+    pub name: String,
+    /// Порядковый номер отдела.
+    pub position: i32,
+    /// Время создания.
+    pub created_at: DateTime<Utc>,
+    /// Время изменения.
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<ShoppingCategory> for ShoppingCategoryResponse {
+    fn from(category: ShoppingCategory) -> Self {
+        Self {
+            id: category.id,
+            name: category.name,
+            position: category.position,
+            created_at: category.created_at,
+            updated_at: category.updated_at,
+        }
+    }
+}
+
+/// Список категорий (отделов) покупок.
+#[derive(Debug, Serialize)]
+pub struct ShoppingCategoriesResponse {
+    /// Отделы в порядке `position`.
+    pub categories: Vec<ShoppingCategoryResponse>,
+}
+
+/// Создание категории (отдела) покупок.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateShoppingCategoryRequest {
+    /// Название отдела.
+    pub name: String,
+}
+
+/// Переименование категории (отдела) покупок.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateShoppingCategoryRequest {
+    /// Новое название отдела.
+    pub name: String,
+}
+
+/// Перестановка порядка категорий (отделов) покупок.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReorderShoppingCategoriesRequest {
+    /// Полный упорядоченный список идентификаторов отделов household.
+    pub category_ids: Vec<Uuid>,
+}
+
+/// Профиль магазина в ответе API.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShoppingStoreResponse {
+    /// Идентификатор.
+    pub id: Uuid,
+    /// Название магазина.
+    pub name: String,
+    /// Настроенные отделы в порядке обхода магазина.
+    pub category_ids: Vec<Uuid>,
+    /// Время создания.
+    pub created_at: DateTime<Utc>,
+    /// Время изменения.
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<ShoppingStore> for ShoppingStoreResponse {
+    fn from(store: ShoppingStore) -> Self {
+        Self {
+            id: store.id,
+            name: store.name,
+            category_ids: store.category_ids,
+            created_at: store.created_at,
+            updated_at: store.updated_at,
+        }
+    }
+}
+
+/// Список магазинов покупок.
+#[derive(Debug, Serialize)]
+pub struct ShoppingStoresResponse {
+    /// Магазины household.
+    pub stores: Vec<ShoppingStoreResponse>,
+}
+
+/// Создание магазина покупок.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateShoppingStoreRequest {
+    /// Название магазина.
+    pub name: String,
+}
+
+/// Переименование магазина покупок.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateShoppingStoreRequest {
+    /// Новое название магазина.
+    pub name: String,
+}
+
+/// Задание индивидуального порядка отделов магазина.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetStoreOrderRequest {
+    /// Упорядоченный список идентификаторов отделов (пустой массив сбрасывает порядок).
+    pub category_ids: Vec<Uuid>,
 }
 
 #[cfg(test)]

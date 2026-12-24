@@ -19,7 +19,9 @@ use crate::domain::models::{Actor, ActorType, Household, Item, ListKind, User, U
 use crate::domain::search::{FilterSpec, SavedViewScope};
 use crate::storage::repositories::items;
 use crate::storage::repositories::tokens::ApiToken;
-use crate::storage::repositories::{audit, households, lists, members, saved_views, users};
+use crate::storage::repositories::{
+    audit, households, lists, members, saved_views, shopping, users,
+};
 use crate::telegram::queue;
 
 /// Имя участника, если администратор его не указал.
@@ -519,6 +521,53 @@ pub struct Export {
     pub items: Vec<ExportItem>,
     /// Сохранённые виды household (семейные и личные активных участников).
     pub saved_views: Vec<ExportSavedView>,
+    /// Отделы покупок household.
+    pub shopping_categories: Vec<ExportShoppingCategory>,
+    /// Магазины household с индивидуальным порядком отделов.
+    pub shopping_stores: Vec<ExportShoppingStore>,
+    /// Память автокатегоризации покупок household.
+    pub shopping_category_memory: Vec<ExportCategoryMemory>,
+}
+
+/// Отдел покупок в выгрузке.
+#[derive(Debug, Serialize)]
+pub struct ExportShoppingCategory {
+    /// Идентификатор.
+    pub id: Uuid,
+    /// Название отдела.
+    pub name: String,
+    /// Порядковый номер отдела.
+    pub position: i32,
+    /// Время создания.
+    pub created_at: DateTime<Utc>,
+    /// Время изменения.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Магазин в выгрузке с порядком отделов.
+#[derive(Debug, Serialize)]
+pub struct ExportShoppingStore {
+    /// Идентификатор.
+    pub id: Uuid,
+    /// Название магазина.
+    pub name: String,
+    /// Настроенные отделы в порядке обхода.
+    pub category_ids: Vec<Uuid>,
+    /// Время создания.
+    pub created_at: DateTime<Utc>,
+    /// Время изменения.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Запись памяти автокатегоризации в выгрузке.
+#[derive(Debug, Serialize)]
+pub struct ExportCategoryMemory {
+    /// Нормализованное название позиции.
+    pub normalized_title: String,
+    /// Запомненный отдел.
+    pub category_id: Uuid,
+    /// Время последнего обновления записи.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Сохранённый вид в выгрузке.
@@ -657,6 +706,9 @@ pub async fn export(
     let items = items::all_for_export(&mut tx, household.id).await?;
     let reminders = reminders_for(&mut tx, household.id).await?;
     let saved_views = saved_views::list_for_export(&mut tx, household.id).await?;
+    let shopping_categories = shopping::list_categories(&mut tx, household.id).await?;
+    let shopping_stores = shopping::list_stores(&mut tx, household.id).await?;
+    let shopping_category_memory = shopping::list_memory(&mut tx, household.id).await?;
     tx.commit().await?;
 
     // Событие — отдельная короткая запись после снимка. Payload пуст: ни
@@ -735,6 +787,34 @@ pub async fn export(
                 filter: view.filter,
                 created_at: view.created_at,
                 updated_at: view.updated_at,
+            })
+            .collect(),
+        shopping_categories: shopping_categories
+            .into_iter()
+            .map(|category| ExportShoppingCategory {
+                id: category.id,
+                name: category.name,
+                position: category.position,
+                created_at: category.created_at,
+                updated_at: category.updated_at,
+            })
+            .collect(),
+        shopping_stores: shopping_stores
+            .into_iter()
+            .map(|store| ExportShoppingStore {
+                id: store.id,
+                name: store.name,
+                category_ids: store.category_ids,
+                created_at: store.created_at,
+                updated_at: store.updated_at,
+            })
+            .collect(),
+        shopping_category_memory: shopping_category_memory
+            .into_iter()
+            .map(|entry| ExportCategoryMemory {
+                normalized_title: entry.normalized_title,
+                category_id: entry.category_id,
+                updated_at: entry.updated_at,
             })
             .collect(),
     })

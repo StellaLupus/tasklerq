@@ -16,7 +16,7 @@ use super::schema::{
 };
 use crate::domain::events::end_day;
 use crate::domain::models::{
-    ItemPriority, ItemSource, ListKind, MonthRule, NewItem, RecurrenceFreq, RecurrenceInput,
+    Field, ItemPriority, ItemSource, ListKind, MonthRule, NewItem, RecurrenceFreq, RecurrenceInput,
     SubtaskInput,
 };
 use crate::domain::recurrence::resolve_local;
@@ -373,6 +373,11 @@ fn validate_item_in(
                 tags,
                 subtasks,
                 recurrence,
+                category_id: if list.kind == ListKind::Shopping {
+                    raw.category_id
+                } else {
+                    Field::Missing
+                },
             };
             confirm_domain(context, list.kind, item, today, &mut errors)
         }

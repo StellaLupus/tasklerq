@@ -31,7 +31,7 @@ use crate::domain::models::{
 };
 use crate::domain::validation::{sanitize, validate_new_item};
 use crate::storage::repositories::drafts::{self, Draft, NewDraft};
-use crate::storage::repositories::{capture_requests, households, items, lists, users};
+use crate::storage::repositories::{capture_requests, households, items, lists, shopping, users};
 
 /// Максимум символов в склейке исходного текста черновика: то же ограничение,
 /// что у `capture_drafts_raw_text_len`.
@@ -1077,7 +1077,7 @@ async fn create_items(
     let timezone = context.timezone.name();
     let mut created = Vec::with_capacity(items.len());
     for draft_item in items {
-        let Some(new_item) = draft_item.item else {
+        let Some(mut new_item) = draft_item.item else {
             return Err(DraftError::Invalid(Vec::new()));
         };
         let list_kind = context
@@ -1086,6 +1086,12 @@ async fn create_items(
             .find(|list| list.id == new_item.list_id)
             .map(|list| list.kind)
             .ok_or(DomainError::NotFound)?;
+        if list_kind == ListKind::Shopping
+            && let Field::Value(cat_id) = new_item.category_id
+            && !shopping::category_exists_for_share(conn, household_id, cat_id).await?
+        {
+            new_item.category_id = Field::Missing;
+        }
         let list_id = new_item.list_id;
         let assignee = new_item.assignee_user_id;
         let validated = validate_new_item(list_kind, timezone, new_item, today)?;
@@ -1194,6 +1200,9 @@ async fn linked_items(
 
 fn apply(raw: &mut RawItem, edit: ItemEdit) {
     if let Some(kind) = edit.target_kind {
+        if raw.target_kind == ListKind::Shopping && kind != ListKind::Shopping {
+            raw.category_id = Field::Missing;
+        }
         raw.target_kind = kind;
     }
     if let Some(title) = edit.title {
@@ -1299,6 +1308,7 @@ mod tests {
             priority: None,
             assignee: None,
             assignee_id: None,
+            category_id: Field::Missing,
             tags: Vec::new(),
             quantity: None,
             unit: None,
@@ -1416,5 +1426,39 @@ mod tests {
             },
         );
         assert!(item.date_error.is_empty());
+    }
+
+    #[test]
+    fn switching_kind_from_shopping_clears_category_id() {
+        let cat_id = Uuid::now_v7();
+        for target_kind in [ListKind::Checklist, ListKind::Tasks, ListKind::Events] {
+            let mut item = raw_with_date_error("due_date");
+            item.target_kind = ListKind::Shopping;
+            item.category_id = Field::Value(cat_id);
+
+            apply(
+                &mut item,
+                ItemEdit {
+                    target_kind: Some(target_kind),
+                    ..ItemEdit::default()
+                },
+            );
+
+            assert_eq!(item.target_kind, target_kind);
+            assert_eq!(item.category_id, Field::Missing);
+        }
+
+        // Оставаясь на Shopping, category_id сохраняется.
+        let mut same_kind = raw_with_date_error("due_date");
+        same_kind.target_kind = ListKind::Shopping;
+        same_kind.category_id = Field::Value(cat_id);
+        apply(
+            &mut same_kind,
+            ItemEdit {
+                target_kind: Some(ListKind::Shopping),
+                ..ItemEdit::default()
+            },
+        );
+        assert_eq!(same_kind.category_id, Field::Value(cat_id));
     }
 }

@@ -10,7 +10,7 @@ use crate::telegram::views::{self, Lookup};
 
 use crate::telegram::bot::card::priority_label;
 use crate::telegram::bot::model::{
-    Action, Choice, Form, FormAct, ItemDraft, Screen, Step, TimeField, Ui,
+    Action, Choice, Form, FormAct, ItemDraft, Screen, ShoppingTextTarget, Step, TimeField, Ui,
 };
 use crate::telegram::bot::onboarding;
 use crate::telegram::bot::screens::{clip, nav_row};
@@ -124,6 +124,24 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
             .heading("Когда начало?")
             .text(ru::DUE_HINT)
             .row(vec![cancel_button()])),
+        Form::ShoppingText { target, .. } => {
+            let (heading, hint) = match target {
+                ShoppingTextTarget::NewCategory => {
+                    ("Новый отдел", ru::SHOPPING_CATEGORY_NAME_PROMPT)
+                }
+                ShoppingTextTarget::RenameCategory(_) => {
+                    ("Переименовать отдел", ru::SHOPPING_CATEGORY_NAME_PROMPT)
+                }
+                ShoppingTextTarget::NewStore => ("Новый магазин", ru::SHOPPING_STORE_NAME_PROMPT),
+                ShoppingTextTarget::RenameStore(_) => {
+                    ("Переименовать магазин", ru::SHOPPING_STORE_NAME_PROMPT)
+                }
+            };
+            Ok(Ui::new()
+                .heading(heading)
+                .text(hint)
+                .row(vec![cancel_button()]))
+        }
     }
 }
 
@@ -173,6 +191,7 @@ pub(super) fn prompt_title(step: Step, kind: ListKind) -> &'static str {
         Step::Interval => "Повторять каждые сколько?",
         Step::Quantity => "Сколько?",
         Step::Unit => "В чём измерять?",
+        Step::Category => "Отдел",
         Step::Notes if events => "Заметка",
         Step::Notes => "Описание",
     }
@@ -355,6 +374,7 @@ pub(super) async fn choice_buttons(
         | Step::Interval
         | Step::Quantity
         | Step::Unit
+        | Step::Category
         | Step::Notes => {}
     }
     Ok(ui)

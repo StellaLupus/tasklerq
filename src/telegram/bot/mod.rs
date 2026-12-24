@@ -20,6 +20,7 @@ mod routing;
 mod screens;
 mod settings;
 mod shopping;
+mod shopping_manage;
 mod views;
 
 use std::sync::Arc;
@@ -847,7 +848,9 @@ async fn on_text(ctx: &mut Ctx<'_>, text: &str) -> Result<(), Fail> {
         | routing::TextRoute::FilterQuery
         | routing::TextRoute::FilterSaveName
         | routing::TextRoute::FilterBlocked
-        | routing::TextRoute::BulkBlocked => forms::expired(ctx).await,
+        | routing::TextRoute::BulkBlocked
+        | routing::TextRoute::ShoppingTextField => forms::expired(ctx).await,
+        routing::TextRoute::ShoppingBlocked => shopping_manage::text_blocked(ctx, screen).await,
         routing::TextRoute::TaskList { list_id, .. } => parse_text(ctx, text, Some(list_id)).await,
         routing::TextRoute::ShoppingList {
             list_id,
@@ -1389,6 +1392,45 @@ async fn run_action(
         Action::DraftSave { draft_id } => capture::save(ctx, draft_id).await,
         Action::DraftCancel { draft_id } => capture::cancel(ctx, draft_id).await,
         Action::DraftUndo { draft_id } => capture::undo(ctx, draft_id).await,
+
+        Action::ShoppingSetMode {
+            list_id,
+            from_lists,
+            mode,
+        } => shopping_manage::set_mode(ctx, list_id, from_lists, mode).await,
+        Action::ShoppingTextStart { target, back } => {
+            forms::start_shopping_text(ctx, target, back).await
+        }
+        Action::ShoppingCategoryMove {
+            category_id,
+            up,
+            back,
+        } => shopping_manage::move_category(ctx, category_id, up, back).await,
+        Action::ShoppingCategoryDelete { category_id, back } => {
+            shopping_manage::delete_category(ctx, category_id, back).await
+        }
+        Action::ShoppingStoreDelete { store_id, back } => {
+            shopping_manage::delete_store(ctx, store_id, back).await
+        }
+        Action::ShoppingStoreOrderSelect {
+            store_id,
+            category_id,
+            page,
+            back,
+        } => shopping_manage::store_order_select(ctx, store_id, category_id, page, back).await,
+        Action::ShoppingStoreOrderMove {
+            store_id,
+            category_id,
+            up,
+            page,
+            back,
+        } => shopping_manage::store_order_move(ctx, store_id, category_id, up, page, back).await,
+        Action::ItemSetCategory {
+            item_id,
+            version,
+            category_id,
+            back,
+        } => shopping_manage::item_set_category(ctx, item_id, version, category_id, back).await,
     }
 }
 

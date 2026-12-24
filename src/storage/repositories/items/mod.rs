@@ -13,7 +13,9 @@ pub use lifecycle::{can_undo, complete, reopen, revert_completion, soft_delete, 
 pub(crate) use lifecycle::{
     complete_with_event, ensure_can_modify, restore_from_snapshot, soft_delete_with_event,
 };
-pub use read::{all_for_export, calendar_items, get, is_deleted, list_by_list, snapshot};
+pub use read::{
+    all_for_export, calendar_items, get, is_deleted, list_by_list, list_by_list_sorted, snapshot,
+};
 pub(crate) use row::load_for_bulk;
 pub use stats::{
     MenuCounts, list_open_mine_tasks, menu_counts, menu_counts_with_timezone, open_counts_by_list,

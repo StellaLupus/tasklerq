@@ -14,7 +14,7 @@ use crate::domain::models::{Actor, Household, List, ListKind, User, UserRole};
 use crate::domain::settings::validate_timezone;
 use crate::domain::validation::normalize_text;
 
-use super::{audit, users};
+use super::{audit, shopping, users};
 
 /// Класс блокировки инсталляции в двухкомпонентном пространстве ключей.
 ///
@@ -265,6 +265,7 @@ async fn insert_household(
     insert_default_list(conn, household.id, ListKind::Tasks, "Задачи", 0, now).await?;
     insert_default_list(conn, household.id, ListKind::Shopping, "Покупки", 1, now).await?;
     insert_default_list(conn, household.id, ListKind::Events, "Календарь", 2, now).await?;
+    shopping::seed_default_categories(conn, household.id, now).await?;
 
     Ok(household)
 }

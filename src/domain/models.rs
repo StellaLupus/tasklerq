@@ -406,6 +406,9 @@ pub struct Item {
     pub quantity: Option<f64>,
     /// Единица измерения.
     pub unit: Option<String>,
+    /// Категория покупки (только для списков покупок).
+    #[serde(default)]
+    pub category_id: Option<Uuid>,
     /// Позиция в списке.
     pub position: i32,
     /// Версия для оптимистической блокировки.
@@ -469,6 +472,8 @@ pub struct NewItem {
     pub subtasks: Vec<SubtaskInput>,
     /// Повторение.
     pub recurrence: Option<RecurrenceInput>,
+    /// Категория покупки (только для списков покупок).
+    pub category_id: Field<Uuid>,
 }
 
 /// Подзадача при создании/замене.
@@ -502,6 +507,18 @@ impl<T> Field<T> {
     /// Поле задано (null или значение).
     pub fn is_set(&self) -> bool {
         !self.is_missing()
+    }
+}
+
+impl<T: Serialize> Serialize for Field<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Value(value) => value.serialize(serializer),
+            Self::Null | Self::Missing => serializer.serialize_none(),
+        }
     }
 }
 
@@ -561,6 +578,9 @@ pub struct ItemPatch {
     pub recurrence: Field<RecurrenceInput>,
     /// Перенос в другой список.
     pub list_id: Option<Uuid>,
+    /// Категория покупки (только для списков покупок).
+    #[serde(default)]
+    pub category_id: Field<Uuid>,
 }
 
 /// Актор доменного действия.
@@ -596,5 +616,89 @@ impl Actor {
     /// Является ли актор владельцем household.
     pub fn is_owner(&self) -> bool {
         self.role == Some(UserRole::Owner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct FieldHolder {
+        #[serde(default, skip_serializing_if = "Field::is_missing")]
+        category_id: Field<Uuid>,
+    }
+
+    #[test]
+    fn field_json_round_trip_preserves_missing_null_and_value() {
+        let missing = FieldHolder {
+            category_id: Field::Missing,
+        };
+        let missing_json = serde_json::to_value(&missing).expect("serialize missing");
+        assert_eq!(missing_json, json!({}));
+        assert_eq!(
+            serde_json::from_value::<FieldHolder>(missing_json).expect("deserialize missing"),
+            missing
+        );
+
+        let null = FieldHolder {
+            category_id: Field::Null,
+        };
+        let null_json = serde_json::to_value(&null).expect("serialize null");
+        assert_eq!(null_json, json!({ "category_id": null }));
+        assert_eq!(
+            serde_json::from_value::<FieldHolder>(null_json).expect("deserialize null"),
+            null
+        );
+
+        let id = Uuid::now_v7();
+        let value = FieldHolder {
+            category_id: Field::Value(id),
+        };
+        let value_json = serde_json::to_value(&value).expect("serialize value");
+        assert_eq!(value_json, json!({ "category_id": id }));
+        assert_eq!(
+            serde_json::from_value::<FieldHolder>(value_json).expect("deserialize value"),
+            value
+        );
+    }
+
+    #[test]
+    fn legacy_item_json_without_category_id_deserializes_as_none() {
+        let now = Utc::now();
+        let legacy = json!({
+            "id": Uuid::now_v7(),
+            "household_id": Uuid::now_v7(),
+            "list_id": Uuid::now_v7(),
+            "title": "Молоко",
+            "notes": null,
+            "status": "open",
+            "priority": "normal",
+            "due_at": null,
+            "due_date": null,
+            "end_at": null,
+            "end_date": null,
+            "assignee_user_id": null,
+            "created_by_user_id": null,
+            "source": "telegram",
+            "capture_id": null,
+            "completed_at": null,
+            "completed_by_user_id": null,
+            "quantity": 1.0,
+            "unit": "шт",
+            "position": 1,
+            "version": 1,
+            "recurrence": null,
+            "created_at": now,
+            "updated_at": now,
+            "deleted_at": null,
+            "tags": [],
+            "subtasks": []
+        });
+
+        let item: Item = serde_json::from_value(legacy).expect("legacy item deserializes");
+        assert_eq!(item.category_id, None);
     }
 }

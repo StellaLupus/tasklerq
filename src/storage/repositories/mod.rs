@@ -23,6 +23,7 @@ pub mod members;
 pub mod notifications;
 pub mod saved_views;
 pub mod settings;
+pub mod shopping;
 pub mod subtasks;
 pub mod tags;
 pub mod tokens;
