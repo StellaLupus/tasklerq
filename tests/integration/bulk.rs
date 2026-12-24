@@ -1,6 +1,11 @@
 //! Интеграционные тесты репозитория массовых операций (`bulk::apply`, `bulk::undo`).
 
 use crate::support;
+use crate::support::notifications::{
+    block_count, button_of, local_utc, quiet_off, quiet_settings, set_notifications,
+    tick_and_deliver,
+};
+use crate::support::telegram::{Harness, buttons};
 
 use std::sync::Arc;
 
@@ -11,20 +16,57 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tasklerq::config::RetentionConfig;
 use tasklerq::domain::bulk::{
     BulkDuePreset, BulkOperation, BulkReschedule, BulkSkipReason, BulkSkipped, BulkTarget,
     MAX_BULK_ITEMS,
 };
 use tasklerq::domain::error::DomainError;
 use tasklerq::domain::models::{
-    Actor, ActorType, ItemPatch, ItemStatus, ListKind, RecurrenceFreq, RecurrenceInput,
+    Actor, ActorType, Item, ItemPatch, ItemStatus, ListKind, NewItem, RecurrenceFreq,
+    RecurrenceInput,
 };
+use tasklerq::domain::recurrence::parse_timezone;
 use tasklerq::domain::search::{AssigneeFilter, FilterSpec, SavedViewScope};
+use tasklerq::domain::validation::validate_new_item;
 use tasklerq::http::router::{AppState, build_router};
+use tasklerq::jobs::domain::DomainTicker;
+use tasklerq::jobs::retention;
 use tasklerq::security_audit::Audit;
 use tasklerq::storage::repositories::{bulk, items, lists, members, saved_views};
+use tasklerq::telegram::bot::notify::BATCH_PAGE_SIZE;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+async fn create_item_at(
+    pool: &PgPool,
+    hh: &support::TestHousehold,
+    list_id: Uuid,
+    actor: &Actor,
+    item: NewItem,
+    created_at: DateTime<Utc>,
+) -> Item {
+    let mut conn = pool.acquire().await.expect("connection");
+    let list = lists::get(&mut conn, hh.household_id, list_id)
+        .await
+        .expect("list");
+    let tz = parse_timezone("Europe/Moscow").expect("timezone");
+    let today = created_at.with_timezone(&tz).date_naive();
+    let assignee = item.assignee_user_id;
+    let validated =
+        validate_new_item(list.kind, "Europe/Moscow", item, today).expect("item should validate");
+    items::create(
+        &mut conn,
+        hh.household_id,
+        actor,
+        list_id,
+        validated,
+        assignee,
+        created_at,
+    )
+    .await
+    .expect("item should be created")
+}
 
 fn app_at(pool: &PgPool, now: DateTime<Utc>) -> Router {
     let state =
@@ -405,6 +447,48 @@ async fn bulk_apply_reschedule_presets_clear_and_explicit() {
             reason: BulkSkipReason::IncompatibleDueKind,
         }]
     );
+
+    // Явная DueAt: на all-day событии -> IncompatibleDueKind; на timed-событии -> сдвигает
+    // due_at и end_at; на задаче -> ставится due_at и очищается due_date.
+    let mut allday_ev_input = support::new_item(hh.events_list_id, "Выходной");
+    allday_ev_input.due_date = Some(NaiveDate::from_ymd_opt(2026, 12, 26).unwrap());
+    let allday_event =
+        support::create_item(&db.pool, &hh, hh.events_list_id, &owner, allday_ev_input).await;
+
+    let explicit_at = support::utc(2026, 12, 29, 13, 0);
+    let res = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![allday_event.id, event.id, timed_task.id]),
+        None,
+        &BulkOperation::Reschedule(BulkReschedule::DueAt(explicit_at)),
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("reschedule due_at");
+    assert_eq!(res.applied_count, 2);
+    assert!(res.applied_ids.contains(&event.id));
+    assert!(res.applied_ids.contains(&timed_task.id));
+    assert_eq!(
+        res.skipped,
+        vec![BulkSkipped {
+            item_id: allday_event.id,
+            reason: BulkSkipReason::IncompatibleDueKind,
+        }]
+    );
+    let moved_event = items::get(&mut conn, hh.household_id, event.id)
+        .await
+        .unwrap();
+    assert_eq!(moved_event.due_at, Some(explicit_at));
+    assert_eq!(moved_event.end_at, Some(explicit_at + Duration::hours(2)));
+    let moved_task = items::get(&mut conn, hh.household_id, timed_task.id)
+        .await
+        .unwrap();
+    assert_eq!(moved_task.due_at, Some(explicit_at));
+    assert_eq!(moved_task.due_date, None);
 }
 
 #[tokio::test]
@@ -414,7 +498,7 @@ async fn bulk_apply_dry_run_and_zero_applied_do_not_write_bulk_operations() {
     let now = support::utc(2026, 12, 20, 9, 0);
     let owner = hh.owner();
 
-    let task = support::create_item(
+    let open_task = support::create_item(
         &db.pool,
         &hh,
         hh.tasks_list_id,
@@ -422,36 +506,102 @@ async fn bulk_apply_dry_run_and_zero_applied_do_not_write_bulk_operations() {
         support::new_item(hh.tasks_list_id, "Проверить dry_run"),
     )
     .await;
+    let mut already_assigned_input = support::new_item(hh.tasks_list_id, "Уже на участнике");
+    already_assigned_input.assignee_user_id = Some(hh.member_id);
+    let already_assigned = support::create_item(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        already_assigned_input,
+    )
+    .await;
+    let done_task = support::create_item(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Уже выполнена"),
+    )
+    .await;
+    let shop_item = support::create_item(
+        &db.pool,
+        &hh,
+        hh.shopping_list_id,
+        &owner,
+        support::new_item(hh.shopping_list_id, "Хлеб"),
+    )
+    .await;
 
     let mut conn = db.pool.acquire().await.expect("conn");
+    items::complete(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        done_task.id,
+        None,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("complete done_task");
 
+    let events_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM item_events WHERE household_id = $1")
+            .bind(hh.household_id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+
+    // Смешанный батч в dry_run = true: возвращает точный план без записи в item_events и bulk_operations.
+    let mixed_ids = vec![
+        open_task.id,
+        already_assigned.id,
+        done_task.id,
+        shop_item.id,
+    ];
+    let op = BulkOperation::Assign {
+        assignee_user_id: Some(hh.member_id),
+    };
     let dry = bulk::apply(
         &mut conn,
         hh.household_id,
         &owner,
-        &BulkTarget::ItemIds(vec![task.id]),
+        &BulkTarget::ItemIds(mixed_ids.clone()),
         None,
-        &BulkOperation::Complete,
+        &op,
         true,
         "Europe/Moscow",
         now,
     )
     .await
-    .expect("dry_run apply");
+    .expect("dry_run mixed apply");
     assert_eq!(dry.bulk_operation_id, None);
-    assert_eq!(dry.applied_ids, vec![task.id]);
+    assert_eq!(dry.applied_ids, vec![open_task.id]);
+    assert_eq!(dry.skipped.len(), 3);
 
-    let still_open = items::get(&mut conn, hh.household_id, task.id)
-        .await
-        .unwrap();
-    assert_eq!(still_open.status, ItemStatus::Open);
+    let events_after_dry: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM item_events WHERE household_id = $1")
+            .bind(hh.household_id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(events_after_dry, events_before);
+
+    let op_rows_after_dry: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM bulk_operations WHERE household_id = $1")
+            .bind(hh.household_id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(op_rows_after_dry, 0);
 
     // При applied_count == 0 запись в bulk_operations не создаётся.
     let zero = bulk::apply(
         &mut conn,
         hh.household_id,
         &owner,
-        &BulkTarget::ItemIds(vec![task.id]),
+        &BulkTarget::ItemIds(vec![open_task.id]),
         None,
         &BulkOperation::MoveList {
             list_id: hh.tasks_list_id,
@@ -467,18 +617,37 @@ async fn bulk_apply_dry_run_and_zero_applied_do_not_write_bulk_operations() {
     assert_eq!(
         zero.skipped,
         vec![BulkSkipped {
-            item_id: task.id,
+            item_id: open_task.id,
             reason: BulkSkipReason::Unchanged,
         }]
     );
 
-    let op_rows: i64 =
+    let op_rows_after_zero: i64 =
         sqlx::query_scalar("SELECT count(*) FROM bulk_operations WHERE household_id = $1")
             .bind(hh.household_id)
             .fetch_one(&mut *conn)
             .await
             .unwrap();
-    assert_eq!(op_rows, 0);
+    assert_eq!(op_rows_after_zero, 0);
+
+    // Тот же смешанный батч в dry_run = false даёт тождественные applied_ids и skipped.
+    let real = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(mixed_ids),
+        None,
+        &op,
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("real mixed apply");
+    assert!(real.bulk_operation_id.is_some());
+    assert_eq!(real.applied_count, dry.applied_count);
+    assert_eq!(real.applied_ids, dry.applied_ids);
+    assert_eq!(real.skipped, dry.skipped);
 }
 
 #[tokio::test]
@@ -520,7 +689,7 @@ async fn bulk_apply_global_validation_and_view_order() {
     .expect_err("over 100 ids");
     assert!(matches!(err, DomainError::Validation(_)));
 
-    // Неактивный user_id -> Validation.
+    // Неактивный user_id с filter и с item_ids -> Validation.
     let err = bulk::apply(
         &mut conn,
         hh.household_id,
@@ -536,7 +705,59 @@ async fn bulk_apply_global_validation_and_view_order() {
         now,
     )
     .await
-    .expect_err("foreign user_id");
+    .expect_err("foreign user_id with filter");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    let err = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![Uuid::now_v7()]),
+        Some(Uuid::now_v7()),
+        &BulkOperation::Delete,
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("foreign user_id with item_ids");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // Неактивный/чужой assignee -> Validation.
+    let err = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![Uuid::now_v7()]),
+        None,
+        &BulkOperation::Assign {
+            assignee_user_id: Some(Uuid::now_v7()),
+        },
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("foreign assignee");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // Чужой целевой список из другого household -> Validation.
+    let other_hh = support::create_household(&db.pool).await;
+    let err = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![Uuid::now_v7()]),
+        None,
+        &BulkOperation::MoveList {
+            list_id: other_hh.tasks_list_id,
+        },
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("foreign target list");
     assert!(matches!(err, DomainError::Validation(_)));
 
     // Архивный целевой список -> Validation.
@@ -1078,7 +1299,7 @@ async fn bulk_api_auth_validation_and_error_order() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["code"], "validation_error");
 
-    // Чужой/неактивный user_id с filter -> 422.
+    // Чужой/неактивный user_id с filter и с item_ids -> 422.
     let (status, body) = support::request(
         &app,
         Method::POST,
@@ -1093,6 +1314,63 @@ async fn bulk_api_auth_validation_and_error_order() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["code"], "validation_error");
+
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "item_ids": [Uuid::now_v7()],
+            "user_id": Uuid::now_v7(),
+            "operation": { "type": "delete" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // reschedule с одним заданным полем и явным null у соседнего -> 200 OK.
+    let owner = hh.owner();
+    let task_for_null_reschedule = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Перенос с явным null"),
+        now - Duration::minutes(1),
+    )
+    .await;
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "item_ids": [task_for_null_reschedule.id],
+            "operation": {
+                "type": "reschedule",
+                "preset": "today",
+                "due_at": null
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied_ids"], json!([task_for_null_reschedule.id]));
+
+    // 403 на /items/bulk/{id}/undo без ha:write (проверяется до валидации UUID).
+    let (status, body) = send_raw(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk/not-a-uuid/undo",
+        Some(&read_token),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "forbidden");
 
     // Чужой personal view с assignee = mine без user_id -> 404 ДО mine 422!
     let mut conn = db.pool.acquire().await.expect("conn");
@@ -1158,16 +1436,24 @@ async fn bulk_api_view_dry_run_apply_and_undo_with_clock() {
     let db = support::db().await;
     let hh = support::create_household(&db.pool).await;
     let owner = hh.owner();
-    // `support::create_item` пишет события с `Utc::now()`; ставим `t0` позже,
-    // чтобы событие bulk-операции было последним в `item_events`.
-    let t0 = Utc::now() + Duration::seconds(5);
+    // Фиксированные метки времени гарантируют `created_at < t0`, без гонки с `Utc::now()`.
+    let created_at = support::utc(2026, 12, 20, 8, 55);
+    let t0 = support::utc(2026, 12, 20, 9, 0);
     let today_msk = t0.with_timezone(&chrono_tz::Europe::Moscow).date_naive();
     let tomorrow_msk = today_msk + Duration::days(1);
 
     let mut task_input = support::new_item(hh.tasks_list_id, "Позвонить врачу");
     task_input.due_date = Some(today_msk);
     task_input.assignee_user_id = Some(hh.owner_id);
-    let task = support::create_item(&db.pool, &hh, hh.tasks_list_id, &owner, task_input).await;
+    let task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        task_input,
+        created_at,
+    )
+    .await;
 
     let mut conn = db.pool.acquire().await.expect("conn");
     let view = saved_views::create(
@@ -1297,4 +1583,1148 @@ async fn bulk_api_view_dry_run_apply_and_undo_with_clock() {
     assert_eq!(status, StatusCode::CONFLICT, "{repeat_body}");
     assert_eq!(repeat_body["error"]["code"], "conflict");
     assert_eq!(repeat_body["error"]["details"]["reason"], "already_undone");
+}
+
+#[tokio::test]
+async fn bulk_apply_filter_view_happy_path_and_viewer_timezone() {
+    let db = support::db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    // 2026-12-20 18:00 UTC:
+    // - Europe/Moscow (UTC+3): 2026-12-20 21:00 (сегодня = 2026-12-20)
+    // - Asia/Vladivostok (UTC+10): 2026-12-21 04:00 (сегодня = 2026-12-21)
+    let created_at = support::utc(2026, 12, 20, 17, 50);
+    let now = support::utc(2026, 12, 20, 18, 0);
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    sqlx::query("UPDATE users SET timezone = 'Asia/Vladivostok' WHERE id = $1")
+        .bind(hh.member_id)
+        .execute(&mut *conn)
+        .await
+        .expect("set member timezone");
+
+    let mut t_filter = support::new_item(hh.tasks_list_id, "Срочный отчёт");
+    t_filter.tags = vec!["квартал".into()];
+    let t_filter = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        t_filter,
+        created_at,
+    )
+    .await;
+
+    let mut t_other = support::new_item(hh.tasks_list_id, "Другая задача");
+    t_other.tags = vec!["дом".into()];
+    let t_other =
+        create_item_at(&db.pool, &hh, hh.tasks_list_id, &owner, t_other, created_at).await;
+
+    // 1. Happy-path BulkTarget::Filter (репозиторий) с личным часовым поясом viewer_user_id (Today -> 2026-12-21).
+    let res = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::Filter {
+            filter: FilterSpec {
+                tags: vec!["квартал".into()],
+                ..FilterSpec::default()
+            },
+            user_id: Some(hh.member_id),
+        },
+        None,
+        &BulkOperation::Reschedule(BulkReschedule::Preset(BulkDuePreset::Today)),
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("filter apply with viewer timezone");
+    assert_eq!(res.applied_ids, vec![t_filter.id]);
+    assert!(res.skipped.is_empty());
+
+    let after_today = items::get(&mut conn, hh.household_id, t_filter.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_today.due_date,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap())
+    );
+    let untouched = items::get(&mut conn, hh.household_id, t_other.id)
+        .await
+        .unwrap();
+    assert_eq!(untouched.due_date, None);
+
+    // 2. Личный часовой пояс для Tomorrow (2026-12-22) и NextWeek (2026-12-28 для задачи без срока).
+    let res = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![t_filter.id]),
+        Some(hh.member_id),
+        &BulkOperation::Reschedule(BulkReschedule::Preset(BulkDuePreset::Tomorrow)),
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("tomorrow in viewer tz");
+    assert_eq!(res.applied_ids, vec![t_filter.id]);
+    let after_tomorrow = items::get(&mut conn, hh.household_id, t_filter.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_tomorrow.due_date,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap())
+    );
+
+    let res = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![t_other.id]),
+        Some(hh.member_id),
+        &BulkOperation::Reschedule(BulkReschedule::Preset(BulkDuePreset::NextWeek)),
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("next_week in viewer tz");
+    assert_eq!(res.applied_ids, vec![t_other.id]);
+    let after_next_week = items::get(&mut conn, hh.household_id, t_other.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_next_week.due_date,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 28).unwrap())
+    );
+
+    // 3. Happy-path BulkTarget::View (репозиторий).
+    let hh_view = saved_views::create(
+        &mut conn,
+        hh.household_id,
+        SavedViewScope::Household,
+        None,
+        "Квартальные",
+        FilterSpec {
+            tags: vec!["квартал".into()],
+            ..FilterSpec::default()
+        },
+        now,
+    )
+    .await
+    .expect("create household view");
+
+    let res = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::View {
+            view_id: hh_view.id,
+            user_id: Some(hh.member_id),
+        },
+        None,
+        &BulkOperation::Assign {
+            assignee_user_id: Some(hh.member_id),
+        },
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("view apply");
+    assert_eq!(res.applied_ids, vec![t_filter.id]);
+
+    // 4. Happy-path POST /api/v1/items/bulk с `filter` и `user_id` (личный часовой пояс через HTTP).
+    let write_token =
+        support::issue_token(&db.pool, hh.household_id, &["ha:read", "ha:write"]).await;
+    let app = app_at(&db.pool, now);
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "filter": { "tags": ["дом"] },
+            "user_id": hh.member_id,
+            "operation": { "type": "reschedule", "preset": "today" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied_ids"], json!([t_other.id]));
+    let after_http = items::get(&mut conn, hh.household_id, t_other.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_http.due_date,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn bulk_apply_rejects_over_100_by_filter_without_modifying_items() {
+    let db = support::db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    let now = support::utc(2026, 12, 20, 9, 0);
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    for i in 0..=MAX_BULK_ITEMS {
+        sqlx::query(
+            "INSERT INTO items (
+                 id, household_id, list_id, title, status, priority, source,
+                 created_by_user_id, created_at, updated_at
+             )
+             VALUES ($1, $2, $3, $4, 'open', 'normal', 'api', $5, $6, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(hh.household_id)
+        .bind(hh.tasks_list_id)
+        .bind(format!("Задача #{i}"))
+        .bind(hh.owner_id)
+        .bind(now - Duration::minutes(1))
+        .execute(&mut *conn)
+        .await
+        .expect("insert bulk item");
+    }
+
+    // Репозиторий: 101 задача по фильтру -> Validation.
+    let err = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::Filter {
+            filter: FilterSpec::default(),
+            user_id: None,
+        },
+        None,
+        &BulkOperation::Complete,
+        false,
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("over 100 by filter");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // HTTP: 101 задача по фильтру -> 422, и ни один элемент не изменён.
+    let write_token =
+        support::issue_token(&db.pool, hh.household_id, &["ha:read", "ha:write"]).await;
+    let app = app_at(&db.pool, now);
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/items/bulk",
+        Some(&write_token),
+        Some(json!({
+            "filter": {},
+            "operation": { "type": "complete" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    let done_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM items WHERE household_id = $1 AND status = 'done'",
+    )
+    .bind(hh.household_id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(done_count, 0);
+}
+
+#[tokio::test]
+async fn bulk_undo_event_advance_detach_negatives_and_single_undo_edge_cases() {
+    let db = support::isolated_db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    let member = hh.member();
+    let created_at = support::utc(2026, 12, 20, 8, 50);
+    let t0 = support::utc(2026, 12, 20, 9, 0);
+    let mut conn = db.pool.acquire().await.expect("conn");
+
+    // 1. `modified_after` после `jobs::domain::apply_event_advance` (сдвиг повторяющегося
+    // события без записи в `item_events`).
+    let mut rec_ev_input = support::new_item(hh.events_list_id, "Ежедневная планерка");
+    rec_ev_input.due_at = Some(support::utc(2026, 12, 20, 10, 0));
+    rec_ev_input.end_at = Some(support::utc(2026, 12, 20, 11, 0));
+    rec_ev_input.recurrence = Some(RecurrenceInput {
+        freq: RecurrenceFreq::Daily,
+        interval: Some(1),
+        byweekday: vec![],
+        until: None,
+        timezone: None,
+        anchor_date: None,
+        month_rule: None,
+    });
+    let rec_event = create_item_at(
+        &db.pool,
+        &hh,
+        hh.events_list_id,
+        &owner,
+        rec_ev_input,
+        created_at,
+    )
+    .await;
+
+    let ev_bulk = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![rec_event.id]),
+        None,
+        &BulkOperation::Assign {
+            assignee_user_id: Some(hh.member_id),
+        },
+        false,
+        "Europe/Moscow",
+        t0,
+    )
+    .await
+    .expect("bulk assign recurring event");
+    let ev_op_id = ev_bulk.bulk_operation_id.unwrap();
+
+    // Продвигаем повторяющееся событие доменным тикером (version += 1 без item_events).
+    let advanced = DomainTicker::new(db.pool.clone())
+        .tick(support::utc(2026, 12, 20, 12, 0))
+        .await
+        .expect("domain ticker tick");
+    assert_eq!(advanced, 1);
+
+    let ev_undo = bulk::undo(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        ev_op_id,
+        t0 + Duration::minutes(2),
+    )
+    .await
+    .expect("undo after event advance");
+    assert_eq!(ev_undo.undone_count, 0);
+    assert_eq!(
+        ev_undo.skipped,
+        vec![BulkSkipped {
+            item_id: rec_event.id,
+            reason: BulkSkipReason::ModifiedAfter,
+        }]
+    );
+
+    // 2. Негативная ветка исключения `members::detach`: `prev_assignee` всё ещё активен -> ModifiedAfter.
+    let mut active_prev_input = support::new_item(hh.tasks_list_id, "Активный исполнитель");
+    active_prev_input.assignee_user_id = Some(hh.member_id);
+    let active_prev_task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &member,
+        active_prev_input,
+        created_at,
+    )
+    .await;
+    let del_active = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![active_prev_task.id]),
+        None,
+        &BulkOperation::Delete,
+        false,
+        "Europe/Moscow",
+        t0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE items SET assignee_user_id = NULL, version = version + 1 WHERE id = $1")
+        .bind(active_prev_task.id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let undo_active_prev = bulk::undo(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        del_active.bulk_operation_id.unwrap(),
+        t0 + Duration::minutes(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(undo_active_prev.undone_count, 0);
+    assert_eq!(
+        undo_active_prev.skipped,
+        vec![BulkSkipped {
+            item_id: active_prev_task.id,
+            reason: BulkSkipReason::ModifiedAfter,
+        }]
+    );
+
+    // 3. Одиночный `items::undo_last` при возврате к `Done` не создаёт новую доставку `Assignment`.
+    let mut done_assign_input = support::new_item(hh.tasks_list_id, "Завершённая с исполнителем");
+    done_assign_input.assignee_user_id = Some(hh.member_id);
+    let done_assign = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &member,
+        done_assign_input,
+        created_at,
+    )
+    .await;
+    let completed = items::complete(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        done_assign.id,
+        None,
+        "Europe/Moscow",
+        t0,
+    )
+    .await
+    .unwrap();
+    items::update(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        done_assign.id,
+        completed.version,
+        ItemPatch {
+            assignee_user_id: tasklerq::domain::models::Field::Null,
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        t0 + Duration::seconds(10),
+    )
+    .await
+    .unwrap();
+    let deliveries_before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE item_id = $1 AND kind = 'assignment'",
+    )
+    .bind(done_assign.id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let undone_done = items::undo_last(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        done_assign.id,
+        t0 + Duration::seconds(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(undone_done.status, ItemStatus::Done);
+    assert_eq!(undone_done.assignee_user_id, Some(hh.member_id));
+    let deliveries_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE item_id = $1 AND kind = 'assignment'",
+    )
+    .bind(done_assign.id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(deliveries_after, deliveries_before);
+
+    // 4. Подготовка трёх задач с исполнителем `member_id` до его удаления:
+    // - `version_plus_two`: удаляем через bulk, после `members::remove` поднимаем version ещё на +1 -> ModifiedAfter;
+    // - `unassigned_bulk`: снимаем исполнителя через bulk::apply(Assign(None)), удаляем member -> undo ставит NULL;
+    // - `single_undo_task`: снимаем исполнителя через items::update, удаляем member -> items::undo_last ставит NULL.
+    let mut v2_input = support::new_item(hh.tasks_list_id, "Версия +2");
+    v2_input.assignee_user_id = Some(hh.member_id);
+    let v2_task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &member,
+        v2_input,
+        created_at,
+    )
+    .await;
+    let del_v2 = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![v2_task.id]),
+        None,
+        &BulkOperation::Delete,
+        false,
+        "Europe/Moscow",
+        t0,
+    )
+    .await
+    .unwrap();
+
+    let mut unassign_bulk_input = support::new_item(hh.tasks_list_id, "Массовое снятие");
+    unassign_bulk_input.assignee_user_id = Some(hh.member_id);
+    let unassign_bulk_task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &member,
+        unassign_bulk_input,
+        created_at,
+    )
+    .await;
+    let unassign_bulk = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![unassign_bulk_task.id]),
+        None,
+        &BulkOperation::Assign {
+            assignee_user_id: None,
+        },
+        false,
+        "Europe/Moscow",
+        t0,
+    )
+    .await
+    .unwrap();
+
+    let mut single_undo_input = support::new_item(hh.tasks_list_id, "Одиночный undo");
+    single_undo_input.assignee_user_id = Some(hh.member_id);
+    let single_undo_task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &member,
+        single_undo_input,
+        created_at,
+    )
+    .await;
+    items::update(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        single_undo_task.id,
+        single_undo_task.version,
+        ItemPatch {
+            assignee_user_id: tasklerq::domain::models::Field::Null,
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        t0,
+    )
+    .await
+    .unwrap();
+
+    // Удаляем участника из household (`members::detach`).
+    members::remove(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        hh.member_id,
+        t0 + Duration::seconds(30),
+    )
+    .await
+    .unwrap();
+
+    // Поднимаем version у `v2_task` ещё на +1 (итого after.version + 2) -> исключение не срабатывает.
+    sqlx::query("UPDATE items SET version = version + 1 WHERE id = $1")
+        .bind(v2_task.id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let undo_v2 = bulk::undo(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        del_v2.bulk_operation_id.unwrap(),
+        t0 + Duration::minutes(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(undo_v2.undone_count, 0);
+    assert_eq!(
+        undo_v2.skipped,
+        vec![BulkSkipped {
+            item_id: v2_task.id,
+            reason: BulkSkipReason::ModifiedAfter,
+        }]
+    );
+
+    // Откат массового снятия исполнителя при удалённом участнике -> assignee_user_id = None.
+    let undo_unassign = bulk::undo(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        unassign_bulk.bulk_operation_id.unwrap(),
+        t0 + Duration::minutes(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(undo_unassign.undone_ids, vec![unassign_bulk_task.id]);
+    let restored_bulk = items::get(&mut conn, hh.household_id, unassign_bulk_task.id)
+        .await
+        .unwrap();
+    assert_eq!(restored_bulk.assignee_user_id, None);
+
+    // Одиночный `items::undo_last` при удалённом прежнем исполнителе -> assignee_user_id = None.
+    let restored_single = items::undo_last(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        single_undo_task.id,
+        t0 + Duration::minutes(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored_single.assignee_user_id, None);
+}
+
+#[tokio::test]
+async fn bulk_operations_retention_purges_expired_and_keeps_fresh() {
+    let db = support::isolated_db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    let now = support::utc(2026, 12, 20, 9, 0);
+    let old_time = now - Duration::days(10);
+    let fresh_time = now - Duration::days(2);
+
+    let t1 = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Старая массовая операция"),
+        old_time - Duration::minutes(1),
+    )
+    .await;
+    let t2 = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Свежая массовая операция"),
+        fresh_time - Duration::minutes(1),
+    )
+    .await;
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let old_op = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![t1.id]),
+        None,
+        &BulkOperation::Complete,
+        false,
+        "Europe/Moscow",
+        old_time,
+    )
+    .await
+    .unwrap()
+    .bulk_operation_id
+    .unwrap();
+
+    let fresh_op = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![t2.id]),
+        None,
+        &BulkOperation::Complete,
+        false,
+        "Europe/Moscow",
+        fresh_time,
+    )
+    .await
+    .unwrap()
+    .bulk_operation_id
+    .unwrap();
+
+    let cfg = RetentionConfig {
+        updates_days: 30,
+        drafts_days: 7,
+        llm_runs_days: 30,
+        events_days: 90,
+        deleted_days: 30,
+        outbox_days: 30,
+        audit_days: 180,
+    };
+    let stats = retention::run(&db.pool, &cfg, now)
+        .await
+        .expect("retention run");
+    assert_eq!(stats.purged_bulk_operations, 1);
+
+    let remaining: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM bulk_operations WHERE household_id = $1")
+            .bind(hh.household_id)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(remaining, vec![fresh_op]);
+    assert!(!remaining.contains(&old_op));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_assign_six_open_tasks_delivers_single_batch_with_pagination_and_no_snooze_all() {
+    let db = support::isolated_db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    let masha_chat: i64 = sqlx::query_scalar("SELECT telegram_user_id FROM users WHERE id = $1")
+        .bind(hh.member_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("member telegram_user_id");
+    quiet_off(&db.pool, masha_chat).await;
+    set_notifications(
+        &db.pool,
+        hh.owner_id,
+        json!({"digest_enabled": false, "quiet_hours_enabled": false}),
+    )
+    .await;
+
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let at = local_utc(moscow, day, 12, 0);
+    let mut masha_bot = Harness::new(&db.pool, masha_chat).named("Маша");
+    masha_bot.freeze_at(at);
+
+    let mut ids = Vec::new();
+    for idx in 1..=6 {
+        let task = create_item_at(
+            &db.pool,
+            &hh,
+            hh.tasks_list_id,
+            &owner,
+            support::new_item(hh.tasks_list_id, &format!("Задача для Маши {idx}")),
+            at - Duration::minutes(5),
+        )
+        .await;
+        ids.push(task.id);
+    }
+
+    // Done и удалённая задачи не должны создавать доставок Assignment.
+    let done_task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Уже выполнена"),
+        at - Duration::minutes(5),
+    )
+    .await;
+    let deleted_task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Удалённая задача"),
+        at - Duration::minutes(5),
+    )
+    .await;
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        items::complete(
+            &mut conn,
+            hh.household_id,
+            &owner,
+            done_task.id,
+            None,
+            "Europe/Moscow",
+            at - Duration::minutes(2),
+        )
+        .await
+        .unwrap();
+        items::soft_delete(
+            &mut conn,
+            hh.household_id,
+            &owner,
+            deleted_task.id,
+            at - Duration::minutes(2),
+        )
+        .await
+        .unwrap();
+        ids.push(done_task.id);
+        ids.push(deleted_task.id);
+
+        let res = bulk::apply(
+            &mut conn,
+            hh.household_id,
+            &owner,
+            &BulkTarget::ItemIds(ids),
+            None,
+            &BulkOperation::Assign {
+                assignee_user_id: Some(hh.member_id),
+            },
+            false,
+            "Europe/Moscow",
+            at,
+        )
+        .await
+        .expect("bulk assign 6 tasks");
+        assert_eq!(res.applied_count, 6);
+    }
+
+    let deliveries_for_skipped: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE item_id = ANY($1) AND kind = 'assignment'",
+    )
+    .bind(vec![done_task.id, deleted_task.id])
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(deliveries_for_skipped, 0);
+
+    let stats = tick_and_deliver(&mut masha_bot, &db.pool, at).await;
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+    assert_eq!(masha_bot.fake.sent().len(), 1);
+
+    let (message_id, page1) = masha_bot.latest();
+    assert!(page1.contains("👤 Назначено: 6 задач"), "{page1}");
+    assert!(page1.contains("1/2"), "{page1}");
+    assert_eq!(
+        block_count(&page1, "👤 назначение"),
+        BATCH_PAGE_SIZE,
+        "{page1}"
+    );
+    let page1_labels: Vec<String> = buttons(&page1).into_iter().map(|(l, _)| l).collect();
+    assert!(
+        page1_labels.iter().any(|l| l.contains("✓ Выполнить все")),
+        "{page1_labels:?}"
+    );
+    assert!(
+        page1_labels.iter().any(|l| l.contains("🗑 Убрать")),
+        "{page1_labels:?}"
+    );
+    assert!(
+        !page1_labels
+            .iter()
+            .any(|l| l.contains("Отложить все на час")),
+        "bulk assign batch must not show snooze_all: {page1_labels:?}"
+    );
+
+    // Листание на 2-ю страницу сохраняет заголовок «👤 Назначено: 6 задач» и отсутствие «Отложить все на час».
+    let forward = button_of(&page1, "→");
+    masha_bot.press_data(&forward, message_id).await;
+    let (same_id, page2) = masha_bot.latest();
+    assert_eq!(same_id, message_id);
+    assert!(page2.contains("👤 Назначено: 6 задач"), "{page2}");
+    assert!(page2.contains("2/2"), "{page2}");
+    assert_eq!(block_count(&page2, "👤 назначение"), 1, "{page2}");
+    let page2_labels: Vec<String> = buttons(&page2).into_iter().map(|(l, _)| l).collect();
+    assert!(
+        !page2_labels
+            .iter()
+            .any(|l| l.contains("Отложить все на час")),
+        "page 2 must not show snooze_all: {page2_labels:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_undo_restoring_assignee_batches_notifications_and_skips_done_or_deleted() {
+    let db = support::isolated_db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    let petya = hh.member();
+    let petya_chat: i64 = sqlx::query_scalar("SELECT telegram_user_id FROM users WHERE id = $1")
+        .bind(hh.member_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("member telegram_user_id");
+    quiet_off(&db.pool, petya_chat).await;
+    set_notifications(
+        &db.pool,
+        hh.owner_id,
+        json!({"digest_enabled": false, "quiet_hours_enabled": false}),
+    )
+    .await;
+
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let at = local_utc(moscow, day, 12, 0);
+    let mut petya_bot = Harness::new(&db.pool, petya_chat).named("Петя");
+    petya_bot.freeze_at(at);
+
+    // 3 открытые задачи и 1 завершённая задача изначально на Пете (созданы самим Петей -> 0 начальных доставок).
+    let mut open_ids = Vec::new();
+    for idx in 1..=3 {
+        let mut input = support::new_item(hh.tasks_list_id, &format!("Задача Пети {idx}"));
+        input.assignee_user_id = Some(hh.member_id);
+        let item = create_item_at(
+            &db.pool,
+            &hh,
+            hh.tasks_list_id,
+            &petya,
+            input,
+            at - Duration::minutes(10),
+        )
+        .await;
+        open_ids.push(item.id);
+    }
+
+    let mut done_input = support::new_item(hh.tasks_list_id, "Выполненная Пети");
+    done_input.assignee_user_id = Some(hh.member_id);
+    let done_item = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &petya,
+        done_input,
+        at - Duration::minutes(10),
+    )
+    .await;
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    items::complete(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        done_item.id,
+        None,
+        "Europe/Moscow",
+        at - Duration::minutes(5),
+    )
+    .await
+    .unwrap();
+
+    // Массовое удаление Done-задачи и последующий undo: возврат к Done не создаёт доставки Assignment.
+    let del_done_op = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(vec![done_item.id]),
+        None,
+        &BulkOperation::Delete,
+        false,
+        "Europe/Moscow",
+        at,
+    )
+    .await
+    .unwrap()
+    .bulk_operation_id
+    .unwrap();
+
+    // Массовое снятие Пети с 3 открытых задач, затем откат -> 3 доставки Assignment с batched = true.
+    let unassign_op = bulk::apply(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        &BulkTarget::ItemIds(open_ids.clone()),
+        None,
+        &BulkOperation::Assign {
+            assignee_user_id: None,
+        },
+        false,
+        "Europe/Moscow",
+        at,
+    )
+    .await
+    .unwrap()
+    .bulk_operation_id
+    .unwrap();
+
+    let before_undo: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'assignment'",
+    )
+    .bind(hh.member_id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(before_undo, 0);
+
+    let undo_done_res = bulk::undo(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        del_done_op,
+        at + Duration::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(undo_done_res.undone_ids, vec![done_item.id]);
+
+    let done_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE item_id = $1 AND kind = 'assignment'",
+    )
+    .bind(done_item.id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(done_deliveries, 0);
+
+    let undo_open_res = bulk::undo(
+        &mut conn,
+        hh.household_id,
+        &owner,
+        unassign_op,
+        at + Duration::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(undo_open_res.undone_count, 3);
+
+    let batched_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'assignment' AND batched = true AND status = 'pending'",
+    )
+    .bind(hh.member_id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(batched_rows, 3);
+
+    let stats = tick_and_deliver(&mut petya_bot, &db.pool, at + Duration::minutes(1)).await;
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+    assert_eq!(petya_bot.fake.sent().len(), 1);
+    let (_, html) = petya_bot.latest();
+    assert!(html.contains("👤 Назначено: 3 задачи"), "{html}");
+    assert_eq!(block_count(&html, "👤 назначение"), 3, "{html}");
+    assert!(
+        !html.contains("Отложить все на час"),
+        "bulk undo assign batch must not show snooze_all: {html}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_assign_single_open_task_delivers_ordinary_notice_and_quiet_hours_assignment_keeps_snooze_all()
+ {
+    let db = support::isolated_db().await;
+    let hh = support::create_household(&db.pool).await;
+    let owner = hh.owner();
+    let masha_chat: i64 = sqlx::query_scalar("SELECT telegram_user_id FROM users WHERE id = $1")
+        .bind(hh.member_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("member telegram_user_id");
+    quiet_off(&db.pool, masha_chat).await;
+    set_notifications(
+        &db.pool,
+        hh.owner_id,
+        json!({"digest_enabled": false, "quiet_hours_enabled": false}),
+    )
+    .await;
+
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let noon = local_utc(moscow, day, 12, 0);
+    let mut masha_bot = Harness::new(&db.pool, masha_chat).named("Маша");
+    masha_bot.freeze_at(noon);
+
+    // 1. Массовый assign ровно 1 открытой задачи -> обычное одиночное уведомление (не батч).
+    let single_task = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Единственная задача"),
+        noon - Duration::minutes(5),
+    )
+    .await;
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let res = bulk::apply(
+            &mut conn,
+            hh.household_id,
+            &owner,
+            &BulkTarget::ItemIds(vec![single_task.id]),
+            None,
+            &BulkOperation::Assign {
+                assignee_user_id: Some(hh.member_id),
+            },
+            false,
+            "Europe/Moscow",
+            noon,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.applied_count, 1);
+    }
+
+    let stats = tick_and_deliver(&mut masha_bot, &db.pool, noon).await;
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+    let (_, single_html) = masha_bot.latest();
+    assert!(
+        !single_html.contains("👤 Назначено:"),
+        "single assignment must not use batch heading: {single_html}"
+    );
+    assert!(
+        !single_html.contains("Пока были тихие часы"),
+        "single assignment must not use quiet-hours heading: {single_html}"
+    );
+    assert!(single_html.contains("Единственная задача"), "{single_html}");
+
+    // 2. Регрессия: отложенные тихими часами Assignment (deferred = true) сохраняют
+    // заголовок «🌙 Пока были тихие часы» и кнопку «😴 Отложить все на час».
+    quiet_settings(&db.pool, hh.member_id, false).await;
+    set_notifications(
+        &db.pool,
+        hh.owner_id,
+        json!({"digest_enabled": false, "quiet_hours_enabled": false}),
+    )
+    .await;
+    let night = local_utc(moscow, day, 23, 0);
+    let morning = local_utc(moscow, day + Duration::days(1), 8, 0);
+
+    let q1 = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Ночное назначение 1"),
+        night - Duration::minutes(5),
+    )
+    .await;
+    let q2 = create_item_at(
+        &db.pool,
+        &hh,
+        hh.tasks_list_id,
+        &owner,
+        support::new_item(hh.tasks_list_id, "Ночное назначение 2"),
+        night - Duration::minutes(5),
+    )
+    .await;
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        bulk::apply(
+            &mut conn,
+            hh.household_id,
+            &owner,
+            &BulkTarget::ItemIds(vec![q1.id, q2.id]),
+            None,
+            &BulkOperation::Assign {
+                assignee_user_id: Some(hh.member_id),
+            },
+            false,
+            "Europe/Moscow",
+            night,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Ночной тик переносит доставки на утро с deferred = true.
+    let night_stats = tick_and_deliver(&mut masha_bot, &db.pool, night).await;
+    assert_eq!(night_stats.delivered, 0, "{night_stats:?}");
+    let deferred_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE item_id = ANY($1) AND kind = 'assignment' AND deferred = true",
+    )
+    .bind(vec![q1.id, q2.id])
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(deferred_count, 2);
+
+    // Утренний тик собирает сводное с заголовком «🌙 Пока были тихие часы» и кнопкой «😴 Отложить все на час».
+    let morning_stats = tick_and_deliver(&mut masha_bot, &db.pool, morning).await;
+    assert_eq!(morning_stats.delivered, 1, "{morning_stats:?}");
+    let (_, quiet_html) = masha_bot.latest();
+    assert!(
+        quiet_html.contains("🌙 Пока были тихие часы"),
+        "{quiet_html}"
+    );
+    let quiet_labels: Vec<String> = buttons(&quiet_html).into_iter().map(|(l, _)| l).collect();
+    assert!(
+        quiet_labels
+            .iter()
+            .any(|l| l.contains("😴 Отложить все на час")),
+        "quiet-hours deferred assignments must keep snooze_all button: {quiet_labels:?}"
+    );
 }

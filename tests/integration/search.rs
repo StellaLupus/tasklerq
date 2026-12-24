@@ -2945,6 +2945,32 @@ async fn matching_ids_returns_sorted_ids_with_filters_and_exclusions() {
     )
     .await;
 
+    // Негативные контрольные элементы: активная задача без «молоко» (с тегом «дом»)
+    // и активная задача с «молоко» без тега «дом» не должны попадать ни в один из фильтров.
+    let mut wrong_text_tagged = support::new_item(household.tasks_list_id, "Купить хлеб");
+    wrong_text_tagged.assignee_user_id = Some(household.member_id);
+    wrong_text_tagged.tags = vec!["дом".into()];
+    support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        wrong_text_tagged,
+    )
+    .await;
+
+    let mut matching_text_untagged =
+        support::new_item(household.tasks_list_id, "Купить молоко без тега");
+    matching_text_untagged.assignee_user_id = Some(household.member_id);
+    support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &owner,
+        matching_text_untagged,
+    )
+    .await;
+
     // Удалённый элемент должен исключаться.
     let mut deleted_item = support::new_item(household.tasks_list_id, "Удалённое молоко");
     deleted_item.tags = vec!["дом".into()];
