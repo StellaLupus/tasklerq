@@ -116,6 +116,9 @@ pub(super) fn apply_choice(
             }
         }
         Choice::ReminderOffsetToggle(minutes) => {
+            if draft.reminder_mode != ItemReminderMode::Custom {
+                return Err("Сначала выберите режим «Свои пороги».".to_owned());
+            }
             if let Some(position) = draft
                 .reminder_offsets
                 .iter()
@@ -483,6 +486,21 @@ mod tests {
         assert_eq!(draft.reminder_mode, ItemReminderMode::Mute);
         assert!(draft.reminder_offsets.is_empty());
         assert_eq!(draft.remind_at, None);
+    }
+
+    #[test]
+    fn reminder_offset_toggle_requires_custom_mode() {
+        let today = date(2026, 10, 30);
+        for mode in [ItemReminderMode::Default, ItemReminderMode::Mute] {
+            let mut draft = ItemDraft {
+                reminder_mode: mode,
+                ..ItemDraft::default()
+            };
+            let err = apply_choice(&mut draft, Choice::ReminderOffsetToggle(15), today)
+                .expect_err("toggle outside Custom must fail");
+            assert_eq!(err, "Сначала выберите режим «Свои пороги».");
+            assert!(draft.reminder_offsets.is_empty());
+        }
     }
 
     #[test]

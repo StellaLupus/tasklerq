@@ -592,6 +592,19 @@ mod tests {
         assert!(!ReminderMinPriority::Urgent.matches(ItemPriority::Normal));
         assert!(!ReminderMinPriority::Urgent.matches(ItemPriority::High));
         assert!(ReminderMinPriority::Urgent.matches(ItemPriority::Urgent));
+
+        for (variant, expected) in [
+            (ReminderMinPriority::All, "all"),
+            (ReminderMinPriority::Normal, "normal"),
+            (ReminderMinPriority::High, "high"),
+            (ReminderMinPriority::Urgent, "urgent"),
+        ] {
+            let serialized = serde_json::to_value(variant).expect("serialize min priority");
+            assert_eq!(serialized, json!(expected));
+            let deserialized: ReminderMinPriority =
+                serde_json::from_value(serialized).expect("deserialize min priority");
+            assert_eq!(deserialized, variant);
+        }
     }
 
     #[test]
@@ -677,6 +690,22 @@ mod tests {
         .expect("empty resets event offsets to inherit");
         assert!(reset.event_reminder_offsets.is_empty());
         assert_eq!(reset.effective_event_offsets(), vec![15]);
+
+        // Сброс event_reminder_offsets поверх пользовательских task_reminder_offsets наследует их.
+        let with_custom_tasks = NotificationSettings {
+            task_reminder_offsets: vec![1440, 60],
+            event_reminder_offsets: vec![30],
+            lead_minutes: 60,
+            ..NotificationSettings::default()
+        };
+        let reset_custom = NotificationSettingsUpdate {
+            event_reminder_offsets: Some(vec![]),
+            ..Default::default()
+        }
+        .apply(with_custom_tasks)
+        .expect("empty resets event offsets to inherit custom task offsets");
+        assert!(reset_custom.event_reminder_offsets.is_empty());
+        assert_eq!(reset_custom.effective_event_offsets(), vec![1440, 60]);
     }
 
     #[test]
@@ -735,6 +764,17 @@ mod tests {
         .apply(NotificationSettings::default());
         assert!(matches!(
             conflicting_clamped,
+            Err(DomainError::Validation(_))
+        ));
+
+        let out_of_range_lead_with_offsets = NotificationSettingsUpdate {
+            lead_minutes: Some(10_080),
+            task_reminder_offsets: Some(vec![10_080]),
+            ..Default::default()
+        }
+        .apply(NotificationSettings::default());
+        assert!(matches!(
+            out_of_range_lead_with_offsets,
             Err(DomainError::Validation(_))
         ));
     }
@@ -841,6 +881,18 @@ mod tests {
         assert!(settings.evening_digest_enabled);
         assert_eq!(settings.evening_digest_time, "21:00");
         assert!(settings.validate().is_ok());
+
+        // Обновление стороннего поля поверх расходящихся rollback-настроек (lead_minutes: None,
+        // task_reminder_offsets: None) не падает и синхронизирует lead_minutes с offsets.
+        let updated = NotificationSettingsUpdate {
+            digest_skip_empty: Some(true),
+            ..Default::default()
+        }
+        .apply(settings)
+        .expect("unrelated update over divergent rollback settings");
+        assert!(updated.digest_skip_empty);
+        assert_eq!(updated.task_reminder_offsets, vec![10_080, 1440]);
+        assert_eq!(updated.lead_minutes, 1440);
     }
 
     #[test]

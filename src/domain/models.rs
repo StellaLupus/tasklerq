@@ -771,6 +771,11 @@ mod tests {
             json!("custom")
         );
         assert_eq!(
+            serde_json::from_value::<ItemReminderMode>(json!("default"))
+                .expect("deserialize default"),
+            ItemReminderMode::Default
+        );
+        assert_eq!(
             serde_json::from_value::<ItemReminderMode>(json!("mute")).expect("deserialize mute"),
             ItemReminderMode::Mute
         );
@@ -806,5 +811,15 @@ mod tests {
         );
         assert_eq!(populated.reminder_offsets, Field::Value(vec![60, 15]));
         assert_eq!(populated.remind_at, Field::Value(now));
+
+        let nulled: ItemPatch = serde_json::from_value(json!({
+            "reminder_mode": null,
+            "reminder_offsets": null,
+            "remind_at": null,
+        }))
+        .expect("nulled patch");
+        assert_eq!(nulled.reminder_mode, Field::Null);
+        assert_eq!(nulled.reminder_offsets, Field::Null);
+        assert_eq!(nulled.remind_at, Field::Null);
     }
 }

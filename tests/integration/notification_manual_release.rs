@@ -2176,11 +2176,19 @@ async fn enabling_urgent_bypass_in_quiet_settings_releases_only_urgent_with_bann
         "{screen}"
     );
     let messages = bot.fake.messages(bot.chat);
+    let banner_idx = messages
+        .iter()
+        .position(|(_, html)| {
+            html.contains("Срочные обходят тихие часы — накопилось 1 уведомление")
+        })
+        .expect("banner message must be present");
+    let urgent_idx = messages
+        .iter()
+        .position(|(_, html)| html.contains("Срочный звонок"))
+        .expect("urgent notification must be released immediately");
     assert!(
-        messages
-            .iter()
-            .any(|(_, html)| html.contains("Срочный звонок")),
-        "urgent notification must be released immediately: {messages:?}"
+        banner_idx < urgent_idx,
+        "banner message ({banner_idx}) must appear strictly before released urgent notification ({urgent_idx}): {messages:?}"
     );
     assert!(
         !messages

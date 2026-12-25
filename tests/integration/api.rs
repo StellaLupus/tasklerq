@@ -4053,6 +4053,15 @@ async fn member_notifications_patch_reconciles_deferred_deliveries() {
     assert_eq!(normal_after_shift.0, "pending");
     assert_eq!(normal_after_shift.1, morning_09);
 
+    let digest_after_shift: (String, bool, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT status::text, deferred, scheduled_at FROM notification_deliveries WHERE user_id = $1 AND kind = 'digest'",
+    )
+    .bind(household.owner_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("digest shifted");
+    assert_eq!(digest_after_shift, ("pending".to_owned(), true, morning_09));
+
     // 3. Выключение тихих часов выпускает оставшиеся обычное напоминание и сводку.
     let (status, body) = support::request(
         &fixed_app,

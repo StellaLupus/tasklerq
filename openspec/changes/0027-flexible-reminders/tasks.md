@@ -56,7 +56,7 @@
 
 ## 6. Интеграционные тесты, документация и проверка
 
-- [ ] 6.1 Создать и зарегистрировать в `tests/integration/main.rs` (`mod flexible_reminders;`) интеграционный модуль `tests/integration/flexible_reminders.rs`, покрывающий:
+- [x] 6.1 Создать и зарегистрировать в `tests/integration/main.rs` (`mod flexible_reminders;`) интеграционный модуль `tests/integration/flexible_reminders.rs`, покрывающий:
   - до 3 смещений (вкл. 7 дней `10080`), раздельные смещения задач vs событий, только 1 ближайшее смещение при создании внутри нескольких, вседневные `#d0`/`#d1` (вкл. `Custom >= 1440`), legacy-ключи `0032→0033` (`pending` выживает, `sent` дедуплицируется, `cancelled` не блокирует), `reminders_enabled = false` как мастер-выключатель, `reminder_min_priority` (перекрытие `Custom`/`remind_at`);
   - `urgent_bypass_quiet_hours` (для `reminder`/`snooze`/одиночного `assignment`, без сводок и `batched = true`; `ReleaseMode::UrgentBypass` для 1 и ≥2 срочных с сохранением срока будущих срочных `snooze`, без выпуска обычных и сводок, с баннером; повышение приоритета до `Urgent` снимает `deferred = false`; мультипольный HTTP `PATCH` в тихих и вне тихих);
   - повторы просроченных задач (`4|12|24` ч, лимит `1..=3` и отмена при снижении `max`, вседневные в UTC+14, анти-шторм без `reschedule`-отката, подавление активным snooze только этого пользователя, сдвиг по `sent_at` после snooze, отсутствие на событиях и `Mute`);

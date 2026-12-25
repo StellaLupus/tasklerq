@@ -3668,6 +3668,54 @@ async fn list_for_digest_view_filters_and_has_no_limit_20() {
     assert!(hits.iter().all(|h| h.item.title != "Вчерашнее событие"));
     assert!(hits.iter().all(|h| h.item.title != "Хлеб"));
 
+    // Сортировка SearchSort::PriorityDesc и текстовый фильтр spec.q.
+    let mut high_alpha = support::new_item(household.tasks_list_id, "Сводка альфа срочно");
+    high_alpha.priority = ItemPriority::Urgent;
+    high_alpha.due_at = Some(now + Duration::hours(50));
+    let high_alpha = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        high_alpha,
+    )
+    .await;
+
+    let mut low_alpha = support::new_item(household.tasks_list_id, "Сводка альфа низкий");
+    low_alpha.priority = ItemPriority::Low;
+    low_alpha.due_at = Some(now + Duration::hours(1));
+    let low_alpha = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        low_alpha,
+    )
+    .await;
+
+    let q_spec = FilterSpec {
+        q: Some("альфа".to_owned()),
+        sort: tasklerq::domain::search::SearchSort::PriorityDesc,
+        ..FilterSpec::default()
+    };
+    let q_hits = items::list_for_digest_view(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &q_spec,
+        Some(household.owner_id),
+    )
+    .await
+    .expect("list_for_digest_view with q and PriorityDesc");
+    let q_ids: Vec<Uuid> = q_hits.iter().map(|h| h.item.id).collect();
+    assert_eq!(
+        q_ids,
+        vec![high_alpha.id, low_alpha.id],
+        "PriorityDesc + q must return only matching tasks ordered by priority"
+    );
+
     // Несовместимые FilterSpec отклоняются.
     let checklist = lists::create(
         &mut conn,
@@ -3865,6 +3913,34 @@ async fn notifications_digest_view_id_roundtrip() {
             .expect("get_digest_view_id after clear"),
         None
     );
+
+    // ON CONFLICT DO UPDATE поверх cancelled-строки обновляет digest_view_id на новый.
+    sqlx::query("UPDATE notification_deliveries SET status = 'cancelled' WHERE id = $1")
+        .bind(delivery_id)
+        .execute(&mut *conn)
+        .await
+        .expect("cancel digest delivery");
+
+    let new_view_id = Uuid::now_v7();
+    let updated_now = now + Duration::seconds(10);
+    let reinserted =
+        notifications::insert_digest(&mut conn, &delivery, Some(new_view_id), updated_now)
+            .await
+            .expect("reinsert digest over cancelled");
+    assert_eq!(reinserted, 1);
+    assert_eq!(
+        notifications::get_digest_view_id(&mut conn, delivery_id)
+            .await
+            .expect("get_digest_view_id after conflict update"),
+        Some(new_view_id)
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status::text FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("status after conflict update");
+    assert_eq!(status, "pending");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
