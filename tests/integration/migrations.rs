@@ -4883,3 +4883,488 @@ async fn shopping_categories_migration_backfills_over_0031_and_supports_rollback
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// 0033: nullable-колонки `items.{reminder_mode, reminder_offsets, remind_at}`,
+/// CHECK-ограничения (`items_reminder_mode_check`, `items_reminder_offsets_chk`,
+/// `items_reminder_mute_remind_at_chk`), частичный индекс `idx_items_remind_at_open`
+/// и `notification_deliveries.digest_view_id` без FK на `saved_views`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flexible_reminders_migration_creates_columns_index_and_enforces_constraints() {
+    let db = support::empty_db().await;
+    migrations::run(&db.pool)
+        .await
+        .expect("migrations should apply on a clean database");
+
+    // Проверяем определения новых колонок в `items` и `notification_deliveries`.
+    let item_cols: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT column_name, data_type, udt_name, is_nullable
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'items'
+           AND column_name IN ('reminder_mode', 'reminder_offsets', 'remind_at')
+         ORDER BY column_name",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("items reminder columns lookup");
+    assert_eq!(
+        item_cols,
+        vec![
+            (
+                "remind_at".to_owned(),
+                "timestamp with time zone".to_owned(),
+                "timestamptz".to_owned(),
+                "YES".to_owned(),
+            ),
+            (
+                "reminder_mode".to_owned(),
+                "text".to_owned(),
+                "text".to_owned(),
+                "YES".to_owned(),
+            ),
+            (
+                "reminder_offsets".to_owned(),
+                "ARRAY".to_owned(),
+                "_int4".to_owned(),
+                "YES".to_owned(),
+            ),
+        ],
+        "0033 must add nullable reminder_mode, reminder_offsets, remind_at to items"
+    );
+
+    let digest_view_col: Option<(String, String)> = sqlx::query_as(
+        "SELECT data_type, is_nullable
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'notification_deliveries'
+           AND column_name = 'digest_view_id'",
+    )
+    .fetch_optional(&db.pool)
+    .await
+    .expect("notification_deliveries.digest_view_id lookup");
+    assert_eq!(
+        digest_view_col,
+        Some(("uuid".to_owned(), "YES".to_owned())),
+        "0033 must add nullable uuid digest_view_id to notification_deliveries"
+    );
+
+    // Проверяем частичный индекс `idx_items_remind_at_open`.
+    let indexdef: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND tablename = 'items'
+           AND indexname = 'idx_items_remind_at_open'",
+    )
+    .fetch_optional(&db.pool)
+    .await
+    .expect("idx_items_remind_at_open lookup");
+    let indexdef = indexdef.expect("0033 must create idx_items_remind_at_open");
+    assert!(
+        indexdef.contains("(remind_at)"),
+        "idx_items_remind_at_open must index remind_at: {indexdef}"
+    );
+    assert!(
+        indexdef.contains("status = 'open'")
+            && indexdef.contains("deleted_at IS NULL")
+            && indexdef.contains("remind_at IS NOT NULL"),
+        "idx_items_remind_at_open must have partial predicate on open, non-deleted, non-null remind_at: {indexdef}"
+    );
+
+    // Проверяем отсутствие FK с `notification_deliveries` на `saved_views`.
+    let fk_count: i64 = sqlx::query_scalar(
+        "SELECT count(*)
+         FROM pg_constraint
+         WHERE contype = 'f'
+           AND conrelid = 'public.notification_deliveries'::regclass
+           AND confrelid = 'public.saved_views'::regclass",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("FK check for notification_deliveries -> saved_views");
+    assert_eq!(
+        fk_count, 0,
+        "notification_deliveries.digest_view_id must intentionally have no FK to saved_views"
+    );
+
+    let household = support::create_household(&db.pool).await;
+    let item = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        support::new_item(household.tasks_list_id, "Проверить ограничения 0033"),
+    )
+    .await;
+    let remind_at = chrono::Utc::now() + chrono::Duration::hours(2);
+
+    // Валидные значения `reminder_mode`: NULL, 'default', 'mute', 'custom' (1 и 3 элемента).
+    for (mode, offsets, at) in [
+        (None, None, None),
+        (None, None, Some(remind_at)),
+        (Some("default"), None, None),
+        (Some("default"), None, Some(remind_at)),
+        (Some("mute"), None, None),
+        (Some("custom"), Some(vec![60_i32]), None),
+        (
+            Some("custom"),
+            Some(vec![1440_i32, 120, 15]),
+            Some(remind_at),
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE items
+             SET reminder_mode = $1, reminder_offsets = $2, remind_at = $3
+             WHERE id = $4",
+        )
+        .bind(mode)
+        .bind(&offsets)
+        .bind(at)
+        .bind(item.id)
+        .execute(&db.pool)
+        .await
+        .unwrap_or_else(|err| {
+            panic!("valid combination ({mode:?}, {offsets:?}, {at:?}) must succeed: {err}")
+        });
+    }
+
+    // Невалидное значение `reminder_mode` отклоняется.
+    let bad_mode = sqlx::query(
+        "UPDATE items
+         SET reminder_mode = 'muted', reminder_offsets = NULL, remind_at = NULL
+         WHERE id = $1",
+    )
+    .bind(item.id)
+    .execute(&db.pool)
+    .await;
+    assert_check_violation(&bad_mode, "items_reminder_mode_check");
+
+    // `items_reminder_offsets_chk`: запрещает offsets при NULL/'default'/'mute',
+    // и запрещает NULL / пустой / >3 элементов при 'custom'.
+    for (mode, offsets) in [
+        (None, Some(vec![60_i32])),
+        (Some("default"), Some(vec![60_i32])),
+        (Some("mute"), Some(vec![60_i32])),
+        (Some("custom"), None),
+        (Some("custom"), Some(vec![])),
+        (Some("custom"), Some(vec![1440_i32, 120, 60, 15])),
+    ] {
+        let res = sqlx::query(
+            "UPDATE items
+             SET reminder_mode = $1, reminder_offsets = $2, remind_at = NULL
+             WHERE id = $3",
+        )
+        .bind(mode)
+        .bind(&offsets)
+        .bind(item.id)
+        .execute(&db.pool)
+        .await;
+        assert_check_violation(&res, "items_reminder_offsets_chk");
+    }
+
+    // `items_reminder_mute_remind_at_chk`: запрещает 'mute' с не-NULL `remind_at`.
+    let mute_with_remind_at = sqlx::query(
+        "UPDATE items
+         SET reminder_mode = 'mute', reminder_offsets = NULL, remind_at = $1
+         WHERE id = $2",
+    )
+    .bind(remind_at)
+    .bind(item.id)
+    .execute(&db.pool)
+    .await;
+    assert_check_violation(&mute_with_remind_at, "items_reminder_mute_remind_at_chk");
+
+    // `notification_deliveries.digest_view_id`: принимает UUID и не блокирует удаление `saved_views`.
+    let saved_view_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO saved_views (id, household_id, scope, owner_user_id, name, filter_json)
+         VALUES ($1, $2, 'household', NULL, 'Утренний вид', '{}'::jsonb)",
+    )
+    .bind(saved_view_id)
+    .bind(household.household_id)
+    .execute(&db.pool)
+    .await
+    .expect("insert saved_view");
+
+    let delivery_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, digest_view_id, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, NULL, 'digest:2026-12-25', 'digest',
+                 'sent', now(), $4, now(), now())",
+    )
+    .bind(delivery_id)
+    .bind(household.household_id)
+    .bind(household.owner_id)
+    .bind(saved_view_id)
+    .execute(&db.pool)
+    .await
+    .expect("insert digest delivery with digest_view_id");
+
+    // Удаление сохранённого вида не блокируется и не затирает `digest_view_id`.
+    sqlx::query("DELETE FROM saved_views WHERE id = $1")
+        .bind(saved_view_id)
+        .execute(&db.pool)
+        .await
+        .expect("deleting saved_view must not be blocked by notification_deliveries");
+
+    let stored_view_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT digest_view_id FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("fetch digest_view_id after saved_view deletion");
+    assert_eq!(
+        stored_view_id,
+        Some(saved_view_id),
+        "digest_view_id must be preserved after saved_view deletion"
+    );
+}
+
+/// 0033 применяется поверх схемы `0001..0032` с существующими `items` и
+/// `notification_deliveries`, сохраняет `NULL` у старых строк и допускает
+/// имитацию отката на `0001..0032` с `set_ignore_missing(true)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flexible_reminders_migration_applies_over_0032_and_supports_rollback() {
+    let db = support::empty_db().await;
+    let dir = std::env::temp_dir().join(format!(
+        "tasklerq-migrations-0032-flexible-reminders-{}",
+        Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("temporary migration directory");
+    copy_migrations_through(32, &dir);
+
+    let before = Migrator::new(dir.as_path())
+        .await
+        .expect("a migrator through 0032 should resolve");
+    before
+        .run(&db.pool)
+        .await
+        .context("migrations through 0032 should apply")
+        .expect("migrations through 0032");
+
+    let household = support::create_household(&db.pool).await;
+
+    // Вставляем `items` и `notification_deliveries` прямым SQL в схеме 0001..0032.
+    let task_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source,
+             created_by_user_id, position, version
+         )
+         VALUES ($1, $2, $3, 'Оплатить счета', 'open', 'normal', 'telegram', $4, 0, 1)",
+    )
+    .bind(task_id)
+    .bind(household.household_id)
+    .bind(household.tasks_list_id)
+    .bind(household.owner_id)
+    .execute(&db.pool)
+    .await
+    .expect("task item on 0001..0032");
+
+    let delivery_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, NULL, 'digest:2026-12-24', 'digest',
+                 'sent', now(), now(), now())",
+    )
+    .bind(delivery_id)
+    .bind(household.household_id)
+    .bind(household.owner_id)
+    .execute(&db.pool)
+    .await
+    .expect("digest delivery on 0001..0032");
+
+    // Проверяем, что 0033 не вызывает `uuidv7()` (совместимость с PG 15+).
+    let migration_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("migrations/0033_flexible_reminders.sql");
+    let migration_sql =
+        std::fs::read_to_string(&migration_path).expect("0033_flexible_reminders.sql must exist");
+    let executable_sql: String = migration_sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !executable_sql.to_ascii_lowercase().contains("uuidv7("),
+        "0033 must not call uuidv7() to stay compatible with PostgreSQL 15+"
+    );
+
+    MIGRATOR
+        .run(&db.pool)
+        .await
+        .expect("0033 must apply over existing 0001..0032 schema and data");
+
+    let applied_33: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 33 AND success)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("0033 migration record lookup");
+    assert!(applied_33, "0033 must be recorded in _sqlx_migrations");
+
+    // У существующих строк новые колонки должны быть NULL.
+    let existing_item_fields: (
+        Option<String>,
+        Option<Vec<i32>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) = sqlx::query_as(
+        "SELECT reminder_mode, reminder_offsets, remind_at FROM items WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("existing item reminder columns after 0033");
+    assert_eq!(existing_item_fields, (None, None, None));
+
+    let existing_digest_view: Option<Uuid> =
+        sqlx::query_scalar("SELECT digest_view_id FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("existing delivery digest_view_id after 0033");
+    assert_eq!(existing_digest_view, None);
+
+    // Записываем новые поля после апгрейда на 0033.
+    let expected_remind_at = chrono::DateTime::parse_from_rfc3339("2026-12-26T09:30:00Z")
+        .expect("valid rfc3339")
+        .with_timezone(&chrono::Utc);
+    let expected_offsets = vec![1440_i32, 60];
+    sqlx::query(
+        "UPDATE items
+         SET reminder_mode = 'custom', reminder_offsets = $1, remind_at = $2
+         WHERE id = $3",
+    )
+    .bind(&expected_offsets)
+    .bind(expected_remind_at)
+    .bind(task_id)
+    .execute(&db.pool)
+    .await
+    .expect("update item with 0033 reminder fields");
+
+    let expected_view_id = Uuid::now_v7();
+    sqlx::query("UPDATE notification_deliveries SET digest_view_id = $1 WHERE id = $2")
+        .bind(expected_view_id)
+        .bind(delivery_id)
+        .execute(&db.pool)
+        .await
+        .expect("update notification_deliveries with digest_view_id");
+
+    // Имитация отката на схемы 0001..0032 с `set_ignore_missing(true)`.
+    let mut rollback = Migrator::new(dir.as_path())
+        .await
+        .expect("migrator through 0032 should resolve");
+    rollback.set_ignore_missing(true);
+    rollback
+        .run(&db.pool)
+        .await
+        .expect("0001..0032 migrator must succeed when 0033 is already applied");
+
+    // Старые операции (вставка без новых колонок, списки, элементы, поиск) работают без ошибок.
+    let legacy_item_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO items (
+             id, household_id, list_id, title, status, priority, source,
+             created_by_user_id, position, version
+         )
+         VALUES ($1, $2, $3, 'Старая вставка после отката', 'open', 'normal', 'telegram', $4, 1, 1)",
+    )
+    .bind(legacy_item_id)
+    .bind(household.household_id)
+    .bind(household.tasks_list_id)
+    .bind(household.owner_id)
+    .execute(&db.pool)
+    .await
+    .expect("legacy items INSERT without 0033 columns must succeed");
+
+    let legacy_delivery_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind,
+             status, scheduled_at, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, NULL, 'digest:2026-12-25', 'digest',
+                 'pending', now(), now(), now())",
+    )
+    .bind(legacy_delivery_id)
+    .bind(household.household_id)
+    .bind(household.owner_id)
+    .execute(&db.pool)
+    .await
+    .expect("legacy notification_deliveries INSERT without digest_view_id must succeed");
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let visible_lists = lists::list(&mut conn, household.household_id)
+        .await
+        .expect("lists::list must succeed after rollback");
+    assert_eq!(visible_lists.len(), 3);
+
+    let task_items =
+        items::list_by_list(&mut conn, household.household_id, household.tasks_list_id)
+            .await
+            .expect("items::list_by_list must succeed after rollback");
+    let task_ids: Vec<Uuid> = task_items.iter().map(|i| i.id).collect();
+    assert!(
+        task_ids.contains(&task_id) && task_ids.contains(&legacy_item_id),
+        "both pre- and post-rollback items must be readable: {task_ids:?}"
+    );
+
+    let filters = SearchFilters {
+        spec: FilterSpec {
+            q: Some("счета".into()),
+            ..FilterSpec::default()
+        },
+        ..SearchFilters::default()
+    };
+    let (hits, _) = items::search(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        chrono::Utc::now(),
+        &filters,
+    )
+    .await
+    .expect("items::search must succeed after rollback");
+    assert_eq!(
+        hits.iter().map(|hit| hit.item.id).collect::<Vec<_>>(),
+        vec![task_id],
+        "search must keep returning existing items after rollback"
+    );
+
+    // Записанные после 0033 значения сохранены.
+    let preserved_item: (
+        Option<String>,
+        Option<Vec<i32>>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) = sqlx::query_as(
+        "SELECT reminder_mode, reminder_offsets, remind_at FROM items WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("preserved item 0033 columns after rollback");
+    assert_eq!(
+        preserved_item,
+        (
+            Some("custom".to_owned()),
+            Some(expected_offsets),
+            Some(expected_remind_at),
+        )
+    );
+
+    let preserved_view_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT digest_view_id FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("preserved digest_view_id after rollback");
+    assert_eq!(preserved_view_id, Some(expected_view_id));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
