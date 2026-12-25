@@ -78,6 +78,18 @@ pub(super) fn release_banner(
     format!("{reason} Накопилось {count} {noun} — ниже")
 }
 
+/// Решение замыкания в [`apply_profile_update_with`] после чтения свежей строки
+/// пользователя под `delivery::recipient_lock`.
+pub(super) enum ProfileUpdatePlan {
+    /// Применить правку профиля через `users::update_profile`.
+    Apply(Box<ProfileUpdate>),
+    /// Ничего не менять в БД, но показать экран (опционально с toast/banner).
+    Noop {
+        toast: Option<&'static str>,
+        banner: Option<&'static str>,
+    },
+}
+
 /// Применить правку профиля/настроек с соблюдением строгого порядка
 /// блокировок `delivery::recipient_lock` → `users FOR UPDATE` и двухфазного
 /// `jobs::release` вокруг `ctx.present(screen)`.
@@ -92,17 +104,65 @@ pub(super) async fn apply_profile_update(
     toast: Option<&str>,
     clear_form: bool,
 ) -> Result<Result<(), DomainError>, Fail> {
+    apply_profile_update_with(
+        ctx,
+        |_| ProfileUpdatePlan::Apply(Box::new(update)),
+        screen,
+        trigger,
+        toast,
+        clear_form,
+    )
+    .await
+}
+
+/// Вариант [`apply_profile_update`] для read-modify-write: читает актуальную
+/// строку пользователя (`users::get`) **после** захвата `delivery::recipient_lock`
+/// и передаёт её в `build` для формирования правки (или no-op).
+pub(super) async fn apply_profile_update_with<F>(
+    ctx: &mut Ctx<'_>,
+    build: F,
+    screen: Screen,
+    trigger: Option<ReleaseTrigger>,
+    toast: Option<&str>,
+    clear_form: bool,
+) -> Result<Result<(), DomainError>, Fail>
+where
+    F: FnOnce(&User) -> ProfileUpdatePlan,
+{
     let household = ctx.household()?.clone();
     let actor = ctx.actor()?;
-    let user = ctx.user()?;
-    let user_id = user.id;
+    let user_id = ctx.user()?.id;
+
+    delivery::recipient_lock(&mut *ctx.conn, user_id).await?;
+
+    let fresh = users::get(&mut *ctx.conn, household.id, user_id).await?;
     let before = SettingsSnapshot::from_user(
-        &user.settings,
-        user.timezone.as_deref(),
+        &fresh.settings,
+        fresh.timezone.as_deref(),
         Some(&household.timezone),
     );
 
-    delivery::recipient_lock(&mut *ctx.conn, user_id).await?;
+    let update = match build(&fresh) {
+        ProfileUpdatePlan::Apply(update) => *update,
+        ProfileUpdatePlan::Noop {
+            toast: noop_toast,
+            banner,
+        } => {
+            ctx.tz = display_timezone(Some(&fresh), ctx.household.as_ref());
+            ctx.user = Some(fresh);
+            if clear_form {
+                crate::telegram::views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+            }
+            if let Some(text) = noop_toast {
+                ctx.toast(text);
+            }
+            if let Some(text) = banner {
+                ctx.banner(text);
+            }
+            Box::pin(ctx.present(screen)).await?;
+            return Ok(Ok(()));
+        }
+    };
 
     let updated =
         match users::update_profile(&mut *ctx.conn, household.id, &actor, update, ctx.now).await {
@@ -442,10 +502,7 @@ fn reminder_settings(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
             "Порог приоритета: {}",
             min_priority_label(settings.reminder_min_priority)
         ))
-        .text(format!(
-            "Задачи без времени: без времени — в {}",
-            settings.all_day_time
-        ))
+        .text(format!("Задачи без времени: в {}", settings.all_day_time))
         .text(format!(
             "Накануне: {}",
             if settings.all_day_eve_enabled {
@@ -576,6 +633,25 @@ fn reminder_offsets(ctx: &Ctx<'_>, target: ReminderOffsetTarget) -> Result<Ui, F
                     };
                     button(
                         format!("{mark}{}", ru::lead_time_label(minutes)),
+                        Action::ToggleReminderOffset { target, minutes },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    let custom: Vec<u16> = selected
+        .iter()
+        .copied()
+        .filter(|m| !OFFSET_PRESETS.contains(m))
+        .collect();
+    if !custom.is_empty() {
+        ui = ui.row(
+            custom
+                .into_iter()
+                .map(|minutes| {
+                    button(
+                        format!("✓ {}", ru::lead_time_label(minutes)),
                         Action::ToggleReminderOffset { target, minutes },
                     )
                 })
@@ -1401,50 +1477,72 @@ pub async fn toggle_reminder_offset(
     target: ReminderOffsetTarget,
     minutes: u16,
 ) -> Result<(), Fail> {
-    let current = NotificationSettings::from_settings(&ctx.user()?.settings);
     let screen = Screen::ReminderOffsets { target };
-    let update = match target {
-        ReminderOffsetTarget::Tasks => {
-            let mut list = current.effective_task_offsets();
-            if let Some(pos) = list.iter().position(|&value| value == minutes) {
-                if list.len() <= 1 {
-                    ctx.toast("Должно остаться хотя бы одно смещение");
-                    ctx.banner("Должно остаться хотя бы одно смещение.");
-                    return ctx.present(screen).await;
+    let res = apply_profile_update_with(
+        ctx,
+        |fresh| {
+            let current = NotificationSettings::from_settings(&fresh.settings);
+            let update = match target {
+                ReminderOffsetTarget::Tasks => {
+                    let mut list = current.effective_task_offsets();
+                    if let Some(pos) = list.iter().position(|&value| value == minutes) {
+                        if list.len() <= 1 {
+                            return ProfileUpdatePlan::Noop {
+                                toast: Some("Должно остаться хотя бы одно смещение"),
+                                banner: Some("Должно остаться хотя бы одно смещение."),
+                            };
+                        }
+                        list.remove(pos);
+                    } else {
+                        if list.len() >= MAX_REMINDER_OFFSETS {
+                            return ProfileUpdatePlan::Noop {
+                                toast: None,
+                                banner: Some("Сначала уберите одно из трёх смещений."),
+                            };
+                        }
+                        list.push(minutes);
+                    }
+                    NotificationSettingsUpdate {
+                        task_reminder_offsets: Some(list),
+                        ..Default::default()
+                    }
                 }
-                list.remove(pos);
-            } else {
-                if list.len() >= MAX_REMINDER_OFFSETS {
-                    ctx.banner("Сначала уберите одно из трёх смещений.");
-                    return ctx.present(screen).await;
+                ReminderOffsetTarget::Events => {
+                    let mut list = current.event_reminder_offsets.clone();
+                    if list.is_empty() {
+                        list.push(minutes);
+                    } else if let Some(pos) = list.iter().position(|&value| value == minutes) {
+                        list.remove(pos);
+                    } else {
+                        if list.len() >= MAX_REMINDER_OFFSETS {
+                            return ProfileUpdatePlan::Noop {
+                                toast: None,
+                                banner: Some("Сначала уберите одно из трёх смещений."),
+                            };
+                        }
+                        list.push(minutes);
+                    }
+                    NotificationSettingsUpdate {
+                        event_reminder_offsets: Some(list),
+                        ..Default::default()
+                    }
                 }
-                list.push(minutes);
-            }
-            NotificationSettingsUpdate {
-                task_reminder_offsets: Some(list),
-                ..Default::default()
-            }
-        }
-        ReminderOffsetTarget::Events => {
-            let mut list = current.event_reminder_offsets.clone();
-            if list.is_empty() {
-                list.push(minutes);
-            } else if let Some(pos) = list.iter().position(|&value| value == minutes) {
-                list.remove(pos);
-            } else {
-                if list.len() >= MAX_REMINDER_OFFSETS {
-                    ctx.banner("Сначала уберите одно из трёх смещений.");
-                    return ctx.present(screen).await;
-                }
-                list.push(minutes);
-            }
-            NotificationSettingsUpdate {
-                event_reminder_offsets: Some(list),
-                ..Default::default()
-            }
-        }
-    };
-    update_notifications(ctx, update, screen, None).await
+            };
+            ProfileUpdatePlan::Apply(Box::new(ProfileUpdate {
+                notifications: Some(update),
+                ..ProfileUpdate::default()
+            }))
+        },
+        screen,
+        None,
+        None,
+        false,
+    )
+    .await?;
+    if let Err(error) = res {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// Сбросить смещения событий к наследованию от задач (`[]`).

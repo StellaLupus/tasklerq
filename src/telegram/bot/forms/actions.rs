@@ -20,7 +20,7 @@ use crate::telegram::bot::model::{
     Form, FormAct, ItemDraft, ReminderOffsetTarget, Screen, ShoppingTextTarget, Step, TimeField,
 };
 use crate::telegram::bot::onboarding;
-use crate::telegram::bot::settings::{self, ReleaseTrigger};
+use crate::telegram::bot::settings::{self, ProfileUpdatePlan, ReleaseTrigger};
 use crate::telegram::bot::shopping_manage;
 use crate::telegram::bot::{Ctx, Fail};
 
@@ -178,50 +178,57 @@ async fn set_lead(ctx: &mut Ctx<'_>, target: ReminderOffsetTarget, text: &str) -
         return ctx.present(Screen::Form).await;
     }
 
-    let current = NotificationSettings::from_settings(&ctx.user()?.settings);
     let screen = Screen::ReminderOffsets { target };
-    let update = match target {
-        ReminderOffsetTarget::Tasks => {
-            let mut list = current.effective_task_offsets();
-            if list.contains(&minutes) {
-                clear(ctx).await?;
-                return ctx.present(screen).await;
-            }
-            if list.len() >= MAX_REMINDER_OFFSETS {
-                clear(ctx).await?;
-                ctx.banner("Сначала уберите одно из трёх смещений.");
-                return ctx.present(screen).await;
-            }
-            list.push(minutes);
-            NotificationSettingsUpdate {
-                task_reminder_offsets: Some(list),
-                ..NotificationSettingsUpdate::default()
-            }
-        }
-        ReminderOffsetTarget::Events => {
-            let mut list = current.event_reminder_offsets.clone();
-            if list.contains(&minutes) {
-                clear(ctx).await?;
-                return ctx.present(screen).await;
-            }
-            if list.len() >= MAX_REMINDER_OFFSETS {
-                clear(ctx).await?;
-                ctx.banner("Сначала уберите одно из трёх смещений.");
-                return ctx.present(screen).await;
-            }
-            list.push(minutes);
-            NotificationSettingsUpdate {
-                event_reminder_offsets: Some(list),
-                ..NotificationSettingsUpdate::default()
-            }
-        }
-    };
-
-    let result = settings::apply_profile_update(
+    let result = settings::apply_profile_update_with(
         ctx,
-        ProfileUpdate {
-            notifications: Some(update),
-            ..ProfileUpdate::default()
+        |fresh| {
+            let current = NotificationSettings::from_settings(&fresh.settings);
+            let update = match target {
+                ReminderOffsetTarget::Tasks => {
+                    let mut list = current.effective_task_offsets();
+                    if list.contains(&minutes) {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: None,
+                        };
+                    }
+                    if list.len() >= MAX_REMINDER_OFFSETS {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: Some("Сначала уберите одно из трёх смещений."),
+                        };
+                    }
+                    list.push(minutes);
+                    NotificationSettingsUpdate {
+                        task_reminder_offsets: Some(list),
+                        ..NotificationSettingsUpdate::default()
+                    }
+                }
+                ReminderOffsetTarget::Events => {
+                    let mut list = current.event_reminder_offsets.clone();
+                    if list.contains(&minutes) {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: None,
+                        };
+                    }
+                    if list.len() >= MAX_REMINDER_OFFSETS {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: Some("Сначала уберите одно из трёх смещений."),
+                        };
+                    }
+                    list.push(minutes);
+                    NotificationSettingsUpdate {
+                        event_reminder_offsets: Some(list),
+                        ..NotificationSettingsUpdate::default()
+                    }
+                }
+            };
+            ProfileUpdatePlan::Apply(Box::new(ProfileUpdate {
+                notifications: Some(update),
+                ..ProfileUpdate::default()
+            }))
         },
         screen,
         None,

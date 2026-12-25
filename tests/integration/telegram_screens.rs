@@ -8241,3 +8241,88 @@ async fn digest_more_clears_open_conversation_form() {
     );
     bot.assert_screen_contains("Рабочие");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_reminder_offsets_can_be_toggled_off_and_all_day_line_has_no_duplicate() {
+    let db = db().await;
+    let mut bot = onboarded_named(&db.pool, "Alice").await;
+
+    bot.press("Настройки").await;
+    bot.press("Уведомления").await;
+    bot.press("Настроить напоминания").await;
+    bot.assert_screen_contains("Задачи без времени: в 09:00");
+    assert!(!bot.screen().contains("без времени: без времени"));
+    bot.assert_has_button("без времени — в 09:00");
+
+    // Добавляем 3 не-пресетных смещения для задач: 45, 90, 120.
+    bot.press("Смещения задач").await;
+    bot.press("Своё").await;
+    bot.text("45").await;
+    bot.press("15 мин").await;
+    bot.press("Своё").await;
+    bot.text("90").await;
+    bot.press("Своё").await;
+    bot.text("120").await;
+
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 90, 45]
+    );
+    bot.assert_has_button("✓ 2 ч");
+    bot.assert_has_button("✓ 1 ч 30 мин");
+    bot.assert_has_button("✓ 45 мин");
+
+    // Снимаем одно не-пресетное смещение — экран разблокирован, можно добавить пресет или новое «Своё…».
+    bot.press("✓ 1 ч 30 мин").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 45]
+    );
+    assert!(bot.find_button("✓ 1 ч 30 мин").is_none());
+    bot.assert_has_button("✓ 2 ч");
+    bot.assert_has_button("✓ 45 мин");
+
+    bot.press("30 мин").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 45, 30]
+    );
+    bot.press("30 мин").await;
+    bot.press("Своё").await;
+    bot.text("25").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 45, 25]
+    );
+    bot.assert_has_button("✓ 25 мин");
+
+    // То же для не-пресетного смещения событий.
+    bot.press("Назад").await;
+    bot.press("Смещения событий").await;
+    bot.press("Своё").await;
+    bot.text("45").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .event_reminder_offsets,
+        vec![45]
+    );
+    bot.assert_has_button("✓ 45 мин");
+
+    bot.press("✓ 45 мин").await;
+    assert!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .event_reminder_offsets
+            .is_empty()
+    );
+    assert!(bot.find_button("✓ 45 мин").is_none());
+}
