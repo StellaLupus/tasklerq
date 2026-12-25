@@ -2588,7 +2588,13 @@ async fn notification_actions_are_idempotent() {
 
     // Напоминание ставится в outbox так же, как это сделает планировщик.
     let tz: chrono_tz::Tz = "Europe/Moscow".parse().expect("tz");
-    let ui = notify::reminder_ui(&item, &list, tz, bot.now, Some(15));
+    let ui = notify::reminder_ui(
+        &item,
+        &list,
+        tz,
+        bot.now,
+        notify::ReminderHeading::InMinutes(15),
+    );
     {
         let mut conn = db.pool.acquire().await.expect("conn");
         let html = notify::render_notice(&mut conn, bot.chat, household.household_id, &ui, bot.now)
@@ -2611,7 +2617,7 @@ async fn notification_actions_are_idempotent() {
         .expect("enqueue");
     }
     bot.deliver().await;
-    bot.assert_latest_contains("⏰ Через 15 минут");
+    bot.assert_latest_contains("⏰ Через 15 мин");
     bot.assert_latest_contains("Оплатить интернет");
     let (notice_id, notice_html) = bot.latest();
     let button_of = |label: &str| {
@@ -3858,7 +3864,13 @@ async fn action_labels_do_not_say_gotovo() {
     .await
     .expect("list");
     let tz: chrono_tz::Tz = "Europe/Moscow".parse().expect("tz");
-    let reminder = notify::reminder_ui(&task, &list, tz, bot.now, Some(15));
+    let reminder = notify::reminder_ui(
+        &task,
+        &list,
+        tz,
+        bot.now,
+        notify::ReminderHeading::InMinutes(15),
+    );
     let entries = [BatchEntry {
         item_id: task.id,
         kind: NotificationKind::Reminder,

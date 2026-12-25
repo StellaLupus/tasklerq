@@ -227,16 +227,22 @@ async fn matching_completion(
 }
 
 /// Совпадение вхождения по разобранным значениям, а не строкам: срок с долями
-/// секунды должен совпасть точно.
+/// секунды должен совпасть точно. Для разового `at:` возвращается `true`
+/// (выборка `completions::since_for_item` уже отфильтрована `>= outbox_created_at`,
+/// а задача может быть без срока); для остальных ключей сравнивается префикс до `#`.
 fn occurrence_matches(
     key: &str,
     due_at: Option<DateTime<Utc>>,
     due_date: Option<NaiveDate>,
 ) -> bool {
-    if let Some(date) = key.strip_prefix("date:") {
+    if key.starts_with("at:") {
+        return true;
+    }
+    let base = key.split_once('#').map_or(key, |(base, _)| base);
+    if let Some(date) = base.strip_prefix("date:") {
         return due_at.is_none() && NaiveDate::parse_from_str(date, "%Y-%m-%d").ok() == due_date;
     }
-    let Ok(at) = DateTime::parse_from_rfc3339(key) else {
+    let Ok(at) = DateTime::parse_from_rfc3339(base) else {
         return false;
     };
     due_date.is_none() && due_at == Some(at.with_timezone(&Utc))
@@ -526,7 +532,13 @@ async fn maybe_return(
     outbox::cancel_scheduled_deletes(conn, chat_id, message_id, now).await?;
     let ui = match notice.kind {
         NotificationKind::Assignment => notify::assignment_ui(&item, &list, notice.timezone(), now),
-        _ => notify::reminder_ui(&item, &list, notice.timezone(), now, None),
+        _ => notify::reminder_ui(
+            &item,
+            &list,
+            notice.timezone(),
+            now,
+            super::scheduler::reminder_heading(notice, now),
+        ),
     };
     let html = notify::render_notice(conn, telegram_user_id, notice.household_id, &ui, now).await?;
     outbox::enqueue(
@@ -606,5 +618,72 @@ async fn member_option(
         Err(DomainError::NotFound) => Ok(None),
         Err(DomainError::Database(error)) => Err(error),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::keys;
+    use chrono::TimeZone;
+
+    #[test]
+    fn occurrence_matches_handles_structured_legacy_and_remind_at_keys() {
+        let due_at = Utc
+            .with_ymd_and_hms(2026, 11, 9, 12, 30, 0)
+            .single()
+            .expect("due");
+        let due_date = NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+
+        assert!(occurrence_matches(
+            &keys::remind_at_occurrence_key(due_at),
+            None,
+            None
+        ));
+        assert!(occurrence_matches(
+            &keys::remind_at_occurrence_key(due_at),
+            None,
+            Some(due_date)
+        ));
+        assert!(occurrence_matches(
+            &keys::timed_offset_occurrence_key(due_at, 60),
+            Some(due_at),
+            None
+        ));
+        assert!(occurrence_matches(
+            &keys::overdue_timed_occurrence_key(due_at, 2),
+            Some(due_at),
+            None
+        ));
+        assert!(occurrence_matches(
+            &keys::occurrence_key(due_at),
+            Some(due_at),
+            None
+        ));
+        assert!(occurrence_matches(
+            &keys::all_day_in_day_occurrence_key(due_date),
+            None,
+            Some(due_date)
+        ));
+        assert!(occurrence_matches(
+            &keys::all_day_eve_occurrence_key(due_date),
+            None,
+            Some(due_date)
+        ));
+        assert!(occurrence_matches(
+            &keys::overdue_all_day_occurrence_key(due_date, 1),
+            None,
+            Some(due_date)
+        ));
+        assert!(occurrence_matches(
+            &keys::all_day_occurrence_key(due_date),
+            None,
+            Some(due_date)
+        ));
+        assert!(!occurrence_matches(
+            &keys::timed_offset_occurrence_key(due_at, 15),
+            None,
+            Some(due_date)
+        ));
     }
 }

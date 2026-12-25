@@ -396,7 +396,7 @@ async fn scheduler_reminder_has_five_action_buttons() {
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
 
     let (_, html) = bot.latest();
-    assert!(html.contains("⏰ Через 15 минут"), "{html}");
+    assert!(html.contains("⏰ Через 15 мин"), "{html}");
     assert!(html.contains("Оплатить интернет"), "{html}");
     let labels: Vec<String> = buttons(&html).into_iter().map(|(label, _)| label).collect();
     assert_eq!(labels.len(), 5, "{labels:?}");
@@ -576,8 +576,8 @@ async fn deferred_reminder_shows_the_actual_time_left() {
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 8, 0)).await;
 
     let (_, html) = bot.latest();
-    assert!(html.contains("⏰ Через 10 минут"), "{html}");
-    assert!(!html.contains("Через 60 минут"), "{html}");
+    assert!(html.contains("⏰ Через 10 мин"), "{html}");
+    assert!(!html.contains("Через 1 ч"), "{html}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -883,8 +883,12 @@ async fn snooze_records_the_current_occurrence_as_origin() {
 
     let reminder_key = reminder_occurrence_key(&db.pool, timed.id).await;
     assert_eq!(
+        reminder_key,
+        tasklerq::jobs::scheduler::timed_offset_occurrence_key(due, 15)
+    );
+    assert_eq!(
         snooze_rows(&db.pool, timed.id).await[0].3.as_deref(),
-        Some(reminder_key.as_str()),
+        Some(tasklerq::jobs::scheduler::occurrence_key(due).as_str()),
         "a timed snooze must be bound to the reminder occurrence"
     );
 
@@ -898,10 +902,13 @@ async fn snooze_records_the_current_occurrence_as_origin() {
     bot.press_data(&snooze, message_id).await;
 
     let reminder_key = reminder_occurrence_key(&db.pool, all_day.id).await;
-    assert_eq!(reminder_key, format!("date:{day}"));
+    assert_eq!(
+        reminder_key,
+        tasklerq::jobs::scheduler::all_day_in_day_occurrence_key(day)
+    );
     assert_eq!(
         snooze_rows(&db.pool, all_day.id).await[0].3.as_deref(),
-        Some(reminder_key.as_str()),
+        Some(tasklerq::jobs::scheduler::all_day_occurrence_key(day).as_str()),
         "an all-day snooze must be bound to the reminder occurrence"
     );
 }
@@ -919,7 +926,7 @@ async fn changed_due_cancels_the_snooze_and_the_new_reminder_fires() {
 
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 9, 0)).await;
     let (message_id, html) = bot.latest();
-    assert!(html.contains("⏰ Пора"), "{html}");
+    assert!(html.contains("⏰ Сегодня"), "{html}");
     let snooze = button_of(&html, "на час");
     bot.press_data(&snooze, message_id).await;
     let snooze_at = snooze_rows(&db.pool, item.id).await[0].1;
@@ -947,7 +954,7 @@ async fn changed_due_cancels_the_snooze_and_the_new_reminder_fires() {
     tick_and_deliver(&mut bot, &db.pool, new_due - Duration::minutes(15)).await;
     assert_eq!(message_count(&bot, "Оплатить интернет"), 1);
     assert!(
-        bot.latest().1.contains("⏰ Через 15 минут"),
+        bot.latest().1.contains("⏰ Через 15 мин"),
         "{}",
         bot.latest().1
     );
@@ -1399,8 +1406,12 @@ async fn a_snooze_token_without_a_version_still_snoozes() {
 
     let reminder_key = reminder_occurrence_key(&db.pool, item.id).await;
     assert_eq!(
+        reminder_key,
+        tasklerq::jobs::scheduler::timed_offset_occurrence_key(due, 15)
+    );
+    assert_eq!(
         snooze_rows(&db.pool, item.id).await[0].3.as_deref(),
-        Some(reminder_key.as_str())
+        Some(tasklerq::jobs::scheduler::occurrence_key(due).as_str())
     );
 }
 
@@ -1418,7 +1429,7 @@ async fn event_reminder_shows_start_end_and_event_actions() {
     tick_and_deliver(&mut bot, &db.pool, start - Duration::minutes(15)).await;
 
     let (_, html) = bot.latest();
-    assert!(html.contains("⏰ Через 15 минут"), "{html}");
+    assert!(html.contains("⏰ Через 15 мин"), "{html}");
     assert!(html.contains("Маникюр"), "{html}");
     let local_start = start.with_timezone(&moscow).format("%H:%M").to_string();
     let local_end = end.with_timezone(&moscow).format("%H:%M").to_string();
@@ -1759,7 +1770,7 @@ async fn moving_an_event_from_the_reminder_keeps_the_duration_and_replans_the_re
     tick_and_deliver(&mut bot, &db.pool, new_start - Duration::minutes(15)).await;
     let (_, reminder) = bot.latest();
     assert!(
-        reminder.contains("Маникюр") && reminder.contains("⏰ Через 15 минут"),
+        reminder.contains("Маникюр") && reminder.contains("⏰ Через 15 мин"),
         "a reminder for the new start must arrive at lead time: {reminder}"
     );
     let rows = reminder_rows(&db.pool, event.id).await;
@@ -1767,7 +1778,7 @@ async fn moving_an_event_from_the_reminder_keeps_the_duration_and_replans_the_re
     assert_eq!(rows[1].0, "sent", "{rows:?}");
     assert_eq!(
         rows[1].1,
-        tasklerq::jobs::scheduler::occurrence_key(new_start)
+        tasklerq::jobs::scheduler::timed_offset_occurrence_key(new_start, 15)
     );
 }
 

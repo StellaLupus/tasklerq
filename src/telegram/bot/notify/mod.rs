@@ -74,18 +74,49 @@ fn event_moment(
     ru::due_label(at, date, tz, now).map_or_else(|| "—".to_owned(), |label| ru::capitalize(&label))
 }
 
+/// Заголовок напоминания.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReminderHeading {
+    /// «⏰ Пора» (snooze и timed с `due_at <= now`).
+    Now,
+    /// «⏰ Через <lead_time_label>» (timed с `due_at > now`).
+    InMinutes(u16),
+    /// «⏰ Сегодня» (`#d0` и legacy `date:`).
+    Today,
+    /// «⏰ Завтра» (`#d1`).
+    Tomorrow,
+    /// «⏰ Напоминание» (`at:`).
+    RemindAt,
+    /// «⏰ Просрочено» (`#overdue:`).
+    Overdue,
+}
+
+impl ReminderHeading {
+    /// Текст заголовка напоминания.
+    pub fn text(self) -> String {
+        match self {
+            Self::Now => "⏰ Пора".to_owned(),
+            Self::InMinutes(minutes) if minutes > 0 => {
+                format!("⏰ Через {}", ru::lead_time_label(minutes))
+            }
+            Self::InMinutes(_) => "⏰ Пора".to_owned(),
+            Self::Today => "⏰ Сегодня".to_owned(),
+            Self::Tomorrow => "⏰ Завтра".to_owned(),
+            Self::RemindAt => "⏰ Напоминание".to_owned(),
+            Self::Overdue => "⏰ Просрочено".to_owned(),
+        }
+    }
+}
+
 /// Напоминание о сроке.
 pub fn reminder_ui(
     item: &Item,
     list: &List,
     tz: Tz,
     now: DateTime<Utc>,
-    lead_minutes: Option<i64>,
+    heading: ReminderHeading,
 ) -> Ui {
-    let heading = match lead_minutes {
-        Some(minutes) if minutes > 0 => format!("⏰ Через {}", ru::minutes(minutes)),
-        _ => "⏰ Пора".to_owned(),
-    };
+    let heading = heading.text();
     if list.kind == ListKind::Events {
         // Событие не выполняется и не откладывается: у напоминания свои
         // действия — убрать, перенести начало или открыть карточку.
@@ -779,7 +810,7 @@ async fn show_done(
 async fn show_current(ctx: &mut Ctx<'_>, message_id: i64, item_id: Uuid) -> Result<(), Fail> {
     match load(ctx, item_id).await? {
         Some((item, list)) if item.status == ItemStatus::Open => {
-            let ui = reminder_ui(&item, &list, ctx.tz, ctx.now, None);
+            let ui = reminder_ui(&item, &list, ctx.tz, ctx.now, ReminderHeading::Now);
             edit_notice(ctx, message_id, &ui).await
         }
         Some((item, list)) => show_done(ctx, message_id, &item, list.id, None).await,
@@ -1965,7 +1996,7 @@ mod tests {
         let (tz, now) = moscow_now();
         let item = notice_item("Оплатить интернет");
         let list = notice_list(ListKind::Tasks, "Задачи");
-        let ui = reminder_ui(&item, &list, tz, now, Some(15));
+        let ui = reminder_ui(&item, &list, tz, now, ReminderHeading::InMinutes(15));
 
         let rows = button_rows(&ui);
         assert_eq!(rows.len(), 3, "{rows:?}");
@@ -1981,7 +2012,7 @@ mod tests {
         let mut item = notice_item("Маникюр");
         item.end_at = Some(Utc.with_ymd_and_hms(2026, 11, 23, 13, 30, 0).unwrap());
         let list = notice_list(ListKind::Events, "События");
-        let ui = reminder_ui(&item, &list, tz, now, Some(15));
+        let ui = reminder_ui(&item, &list, tz, now, ReminderHeading::InMinutes(15));
 
         let rows = button_rows(&ui);
         assert_eq!(rows.len(), 2, "{rows:?}");
