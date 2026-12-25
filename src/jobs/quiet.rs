@@ -1,6 +1,6 @@
 //! Пояс получателя и тихие часы.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
 
 use crate::domain::recurrence::{parse_timezone, resolve_local};
@@ -82,6 +82,31 @@ pub(crate) fn quiet_end_at(
     }
 }
 
+/// Попадает ли `instant` в ночной интервал тихих часов (переходящий через
+/// полночь, т.е. `quiet_start > quiet_end`), который заканчивается в локальную
+/// дату `target_day`.
+pub(crate) fn in_overnight_quiet_ending_on(
+    instant: DateTime<Utc>,
+    timezone: Tz,
+    settings: &NotificationSettings,
+    target_day: NaiveDate,
+) -> bool {
+    if !settings.quiet_hours_enabled {
+        return false;
+    }
+    let Ok(start) = parse_hhmm(&settings.quiet_start, "quiet hours start") else {
+        return false;
+    };
+    let Ok(end) = parse_hhmm(&settings.quiet_end, "quiet hours end") else {
+        return false;
+    };
+    if start <= end {
+        return false;
+    }
+    quiet_end_at(instant, timezone, settings)
+        .is_some_and(|quiet_end| quiet_end.with_timezone(&timezone).date_naive() == target_day)
+}
+
 /// Стабильное время доставки по базовому времени и текущим тихим часам.
 ///
 /// `base` — время, когда уведомление должно было уйти по своей природе
@@ -138,5 +163,62 @@ mod tests {
             "03:00",
             "the nonexistent 02:30 moves forward to the first existing local time"
         );
+    }
+
+    #[test]
+    fn overnight_quiet_ending_on_matches_only_overnight_intervals_ending_on_target_day() {
+        let tz = chrono_tz::UTC;
+        let overnight = NotificationSettings {
+            quiet_hours_enabled: true,
+            quiet_start: "22:00".into(),
+            quiet_end: "08:00".into(),
+            ..NotificationSettings::default()
+        };
+        let daytime = NotificationSettings {
+            quiet_hours_enabled: true,
+            quiet_start: "14:00".into(),
+            quiet_end: "16:00".into(),
+            ..NotificationSettings::default()
+        };
+        let target_day = NaiveDate::from_ymd_opt(2026, 4, 11).expect("date");
+
+        // Вечер предыдущего дня (D 23:05) и ночь целевого дня (D+1 02:00) входят в интервал,
+        // который заканчивается утром D+1.
+        let prev_night = Utc
+            .with_ymd_and_hms(2026, 4, 10, 23, 5, 0)
+            .single()
+            .unwrap();
+        let after_midnight = Utc.with_ymd_and_hms(2026, 4, 11, 2, 0, 0).single().unwrap();
+        let next_evening = Utc
+            .with_ymd_and_hms(2026, 4, 11, 23, 0, 0)
+            .single()
+            .unwrap();
+        let midday = Utc
+            .with_ymd_and_hms(2026, 4, 11, 15, 0, 0)
+            .single()
+            .unwrap();
+
+        assert!(in_overnight_quiet_ending_on(
+            prev_night, tz, &overnight, target_day
+        ));
+        assert!(in_overnight_quiet_ending_on(
+            after_midnight,
+            tz,
+            &overnight,
+            target_day
+        ));
+        assert!(!in_overnight_quiet_ending_on(
+            next_evening,
+            tz,
+            &overnight,
+            target_day
+        ));
+        assert!(!in_overnight_quiet_ending_on(
+            midday, tz, &overnight, target_day
+        ));
+        // Дневной интервал 14:00–16:00 не переходит через полночь.
+        assert!(!in_overnight_quiet_ending_on(
+            midday, tz, &daytime, target_day
+        ));
     }
 }

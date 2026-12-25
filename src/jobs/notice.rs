@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::keys::{
     DigestKind, ReminderKey, digest_key_date, digest_kind, parse_reminder_key, snooze_origin,
 };
-use super::quiet::resolved_timezone;
+use super::quiet::{in_overnight_quiet_ending_on, resolved_timezone};
 use crate::domain::events::is_past;
 use crate::domain::models::{ItemPriority, ItemReminderMode, ItemStatus};
 use crate::domain::settings::NotificationSettings;
@@ -113,7 +113,6 @@ pub(crate) struct NoticeRow {
     pub replaces_message_id: Option<i64>,
     pub scheduled_at: DateTime<Utc>,
     pub deferred: bool,
-    #[allow(dead_code)]
     pub batched: bool,
     pub created_at: DateTime<Utc>,
     pub item_id: Option<Uuid>,
@@ -268,6 +267,24 @@ impl NoticeRow {
         self.kind == NotificationKind::Snooze
     }
 
+    /// Обходит ли доставка тихие часы при текущих настройках получателя.
+    ///
+    /// При включённом `urgent_bypass_quiet_hours` тихие часы обходят срочные
+    /// (`Urgent`) напоминания, snooze (включая групповой) и одиночные
+    /// назначения (`batched = false`). Сводки и массовые назначения
+    /// (`batched = true`) тихие часы не обходят.
+    pub(crate) fn bypasses_quiet_hours(&self, settings: &NotificationSettings) -> bool {
+        settings.urgent_bypass_quiet_hours
+            && self.item_priority == Some(ItemPriority::Urgent)
+            && matches!(
+                self.kind,
+                NotificationKind::Reminder
+                    | NotificationKind::Snooze
+                    | NotificationKind::Assignment
+            )
+            && !(self.kind == NotificationKind::Assignment && self.batched)
+    }
+
     /// Задача существует, открыта и имеет название.
     pub(crate) fn item_alive(&self) -> bool {
         self.item_id.is_some()
@@ -339,30 +356,36 @@ impl NoticeRow {
 
     /// Вседневное напоминание живёт в пределах своего окна доставки:
     /// - `at:<ts>` и timed / overdue-timed — всегда в окне;
-    /// - `#d0` (и legacy `date:`) — день срока (или следующий при `deferred`);
-    /// - `#d1` — накануне (или день срока при `deferred`);
+    /// - `#d0` (и legacy `date:`) — день срока (или следующий при переносе
+    ///   тихими часами через полночь, в т.ч. после сброса `deferred = false`
+    ///   при повышении приоритета до `Urgent`);
+    /// - `#d1` — накануне (или день срока при переносе через полночь);
     /// - вседневный `#overdue:` — пока `due_date < today`.
-    fn in_window(&self, now: DateTime<Utc>) -> bool {
+    fn in_window(&self, now: DateTime<Utc>, settings: &NotificationSettings) -> bool {
         let Some(key) = parse_reminder_key(&self.occurrence_key) else {
             return false;
         };
+        let tz = self.timezone();
+        let today = now.with_timezone(&tz).date_naive();
+        let carried_across_midnight = self.deferred
+            || (self.bypasses_quiet_hours(settings)
+                && [self.scheduled_at, self.created_at, now]
+                    .into_iter()
+                    .any(|instant| in_overnight_quiet_ending_on(instant, tz, settings, today)));
         match key {
             ReminderKey::RemindAt { .. }
             | ReminderKey::TimedOffset { .. }
             | ReminderKey::LegacyTimed { .. }
             | ReminderKey::OverdueTimed { .. } => true,
             ReminderKey::AllDayInDay { due_date, .. } => {
-                let today = now.with_timezone(&self.timezone()).date_naive();
-                due_date == today || (self.deferred && due_date + Duration::days(1) == today)
+                due_date == today
+                    || (carried_across_midnight && due_date + Duration::days(1) == today)
             }
             ReminderKey::AllDayEve { due_date } => {
-                let today = now.with_timezone(&self.timezone()).date_naive();
-                due_date == today + Duration::days(1) || (self.deferred && due_date == today)
+                due_date == today + Duration::days(1)
+                    || (carried_across_midnight && due_date == today)
             }
-            ReminderKey::OverdueAllDay { due_date, .. } => {
-                let today = now.with_timezone(&self.timezone()).date_naive();
-                due_date < today
-            }
+            ReminderKey::OverdueAllDay { due_date, .. } => due_date < today,
         }
     }
 
@@ -436,7 +459,7 @@ impl NoticeRow {
                 self.item_due_date != Some(due_date)
                     || self.item_due_at.is_some()
                     || !priority_ok
-                    || !self.in_window(now)
+                    || !self.in_window(now, &settings)
             }
             ReminderKey::AllDayEve { due_date } => {
                 let custom = self.reminder_offsets();
@@ -445,7 +468,7 @@ impl NoticeRow {
                     || self.item_due_at.is_some()
                     || !priority_ok
                     || !eve_enabled
-                    || !self.in_window(now)
+                    || !self.in_window(now, &settings)
             }
             ReminderKey::RemindAt { at } => self.item_remind_at != Some(at),
             ReminderKey::OverdueTimed { due_at, attempt } => {
@@ -466,7 +489,7 @@ impl NoticeRow {
                     || attempt > settings.overdue_repeat_max
                     || !settings.overdue_min_priority.matches(priority)
                     || self.has_active_snooze
-                    || !self.in_window(now)
+                    || !self.in_window(now, &settings)
             }
         }
     }
@@ -492,5 +515,135 @@ impl NoticeRow {
             return true;
         };
         day != today && !(self.deferred && day == today - Duration::days(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice_row(
+        kind: NotificationKind,
+        priority: Option<ItemPriority>,
+        batched: bool,
+    ) -> NoticeRow {
+        let now = Utc::now();
+        NoticeRow {
+            id: Uuid::now_v7(),
+            household_id: Uuid::now_v7(),
+            user_id: Uuid::now_v7(),
+            kind,
+            occurrence_key: String::new(),
+            origin_key: None,
+            replaces_message_id: None,
+            scheduled_at: now,
+            deferred: false,
+            batched,
+            created_at: now,
+            item_id: Some(Uuid::now_v7()),
+            item_title: Some("Задача".into()),
+            item_status: Some(ItemStatus::Open),
+            item_priority: priority,
+            item_deleted_at: None,
+            item_due_at: Some(now),
+            item_due_date: None,
+            item_end_at: None,
+            item_end_date: None,
+            item_assignee_user_id: None,
+            item_reminder_mode: None,
+            item_reminder_offsets: None,
+            item_remind_at: None,
+            list_id: Some(Uuid::now_v7()),
+            list_kind: Some("tasks".into()),
+            list_deleted_at: None,
+            list_archived: Some(false),
+            recipient_id: Some(Uuid::now_v7()),
+            recipient_deleted_at: None,
+            recipient_household_id: None,
+            recipient_timezone: None,
+            recipient_settings: None,
+            telegram_user_id: Some(1),
+            telegram_chat_id: Some(1),
+            household_found: Some(Uuid::now_v7()),
+            household_deleted_at: None,
+            household_timezone: Some("UTC".into()),
+            has_active_snooze: false,
+            last_snooze_sent_at: None,
+            last_overdue_sent_at: None,
+        }
+    }
+
+    #[test]
+    fn urgent_bypass_matches_only_allowed_kinds_and_priorities() {
+        let enabled = NotificationSettings {
+            urgent_bypass_quiet_hours: true,
+            ..NotificationSettings::default()
+        };
+        let disabled = NotificationSettings {
+            urgent_bypass_quiet_hours: false,
+            ..NotificationSettings::default()
+        };
+
+        // Разрешённые виды при Urgent и включённой опции.
+        assert!(
+            notice_row(
+                NotificationKind::Reminder,
+                Some(ItemPriority::Urgent),
+                false
+            )
+            .bypasses_quiet_hours(&enabled)
+        );
+        assert!(
+            notice_row(NotificationKind::Snooze, Some(ItemPriority::Urgent), false)
+                .bypasses_quiet_hours(&enabled)
+        );
+        // Групповой срочный snooze тоже обходит тихие часы.
+        assert!(
+            notice_row(NotificationKind::Snooze, Some(ItemPriority::Urgent), true)
+                .bypasses_quiet_hours(&enabled)
+        );
+        assert!(
+            notice_row(
+                NotificationKind::Assignment,
+                Some(ItemPriority::Urgent),
+                false
+            )
+            .bypasses_quiet_hours(&enabled)
+        );
+
+        // Запрещённые случаи: batched Assignment, Digest, не-Urgent, выключенная опция.
+        assert!(
+            !notice_row(
+                NotificationKind::Assignment,
+                Some(ItemPriority::Urgent),
+                true
+            )
+            .bypasses_quiet_hours(&enabled)
+        );
+        assert!(
+            !notice_row(NotificationKind::Digest, Some(ItemPriority::Urgent), false)
+                .bypasses_quiet_hours(&enabled)
+        );
+        assert!(!notice_row(NotificationKind::Digest, None, false).bypasses_quiet_hours(&enabled));
+        for priority in [
+            Some(ItemPriority::High),
+            Some(ItemPriority::Normal),
+            Some(ItemPriority::Low),
+            None,
+        ] {
+            assert!(
+                !notice_row(NotificationKind::Reminder, priority, false)
+                    .bypasses_quiet_hours(&enabled),
+                "priority {priority:?} must not bypass quiet hours"
+            );
+        }
+        assert!(
+            !notice_row(
+                NotificationKind::Reminder,
+                Some(ItemPriority::Urgent),
+                false
+            )
+            .bypasses_quiet_hours(&disabled)
+        );
     }
 }
