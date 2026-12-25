@@ -787,7 +787,7 @@ pub async fn is_digest_compatible_view(
     if let Some(list_id) = spec.list_id {
         let kind: Option<ListKind> = sqlx::query_scalar(
             "SELECT kind FROM lists
-             WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL",
+             WHERE id = $1 AND household_id = $2",
         )
         .bind(list_id)
         .bind(household_id)

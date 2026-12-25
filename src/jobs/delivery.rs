@@ -97,29 +97,37 @@ pub(crate) async fn reschedule_pending(
             let desired = desired_schedule(base, now, row.timezone(), &settings);
             (desired, desired != base)
         };
-        rescheduled += reschedule_if_changed(&mut conn, row.id, desired, deferred, now).await?;
+        rescheduled +=
+            reschedule_if_changed(&mut conn, row.id, desired, deferred, bypass, now).await?;
     }
     Ok(rescheduled)
 }
 
 /// Обновить `scheduled_at`, только если время или флаг переноса изменились.
+///
+/// При `allow_clear_deferred = false` условие `AND ($5 OR NOT deferred)` не
+/// позволяет перетереть `deferred = true`, если конкурентная транзакция
+/// `postpone_for_quiet` успела отложить доставку после выборки `pending_rows`.
 async fn reschedule_if_changed(
     conn: &mut PgConnection,
     id: Uuid,
     desired: DateTime<Utc>,
     deferred: bool,
+    allow_clear_deferred: bool,
     now: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
         "UPDATE notification_deliveries
          SET scheduled_at = $2, deferred = $3, updated_at = $4
          WHERE id = $1 AND status = 'pending'
+           AND ($5 OR NOT deferred)
            AND (scheduled_at <> $2 OR deferred IS DISTINCT FROM $3)",
     )
     .bind(id)
     .bind(desired)
     .bind(deferred)
     .bind(now)
+    .bind(allow_clear_deferred)
     .execute(&mut *conn)
     .await?
     .rows_affected())

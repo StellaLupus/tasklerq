@@ -194,15 +194,8 @@ pub fn assignment_ui(item: &Item, list: &List, tz: Tz, now: DateTime<Utc>) -> Ui
         .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
 }
 
-/// Вид шапки сводки: утренняя или по запросу (0019, design, решения 5, 7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DigestKind {
-    /// Утренняя сводка: «☀️ Доброе утро! · <дата>».
-    Morning,
-    /// Сводка по запросу (суффикс `#manual` в ключе доставки):
-    /// «☀️ На сегодня · <дата>».
-    Manual,
-}
+/// Вид сводки (`Morning`, `Evening`, `Manual`), общий с `jobs::keys`.
+pub use crate::jobs::keys::DigestKind;
 
 /// Состояние строки сводки на момент отрисовки (0019, design, решение 4).
 ///
@@ -293,6 +286,10 @@ pub struct DigestView {
     pub kind: DigestKind,
     /// День сводки из ключа доставки.
     pub day: NaiveDate,
+    /// Целевой день сводки (`day` для утренней/ручной, `day + 1` для вечерней).
+    pub target_day: NaiveDate,
+    /// Привязанный сохранённый вид `(id, name)` для утренней/ручной сводки.
+    pub saved_view: Option<(Uuid, String)>,
     /// Пояс получателя для подписей сроков.
     pub timezone: Tz,
     /// Состав сводки получателя.
@@ -309,19 +306,21 @@ pub struct DigestView {
     pub shopping_list: Option<Uuid>,
 }
 
-/// Подпись срока строки сводки относительно дня сводки, а не «сейчас»:
-/// вседневная задача дня сводки — «весь день», timed-задача того же дня —
-/// «ЧЧ:ММ», остальные — как [`ru::due_label`] / [`ru::date_label`] от дня.
+/// Подпись срока строки сводки относительно дня доставки `day` и целевого дня
+/// `target_day`: вседневная задача `target_day` — «весь день», timed-задача
+/// `target_day` — «ЧЧ:ММ», остальные — через [`ru::date_label`] относительно
+/// дня доставки `day`.
 fn digest_due_label(
     due_at: Option<DateTime<Utc>>,
     due_date: Option<NaiveDate>,
     timezone: Tz,
     day: NaiveDate,
+    target_day: NaiveDate,
 ) -> String {
     match (due_at, due_date) {
         (Some(due_at), None) => {
             let local = due_at.with_timezone(&timezone);
-            if local.date_naive() == day {
+            if local.date_naive() == target_day {
                 local.format("%H:%M").to_string()
             } else {
                 format!(
@@ -331,7 +330,7 @@ fn digest_due_label(
                 )
             }
         }
-        (None, Some(due_date)) if due_date == day => ru::ALL_DAY.to_owned(),
+        (None, Some(due_date)) if due_date == target_day => ru::ALL_DAY.to_owned(),
         (None, Some(due_date)) => ru::date_label(due_date, day),
         _ => String::new(),
     }
@@ -351,7 +350,13 @@ fn digest_line_text(line: &DigestViewLine, view: &DigestView) -> String {
             if let Some(name) = actor_name {
                 text.push_str(&format!(" · {name}"));
             }
-            let next = digest_due_label(*next_due_at, *next_due_date, view.timezone, view.day);
+            let next = digest_due_label(
+                *next_due_at,
+                *next_due_date,
+                view.timezone,
+                view.day,
+                view.target_day,
+            );
             if !next.is_empty() {
                 text.push_str(&format!(" · следующее {next}"));
             }
@@ -385,11 +390,18 @@ fn digest_open_label(line: &DigestViewLine, view: &DigestView) -> String {
         unreachable!("open task");
     };
     let mut label = format!("☐ {}", clip(title, 40));
-    let due = digest_due_label(*due_at, *due_date, view.timezone, view.day);
+    let due = digest_due_label(*due_at, *due_date, view.timezone, view.day, view.target_day);
     if !due.is_empty() {
         label.push_str(&format!(" · {due}"));
     }
-    match view.scope {
+    // Для сводки по сохранённому виду используем метки `DigestScope::All`,
+    // чтобы «👤 Имя» не скрывалось на семейном виде при включённом `Mine`.
+    let effective_scope = if view.saved_view.is_some() {
+        DigestScope::All
+    } else {
+        view.scope
+    };
+    match effective_scope {
         // «Все в семье»: назначенная другому — «👤 Имя»; имя уже разрешено
         // по правилу member_name (не получатель, не исключённый).
         DigestScope::All => {
@@ -407,19 +419,25 @@ fn digest_open_label(line: &DigestViewLine, view: &DigestView) -> String {
     label
 }
 
-/// Утренняя сводка из снимка и текущего состояния (0019, design, решения 1, 4, 5).
+/// Сводка из снимка и текущего состояния (0019, design, решения 1, 4, 5).
 ///
 /// Чистая отрисовка: не ходит в БД и не знает «сейчас» — все подписи
-/// относительны к дню сводки из представления. Показываются первые 20 видимых
-/// строк в порядке снимка; итоги и «Выполнено X из N» считаются по всем
-/// видимым строкам.
+/// относительны к дню доставки и целевому дню из представления. Показываются
+/// первые 20 видимых строк в порядке снимка; итоги и «Выполнено X из N»
+/// считаются по всем видимым строкам.
 pub fn digest_ui(view: &DigestView) -> Ui {
     const MAX_LINES: usize = 20;
-    let date = ru::fixed_date_label(view.day, view.day);
-    let heading = match view.kind {
+    let date = ru::fixed_date_label(view.target_day, view.day);
+    let mut heading = match view.kind {
         DigestKind::Morning => format!("☀️ Доброе утро! · {date}"),
         DigestKind::Manual => format!("☀️ На сегодня · {date}"),
+        DigestKind::Evening => format!("🌙 На завтра · {date}"),
     };
+    if view.kind != DigestKind::Evening
+        && let Some((_, name)) = &view.saved_view
+    {
+        heading.push_str(&format!(" · {name}"));
+    }
     let mut ui = Ui::new().heading(heading);
 
     let visible = &view.lines;
@@ -443,7 +461,11 @@ pub fn digest_ui(view: &DigestView) -> Ui {
         .count();
 
     if visible.is_empty() {
-        ui = ui.text("День свободен.");
+        let empty_text = match view.kind {
+            DigestKind::Evening => "На завтра задач нет.",
+            DigestKind::Morning | DigestKind::Manual => "День свободен.",
+        };
+        ui = ui.text(empty_text);
     } else {
         let mut totals = Vec::new();
         if tasks_total > 0 {
@@ -458,20 +480,24 @@ pub fn digest_ui(view: &DigestView) -> Ui {
         }
 
         let shown = visible.len().min(MAX_LINES);
+        let show_sections = view.saved_view.is_none();
         let mut section: Option<&str> = None;
         let mut texts: Vec<String> = Vec::new();
         for line in &visible[..shown] {
-            let title = match line.section {
-                DigestSection::Today | DigestSection::Event => "Сегодня",
-                DigestSection::Overdue => "Просрочено",
-            };
-            if section != Some(title) {
-                if !texts.is_empty() {
-                    ui = ui.text(texts.join("\n"));
-                    texts.clear();
+            if show_sections {
+                let title = match (view.kind, line.section) {
+                    (DigestKind::Evening, DigestSection::Today | DigestSection::Event) => "Завтра",
+                    (_, DigestSection::Today | DigestSection::Event) => "Сегодня",
+                    (_, DigestSection::Overdue) => "Просрочено",
+                };
+                if section != Some(title) {
+                    if !texts.is_empty() {
+                        ui = ui.text(texts.join("\n"));
+                        texts.clear();
+                    }
+                    ui = ui.bold(title);
+                    section = Some(title);
                 }
-                ui = ui.bold(title);
-                section = Some(title);
             }
             let toggle = |version: i32| Action::DigestToggle {
                 delivery_id: view.delivery_id,
@@ -1337,6 +1363,8 @@ mod tests {
             delivery_id: Uuid::now_v7(),
             kind: DigestKind::Morning,
             day: digest_day(),
+            target_day: digest_day(),
+            saved_view: None,
             timezone: "Europe/Moscow".parse().expect("tz"),
             scope: DigestScope::All,
             recipient_id: Uuid::now_v7(),
@@ -1757,6 +1785,73 @@ mod tests {
         let mut manual = digest_view(vec![open_task("Задача")]);
         manual.kind = DigestKind::Manual;
         assert_eq!(heading(&digest_ui(&manual)), "☀️ На сегодня · пт, 30 окт");
+    }
+
+    #[test]
+    fn digest_evening_heading_empty_sections_and_due_labels() {
+        let day = digest_day();
+        let tomorrow = day + Duration::days(1);
+
+        let mut empty = digest_view(Vec::new());
+        empty.kind = DigestKind::Evening;
+        empty.target_day = tomorrow;
+        empty.saved_view = Some((Uuid::now_v7(), "Работа".into()));
+        let empty_ui = digest_ui(&empty);
+        assert_eq!(heading(&empty_ui), "🌙 На завтра · сб, 31 окт");
+        let empty_html = digest_html(&empty_ui);
+        assert!(empty_html.contains("На завтра задач нет."), "{empty_html}");
+        assert!(!empty_html.contains("День свободен."), "{empty_html}");
+        assert!(!empty_html.contains("Работа"), "{empty_html}");
+
+        let mut tomorrow_task = open_task("Завтрашняя");
+        if let DigestLineState::Open { due_date, .. } = &mut tomorrow_task.state {
+            *due_date = Some(tomorrow);
+        }
+        let mut overdue_task = open_task("Вчерашняя");
+        overdue_task.section = DigestSection::Overdue;
+        if let DigestLineState::Open { due_date, .. } = &mut overdue_task.state {
+            *due_date = Some(day - Duration::days(1));
+        }
+        let mut view = digest_view(vec![tomorrow_task, overdue_task]);
+        view.kind = DigestKind::Evening;
+        view.target_day = tomorrow;
+        let html = digest_html(&digest_ui(&view));
+        assert!(html.contains("<b>Завтра</b>"), "{html}");
+        assert!(html.contains("<b>Просрочено</b>"), "{html}");
+        assert!(!html.contains("<b>Сегодня</b>"), "{html}");
+        assert!(html.contains("☐ Завтрашняя · весь день"), "{html}");
+        assert!(html.contains("☐ Вчерашняя · вчера"), "{html}");
+    }
+
+    #[test]
+    fn digest_saved_view_heading_single_list_and_assignee_labels() {
+        let view_id = Uuid::now_v7();
+        let mut overdue = open_task("Просроченная");
+        overdue.section = DigestSection::Overdue;
+        let today = open_task("Сегодняшняя");
+        let event = event_line("Встреча", "14:00–15:00");
+
+        let mut view = digest_view(vec![overdue, today, event]);
+        view.saved_view = Some((view_id, "Работа".into()));
+        view.scope = DigestScope::Mine;
+        set_open_assignee(&mut view, Some(Uuid::now_v7()), Some("Маша"));
+
+        let ui = digest_ui(&view);
+        assert_eq!(heading(&ui), "☀️ Доброе утро! · пт, 30 окт · Работа");
+        let html = digest_html(&ui);
+        assert!(!html.contains("<b>Сегодня</b>"), "{html}");
+        assert!(!html.contains("<b>Просрочено</b>"), "{html}");
+        assert!(
+            html.contains("☐ Просроченная · весь день · 👤 Маша"),
+            "{html}"
+        );
+
+        let mut manual = view.clone();
+        manual.kind = DigestKind::Manual;
+        assert_eq!(
+            heading(&digest_ui(&manual)),
+            "☀️ На сегодня · пт, 30 окт · Работа"
+        );
     }
 
     #[test]

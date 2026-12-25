@@ -3866,3 +3866,47 @@ async fn notifications_digest_view_id_roundtrip() {
         None
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn is_digest_compatible_view_rejects_soft_deleted_shopping_list() {
+    use tasklerq::domain::search::FilterSpec;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc
+        .with_ymd_and_hms(2026, 11, 10, 10, 0, 0)
+        .single()
+        .expect("now");
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let extra_shopping = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Shopping,
+        "Дача покупки",
+        now,
+    )
+    .await
+    .expect("shopping list");
+    lists::delete(
+        &mut conn,
+        household.household_id,
+        extra_shopping.id,
+        true,
+        now,
+    )
+    .await
+    .expect("soft delete shopping list");
+
+    let spec = FilterSpec {
+        list_id: Some(extra_shopping.id),
+        ..FilterSpec::default()
+    };
+    let compatible = items::is_digest_compatible_view(&mut conn, household.household_id, &spec)
+        .await
+        .expect("is_digest_compatible_view");
+    assert!(
+        !compatible,
+        "soft-deleted shopping list must still be rejected as incompatible with digest"
+    );
+}

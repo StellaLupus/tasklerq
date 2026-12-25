@@ -34,6 +34,11 @@ const ADMIN_CODE_RETENTION_DAYS: i64 = 7;
 /// берётся не позже `now - 48 часов`.
 const OUTBOX_MIN_RETENTION_HOURS: i64 = 48;
 
+/// Минимальный срок хранения завершённых записей `kind = 'reminder'` (9 дней):
+/// превышает максимальный горизонт напоминаний (7 дней = `10080` мин), чтобы
+/// отправленное за 7 дней смещение не перепланировалось повторно до срока.
+const REMINDER_MIN_RETENTION_DAYS: i64 = 9;
+
 /// Фиксированный ключ advisory-блокировки retention.
 ///
 /// Ключ общий для всех экземпляров сервиса: пока один чистит базу, второй
@@ -148,6 +153,7 @@ async fn run_in_tx(
     // завершённых доставок и батчей.
     let outbox_cutoff = (now - Duration::days(i64::from(config.outbox_days)))
         .min(now - Duration::hours(OUTBOX_MIN_RETENTION_HOURS));
+    let reminder_cutoff = outbox_cutoff.min(now - Duration::days(REMINDER_MIN_RETENTION_DAYS));
 
     let expired_drafts = sqlx::query(
         "UPDATE capture_drafts
@@ -274,24 +280,55 @@ async fn run_in_tx(
     //
     // Инвариант: отсечка outbox — более ранняя из `now - RETENTION_OUTBOX_DAYS`
     // и `now - OUTBOX_MIN_RETENTION_HOURS` (48 часов — окно замены прежней
-    // сводки 47 часов, design 0017, решение 6). `RETENTION_OUTBOX_DAYS` >= 1
-    // (минимум в `config/mod.rs`), а `MAX_LEAD_MINUTES` = 1440
-    // (`domain/settings.rs`) — напоминание о timed-сроке не создаётся раньше
-    // чем за сутки до него. Если изменить любое из этих значений, пересмотреть
-    // очистку: строка `sent`/`cancelled` должна пережить окно, в котором её
-    // вхождение ещё может быть перепланировано.
-    let purged_notification_deliveries = delete_before(
-        &mut *conn,
+    // сводки 47 часов, design 0017, решение 6). Для `kind = 'reminder'`
+    // действует отдельная отсечка `reminder_cutoff` (не позже `now - 9 дней`,
+    // `REMINDER_MIN_RETENTION_DAYS`), перекрывающая 7-дневный горизонт смещений
+    // (`MAX_REMINDER_OFFSET_MINUTES = 10080` в `domain/settings.rs`). Кроме
+    // того, записи `at:%` и `%#overdue:%` защищены от удаления, пока задача
+    // открыта и не удалена, а `at:%` на событии — пока событие не удалено и не
+    // прошло. Если изменить эти лимиты, пересмотреть очистку: строка
+    // `sent`/`cancelled` должна пережить окно, в котором её вхождение ещё может
+    // быть перепланировано.
+    let purged_notification_deliveries = sqlx::query(
         "DELETE FROM notification_deliveries d
-         WHERE d.status IN ('sent', 'cancelled') AND d.updated_at < $1
+         WHERE d.status IN ('sent', 'cancelled')
+           AND (
+               (d.kind = 'reminder' AND d.updated_at < $2)
+               OR (d.kind <> 'reminder' AND d.updated_at < $1)
+           )
            AND (d.status = 'cancelled' OR d.outbox_seq IS NULL)
            AND NOT EXISTS (
                SELECT 1 FROM notification_batches b
                WHERE b.id = d.batch_id AND b.updated_at >= $1
+           )
+           AND NOT (
+               d.kind = 'reminder'
+               AND (d.occurrence_key LIKE 'at:%' OR d.occurrence_key LIKE '%#overdue:%')
+               AND EXISTS (
+                   SELECT 1 FROM items i
+                   JOIN lists l ON l.id = i.list_id
+                   WHERE i.id = d.item_id
+                     AND i.deleted_at IS NULL
+                     AND (
+                         (l.kind = 'tasks' AND i.status = 'open')
+                         OR (
+                             l.kind = 'events'
+                             AND d.occurrence_key LIKE 'at:%'
+                             AND (
+                                 (i.due_at IS NOT NULL AND COALESCE(i.end_at, i.due_at + interval '1 hour') > $3)
+                                 OR (i.due_date IS NOT NULL AND COALESCE(i.end_date, i.due_date) >= (($3 AT TIME ZONE 'UTC')::date - 1))
+                             )
+                         )
+                     )
+               )
            )",
-        outbox_cutoff,
     )
-    .await?;
+    .bind(outbox_cutoff)
+    .bind(reminder_cutoff)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
 
     // Сводное сообщение живёт, пока на него ссылается хоть одна доставка:
     // листание и «✓ Выполнить все» обновляют `updated_at` батча, а действия по

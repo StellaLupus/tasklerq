@@ -9,16 +9,22 @@ use uuid::Uuid;
 use super::REPLACE_WINDOW_HOURS;
 use super::delivery::{self, DeliveryScope};
 use super::domain_db;
-use super::keys::{digest_key_date, digest_key_manual, item_occurrence_key};
+use super::keys::{
+    DigestKind, digest_key_date, digest_key_manual, digest_kind, evening_digest_occurrence_key,
+    item_occurrence_key,
+};
 use super::notice::{NOTICE_ROW_COLUMNS, NOTICE_ROW_FROM, NoticeRow};
 use super::quiet::{desired_schedule, resolved_timezone};
+use crate::domain::error::DomainError;
 use crate::domain::events::effective_end;
 use crate::domain::models::{ItemStatus, ListKind, UserRole};
 use crate::domain::recurrence::resolve_local;
-use crate::domain::settings::{DigestScope, NotificationSettings, parse_hhmm};
+use crate::domain::settings::{
+    DEFAULT_EVENING_DIGEST_TIME, DigestScope, NotificationSettings, parse_hhmm,
+};
 use crate::storage::repositories::items::completions::{self, Completion};
 use crate::storage::repositories::notifications::{self, NewDelivery, NotificationKind};
-use crate::storage::repositories::{items, users};
+use crate::storage::repositories::{items, saved_views, users};
 use crate::telegram::bot::notify;
 use crate::telegram::ru;
 
@@ -31,17 +37,24 @@ fn default_digest_time() -> NaiveTime {
     parse_hhmm(DEFAULT_DIGEST_TIME, "digest time").expect("valid default time")
 }
 
-/// Отменить `pending deferred`-сводки, которые утром совпали бы с новой.
+fn default_evening_digest_time() -> NaiveTime {
+    parse_hhmm(DEFAULT_EVENING_DIGEST_TIME, "evening digest time")
+        .expect("valid default evening time")
+}
+
+/// Отменить `pending deferred`-сводки того же вида (`Morning` или `Evening`),
+/// которые совпали бы по дню доставки с новой.
 async fn cancel_deferred_on_same_day(
     conn: &mut PgConnection,
     user_id: Uuid,
+    kind: DigestKind,
     current_key: &str,
     timezone: Tz,
     delivery_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
-    let rows: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, scheduled_at
+    let rows: Vec<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, occurrence_key, scheduled_at
          FROM notification_deliveries
          WHERE user_id = $1 AND kind = 'digest' AND status = 'pending'
            AND deferred AND occurrence_key <> $2",
@@ -53,7 +66,10 @@ async fn cancel_deferred_on_same_day(
 
     let delivery_date = delivery_at.with_timezone(&timezone).date_naive();
     let mut cancelled = 0;
-    for (id, scheduled_at) in rows {
+    for (id, occurrence_key, scheduled_at) in rows {
+        if digest_kind(&occurrence_key) != Some(kind) {
+            continue;
+        }
         if scheduled_at.with_timezone(&timezone).date_naive() != delivery_date {
             continue;
         }
@@ -71,11 +87,72 @@ struct DigestCandidate {
     household_timezone: String,
 }
 
-/// Запланировать утренние сводки на текущий локальный день.
+#[allow(clippy::too_many_arguments)]
+async fn plan_kind(
+    conn: &mut PgConnection,
+    candidate: &DigestCandidate,
+    settings: &NotificationSettings,
+    timezone: Tz,
+    local_date: NaiveDate,
+    kind: DigestKind,
+    time: NaiveTime,
+    occurrence_key: &str,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let scheduled_at = match resolve_local(timezone, local_date, time) {
+        Ok(scheduled_at) => scheduled_at,
+        Err(error) => {
+            tracing::error!(
+                user_id = %candidate.user_id,
+                ?kind,
+                %error,
+                "failed to resolve digest time"
+            );
+            return Ok(0);
+        }
+    };
+
+    // Отложенная через полночь сводка прошлого дня и сегодняшняя того же вида
+    // не должны прийти одним днём. Если сегодняшняя (с учётом тихих часов)
+    // попадёт на ту же локальную дату, прошлую того же вида отменяем — её
+    // заменит новая. При выключенных тихих часах отложенную запись отпускаем
+    // на ближайшем тике.
+    if settings.quiet_hours_enabled {
+        let delivery_at = desired_schedule(scheduled_at, now, timezone, settings);
+        cancel_deferred_on_same_day(
+            conn,
+            candidate.user_id,
+            kind,
+            occurrence_key,
+            timezone,
+            delivery_at,
+            now,
+        )
+        .await?;
+    }
+
+    if scheduled_at > now {
+        return Ok(0);
+    }
+
+    let delivery = NewDelivery {
+        household_id: candidate.household_id,
+        user_id: candidate.user_id,
+        item_id: None,
+        kind: NotificationKind::Digest,
+        occurrence_key,
+        origin_key: None,
+        replaces_message_id: None,
+        scheduled_at,
+    };
+    notifications::insert(conn, &delivery, now).await
+}
+
+/// Запланировать утренние и вечерние сводки на текущий локальный день.
 ///
-/// Сводка создаётся только после `digest_time` и живёт до конца локального дня:
-/// если сервис был выключен в момент отправки, она уходит при первом тике в тот
-/// же день. За прошлые дни запись не создаётся.
+/// Утренняя (`digest_enabled`) и вечерняя (`evening_digest_enabled`) сводки
+/// планируются независимо друг от друга. Каждая создаётся только после своего
+/// времени и живёт до конца локального дня. За прошлые дни запись не создаётся.
 pub async fn plan(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
     let candidates: Vec<DigestCandidate> = sqlx::query_as(
         "SELECT u.id AS user_id, u.household_id, u.settings,
@@ -92,7 +169,7 @@ pub async fn plan(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error>
     let mut last_error = None;
     for candidate in candidates {
         let settings = NotificationSettings::from_settings(&candidate.settings);
-        if !settings.digest_enabled {
+        if !settings.digest_enabled && !settings.evening_digest_enabled {
             continue;
         }
         let timezone = resolved_timezone(
@@ -100,65 +177,62 @@ pub async fn plan(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error>
             Some(&candidate.household_timezone),
         );
         let local_date = now.with_timezone(&timezone).date_naive();
-        let time = parse_hhmm(&settings.digest_time, "digest time")
-            .unwrap_or_else(|_| default_digest_time());
-        let scheduled_at = match resolve_local(timezone, local_date, time) {
-            Ok(scheduled_at) => scheduled_at,
-            Err(error) => {
-                tracing::error!(
-                    user_id = %candidate.user_id,
-                    %error,
-                    "failed to resolve digest time"
-                );
-                continue;
-            }
-        };
-        let occurrence_key = digest_occurrence_key(local_date);
 
-        // Отложенная через полночь сводка прошлого дня и сегодняшняя не должны
-        // прийти одним утром. Если сегодняшняя (с учётом тихих часов) попадёт
-        // на ту же локальную дату, прошлую отменяем — её заменит новая.
-        // При выключенных тихих часах отложенную запись, наоборот, отпускаем
-        // на ближайшем тике.
-        if settings.quiet_hours_enabled {
-            let delivery_at = desired_schedule(scheduled_at, now, timezone, &settings);
-            cancel_deferred_on_same_day(
+        if settings.digest_enabled {
+            let time = parse_hhmm(&settings.digest_time, "digest time")
+                .unwrap_or_else(|_| default_digest_time());
+            let occurrence_key = digest_occurrence_key(local_date);
+            match plan_kind(
                 &mut conn,
-                candidate.user_id,
-                &occurrence_key,
+                &candidate,
+                &settings,
                 timezone,
-                delivery_at,
+                local_date,
+                DigestKind::Morning,
+                time,
+                &occurrence_key,
                 now,
             )
-            .await?;
+            .await
+            {
+                Ok(rows) => planned += rows,
+                Err(error) => {
+                    tracing::error!(
+                        user_id = %candidate.user_id,
+                        %error,
+                        "failed to plan morning digest delivery"
+                    );
+                    last_error = Some(error);
+                }
+            }
         }
 
-        if scheduled_at > now {
-            continue;
-        }
-
-        let delivery = NewDelivery {
-            household_id: candidate.household_id,
-            user_id: candidate.user_id,
-            item_id: None,
-            kind: NotificationKind::Digest,
-            occurrence_key: &occurrence_key,
-            origin_key: None,
-            replaces_message_id: None,
-            scheduled_at,
-        };
-        match notifications::insert(&mut conn, &delivery, now).await {
-            Ok(rows) => planned += rows,
-            Err(error) => {
-                tracing::error!(
-                    user_id = %candidate.user_id,
-                    %error,
-                    "failed to plan digest delivery"
-                );
-                // Остальные получатели всё равно планируются: ошибка одной
-                // записи не должна отменять шаг целиком, но шаг обязан
-                // сообщить о сбое вызывающему.
-                last_error = Some(error);
+        if settings.evening_digest_enabled {
+            let time = parse_hhmm(&settings.evening_digest_time, "evening digest time")
+                .unwrap_or_else(|_| default_evening_digest_time());
+            let occurrence_key = evening_digest_occurrence_key(local_date);
+            match plan_kind(
+                &mut conn,
+                &candidate,
+                &settings,
+                timezone,
+                local_date,
+                DigestKind::Evening,
+                time,
+                &occurrence_key,
+                now,
+            )
+            .await
+            {
+                Ok(rows) => planned += rows,
+                Err(error) => {
+                    tracing::error!(
+                        user_id = %candidate.user_id,
+                        %error,
+                        "failed to plan evening digest delivery"
+                    );
+                    last_error = Some(error);
+                }
             }
         }
     }
@@ -171,22 +245,30 @@ pub async fn plan(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error>
 
 /// Пересчитать время ещё не доставленных сводок по текущим настройкам.
 ///
-/// Базой служит время сводки из `occurrence_key` и текущего `digest_time`, а не
-/// `created_at`: поздний тик не должен навсегда сдвигать сводку.
+/// Базой служит время сводки из `occurrence_key` и текущего `digest_time` /
+/// `evening_digest_time`, а не `created_at`: поздний тик не должен навсегда
+/// сдвигать сводку.
 pub async fn reschedule(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
     delivery::reschedule_pending(pool, now, DeliveryScope::Digest, digest_intended).await
 }
 
 /// Момент сводки по ключу её вхождения и текущим настройкам получателя.
 ///
-/// Дата берётся до суффикса `#manual:<ms>`, поэтому ключ сводки по запросу
-/// разбирается так же, как утренний. Без разобранной даты момента нет: откат
-/// на `created_at` считал бы такую запись чужим днём (design, решение 7).
+/// Дата берётся до суффикса `#evening` / `#manual:<ms>`. Без разобранной даты
+/// или вида момента нет: откат на `created_at` считал бы такую запись чужим
+/// днём (design, решение 7).
 fn digest_intended(row: &NoticeRow) -> Option<DateTime<Utc>> {
     let date = digest_key_date(&row.occurrence_key)?;
+    let kind = digest_kind(&row.occurrence_key)?;
     let settings = row.settings();
-    let time =
-        parse_hhmm(&settings.digest_time, "digest time").unwrap_or_else(|_| default_digest_time());
+    let time = match kind {
+        DigestKind::Evening => parse_hhmm(&settings.evening_digest_time, "evening digest time")
+            .unwrap_or_else(|_| default_evening_digest_time()),
+        DigestKind::Morning | DigestKind::Manual => {
+            parse_hhmm(&settings.digest_time, "digest time")
+                .unwrap_or_else(|_| default_digest_time())
+        }
+    };
     resolve_local(row.timezone(), date, time).ok()
 }
 
@@ -240,44 +322,84 @@ fn digest_sort_key(item: &DigestItem) -> (u8, Option<DateTime<Utc>>, Option<Naiv
     )
 }
 
-/// Событие на сегодня: начинается сегодня или началось раньше и ещё идёт.
-fn event_is_today(
+/// Событие попадает в сводку на `target_day`:
+/// - для утренней/ручной (`target_day == today`): начинается сегодня или началось
+///   раньше и ещё идёт (`effective_end > now`);
+/// - для вечерней (`target_day == today + 1`): не прошедшее событие,
+///   перекрывающее `target_day`.
+fn event_matches_day(
     item: &DigestItem,
     timezone: Tz,
     household_timezone: Tz,
     today: NaiveDate,
+    target_day: NaiveDate,
     now: DateTime<Utc>,
 ) -> bool {
-    let (start_day, started) = match (item.due_at, item.due_date) {
-        (Some(due_at), _) => (
-            Some(due_at.with_timezone(&timezone).date_naive()),
-            due_at <= now,
-        ),
-        (None, Some(due_date)) => (Some(due_date), due_date <= today),
-        (None, None) => (None, false),
-    };
-    if start_day == Some(today) {
-        return true;
+    if target_day == today {
+        let (start_day, started) = match (item.due_at, item.due_date) {
+            (Some(due_at), _) => (
+                Some(due_at.with_timezone(&timezone).date_naive()),
+                due_at <= now,
+            ),
+            (None, Some(due_date)) => (Some(due_date), due_date <= today),
+            (None, None) => (None, false),
+        };
+        if start_day == Some(today) {
+            return true;
+        }
+        return started
+            && effective_end(
+                item.due_at,
+                item.due_date,
+                item.end_at,
+                item.end_date,
+                household_timezone,
+            )
+            .is_some_and(|end| end > now);
     }
-    started
-        && effective_end(
-            item.due_at,
-            item.due_date,
-            item.end_at,
-            item.end_date,
-            household_timezone,
-        )
-        .is_some_and(|end| end > now)
+
+    let Some(end) = effective_end(
+        item.due_at,
+        item.due_date,
+        item.end_at,
+        item.end_date,
+        household_timezone,
+    ) else {
+        return false;
+    };
+    if end <= now {
+        return false;
+    }
+
+    match (item.due_at, item.due_date) {
+        (Some(due_at), _) => {
+            let start_day = due_at.with_timezone(&timezone).date_naive();
+            if start_day == target_day {
+                true
+            } else if start_day < target_day {
+                resolve_local(timezone, target_day, NaiveTime::MIN)
+                    .is_ok_and(|target_start| end > target_start)
+            } else {
+                false
+            }
+        }
+        (None, Some(due_date)) => {
+            let end_date = item.end_date.unwrap_or(due_date);
+            due_date <= target_day && end_date >= target_day
+        }
+        (None, None) => false,
+    }
 }
 
-/// Собрать снимок состава сводки в момент доставки.
+/// Собрать снимок состава стандартной сводки (утренней, ручной или вечерней)
+/// в момент доставки.
 ///
 /// Разделы совпадают с экраном списка: timed-задача со сроком в прошлом и
-/// вседневная задача с прошедшей датой — «Просрочено», остальные задачи с
-/// локальной датой получателя — «Сегодня». В составе «только мои» задачи и
-/// события фильтруются общим предикатом «мои» (у события исполнитель —
-/// участник, чьё оно). Возвращается упорядоченный снимок всех строк в порядке
-/// отрисовки; текущее состояние строк для отрисовки читает [`digest_view`].
+/// вседневная задача с прошедшей датой (`< today`) — «Просрочено», задачи на
+/// `target_day` (`today` для утренней/ручной, `today + 1` для вечерней) —
+/// «Сегодня»/«Завтра». В составе «только мои» задачи и события фильтруются
+/// общим предикатом «мои» (у события исполнитель — участник, чьё оно).
+#[allow(clippy::too_many_arguments)]
 async fn content(
     conn: &mut PgConnection,
     household_id: Uuid,
@@ -285,6 +407,7 @@ async fn content(
     scope: DigestScope,
     timezone: Tz,
     household_timezone: Tz,
+    target_day: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<Vec<DigestSnapshotItem>, sqlx::Error> {
     let mine_for = match scope {
@@ -309,17 +432,16 @@ async fn content(
     rows.sort_by_key(digest_sort_key);
 
     let today = now.with_timezone(&timezone).date_naive();
-    let mut today_items = Vec::new();
+    let mut target_items = Vec::new();
     let mut overdue_items = Vec::new();
     for row in rows {
         // Ключ вхождения строки снимка — как у напоминаний; у события ключ
         // начала вхождения считается тем же способом.
         let occurrence_key = item_occurrence_key(row.due_at, row.due_date).unwrap_or_default();
         if row.kind == ListKind::Events {
-            // Событие никогда не попадает в просроченные: прошедшее просто не
-            // показывается, а начавшееся раньше и ещё идущее — в «Сегодня».
-            if event_is_today(&row, timezone, household_timezone, today, now) {
-                today_items.push(DigestSnapshotItem {
+            // Событие никогда не попадает в просроченные.
+            if event_matches_day(&row, timezone, household_timezone, today, target_day, now) {
+                target_items.push(DigestSnapshotItem {
                     item_id: row.id,
                     section: DigestSection::Event,
                     occurrence_key,
@@ -335,8 +457,8 @@ async fn content(
                     occurrence_key,
                 });
             }
-            (Some(due_at), None) if due_at.with_timezone(&timezone).date_naive() == today => {
-                today_items.push(DigestSnapshotItem {
+            (Some(due_at), None) if due_at.with_timezone(&timezone).date_naive() == target_day => {
+                target_items.push(DigestSnapshotItem {
                     item_id: row.id,
                     section: DigestSection::Today,
                     occurrence_key,
@@ -349,8 +471,8 @@ async fn content(
                     occurrence_key,
                 });
             }
-            (None, Some(due_date)) if due_date == today => {
-                today_items.push(DigestSnapshotItem {
+            (None, Some(due_date)) if due_date == target_day => {
+                target_items.push(DigestSnapshotItem {
                     item_id: row.id,
                     section: DigestSection::Today,
                     occurrence_key,
@@ -360,57 +482,172 @@ async fn content(
         }
     }
 
-    // Порядок снимка — порядок отрисовки: «Сегодня», затем «Просрочено».
-    Ok(today_items.into_iter().chain(overdue_items).collect())
+    // Порядок снимка — порядок отрисовки: «Сегодня»/«Завтра», затем «Просрочено».
+    Ok(target_items.into_iter().chain(overdue_items).collect())
+}
+
+/// Попробовать собрать снимок сводки по сохранённому виду (`digest_view_id`).
+///
+/// Возвращает `Ok(None)` для мягкого отката к стандартной сводке, если вид не
+/// найден/недоступен пользователю или несовместим со сводкой.
+#[allow(clippy::too_many_arguments)]
+async fn content_from_saved_view(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    user_id: Uuid,
+    timezone: Tz,
+    household_timezone: Tz,
+    day: NaiveDate,
+    now: DateTime<Utc>,
+    view_id: Uuid,
+) -> Result<Option<Vec<DigestSnapshotItem>>, sqlx::Error> {
+    let view = match saved_views::get_visible(conn, household_id, view_id, Some(user_id)).await {
+        Ok(view) => view,
+        Err(DomainError::NotFound) => return Ok(None),
+        Err(err) => return Err(domain_db(err)),
+    };
+    let compatible = items::is_digest_compatible_view(conn, household_id, &view.filter)
+        .await
+        .map_err(domain_db)?;
+    if !compatible {
+        return Ok(None);
+    }
+    let hits = items::list_for_digest_view(
+        conn,
+        household_id,
+        timezone.name(),
+        household_timezone.name(),
+        now,
+        &view.filter,
+        Some(user_id),
+    )
+    .await
+    .map_err(domain_db)?;
+
+    let snapshot = hits
+        .into_iter()
+        .map(|hit| {
+            let section = if hit.list_kind == ListKind::Events {
+                DigestSection::Event
+            } else if hit.item.due_at.is_some_and(|due_at| due_at < now)
+                || hit.item.due_date.is_some_and(|due_date| due_date < day)
+            {
+                DigestSection::Overdue
+            } else {
+                DigestSection::Today
+            };
+            let occurrence_key =
+                item_occurrence_key(hit.item.due_at, hit.item.due_date).unwrap_or_default();
+            DigestSnapshotItem {
+                item_id: hit.item.id,
+                section,
+                occurrence_key,
+            }
+        })
+        .collect();
+    Ok(Some(snapshot))
 }
 
 /// Собрать сообщение сводки; содержимое собирается здесь, а не при
 /// планировании.
 ///
-/// Снимок состава и отпечаток отправленной отрисовки записываются в запись
-/// доставки в той же транзакции, что ставит сообщение в outbox (design,
-/// решения 1, 6). Отрисовка строится из только что записанного снимка и
-/// текущего состояния через [`digest_view`], поэтому отправленный HTML и
-/// `digest_hash` — один и тот же `Ui`.
+/// Снимок состава, `digest_view_id` и отпечаток отправленной отрисовки
+/// записываются в запись доставки в той же транзакции, что ставит сообщение в
+/// outbox (design, решения 1, 6). Если для запланированной (не ручной) сводки
+/// включён `digest_skip_empty` и задач/событий нет, доставка помечается `sent`
+/// с `outbox_seq = NULL` и `dismissed_at = now` и возвращается `Ok(None)`,
+/// чтобы конвейер вышел до `replace_previous` и не удалил прежнюю сводку.
 pub(crate) async fn digest_message(
     conn: &mut PgConnection,
     row: &NoticeRow,
     telegram_user_id: i64,
     now: DateTime<Utc>,
 ) -> Result<Option<String>, sqlx::Error> {
-    let snapshot = content(
-        conn,
-        row.household_id,
-        row.user_id,
-        row.settings().digest_scope,
-        row.timezone(),
-        resolved_timezone(None, row.household_timezone.as_deref()),
-        now,
-    )
-    .await?;
-    sqlx::query(
-        "UPDATE notification_deliveries
-         SET digest_items = $2, updated_at = $3
-         WHERE id = $1",
-    )
-    .bind(row.id)
-    .bind(serde_json::to_value(&snapshot).expect("digest snapshot serializes"))
-    .bind(now)
-    .execute(&mut *conn)
-    .await?;
+    let kind = digest_kind(&row.occurrence_key).unwrap_or(DigestKind::Morning);
+    let settings = row.settings();
+    let timezone = row.timezone();
+    let household_timezone = resolved_timezone(None, row.household_timezone.as_deref());
+    let today = now.with_timezone(&timezone).date_naive();
+    let target_day = if kind == DigestKind::Evening {
+        today + Duration::days(1)
+    } else {
+        today
+    };
 
-    let view = digest_view(conn, row.id).await?;
+    let (snapshot, resolved_view_id) = if kind != DigestKind::Evening
+        && let Some(view_id) = settings.digest_view_id
+    {
+        match content_from_saved_view(
+            conn,
+            row.household_id,
+            row.user_id,
+            timezone,
+            household_timezone,
+            today,
+            now,
+            view_id,
+        )
+        .await?
+        {
+            Some(snapshot) => (snapshot, Some(view_id)),
+            None => (
+                content(
+                    conn,
+                    row.household_id,
+                    row.user_id,
+                    settings.digest_scope,
+                    timezone,
+                    household_timezone,
+                    target_day,
+                    now,
+                )
+                .await?,
+                None,
+            ),
+        }
+    } else {
+        (
+            content(
+                conn,
+                row.household_id,
+                row.user_id,
+                settings.digest_scope,
+                timezone,
+                household_timezone,
+                target_day,
+                now,
+            )
+            .await?,
+            None,
+        )
+    };
+
+    if kind != DigestKind::Manual && settings.digest_skip_empty && snapshot.is_empty() {
+        sqlx::query(
+            "UPDATE notification_deliveries
+             SET status = 'sent', outbox_seq = NULL, dismissed_at = $2,
+                 digest_items = NULL, digest_view_id = NULL, updated_at = $2
+             WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(row.id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(None);
+    }
+
+    let snapshot_json = serde_json::to_value(&snapshot).expect("digest snapshot serializes");
+    let view = digest_view_with(conn, row.id, Some((&snapshot, resolved_view_id, today))).await?;
     let ui = notify::digest_ui(&view);
     let html = notify::render_notice(conn, telegram_user_id, row.household_id, &ui, now).await?;
-    sqlx::query(
-        "UPDATE notification_deliveries
-         SET digest_hash = $2, updated_at = $3
-         WHERE id = $1",
+    notifications::set_digest_snapshot(
+        conn,
+        row.id,
+        &snapshot_json,
+        &notify::ui_fingerprint(&ui),
+        resolved_view_id,
+        now,
     )
-    .bind(row.id)
-    .bind(notify::ui_fingerprint(&ui))
-    .bind(now)
-    .execute(&mut *conn)
     .await?;
     Ok(Some(html))
 }
@@ -419,8 +656,10 @@ pub(crate) async fn digest_message(
 #[derive(FromRow)]
 struct DigestDelivery {
     digest_items: Option<serde_json::Value>,
+    digest_view_id: Option<Uuid>,
     occurrence_key: String,
     created_at: DateTime<Utc>,
+    outbox_created_at: Option<DateTime<Utc>>,
     user_id: Uuid,
     household_id: Uuid,
     user_timezone: Option<String>,
@@ -460,18 +699,31 @@ struct ViewItem {
 /// снимка сразу (`= ANY`), не по одной на строку.
 ///
 /// Функция не принимает «сейчас» и не зависит от текущего времени: день
-/// сводки берётся из ключа доставки, все подписи относительны к нему, поэтому
-/// отпечаток отрисовки не меняется с течением времени и полночь не вызывает
-/// правок (design, решение 5).
+/// доставки берётся из `outbox.created_at` (фиксируется в момент постановки
+/// сводки в outbox, что согласовано с выборкой [`digest_message`] даже при
+/// переносе тихими часами через полночь) с откатом на дату ключа доставки;
+/// все подписи относительны к этому дню, поэтому отпечаток отрисовки не
+/// меняется с течением времени и полночь не вызывает правок (design, решение 5).
 pub async fn digest_view(
     conn: &mut PgConnection,
     delivery_id: Uuid,
 ) -> Result<notify::DigestView, sqlx::Error> {
+    digest_view_with(conn, delivery_id, None).await
+}
+
+async fn digest_view_with(
+    conn: &mut PgConnection,
+    delivery_id: Uuid,
+    pending_snapshot: Option<(&[DigestSnapshotItem], Option<Uuid>, NaiveDate)>,
+) -> Result<notify::DigestView, sqlx::Error> {
     let delivery: DigestDelivery = sqlx::query_as(
-        "SELECT d.digest_items, d.occurrence_key, d.created_at, d.user_id, d.household_id,
+        "SELECT d.digest_items, d.digest_view_id, d.occurrence_key, d.created_at,
+                o.created_at AS outbox_created_at,
+                d.user_id, d.household_id,
                 u.timezone AS user_timezone, u.settings, u.role,
                 h.timezone AS household_timezone
          FROM notification_deliveries d
+         LEFT JOIN outbox o ON o.seq = d.outbox_seq
          JOIN users u ON u.id = d.user_id
          JOIN households h ON h.id = d.household_id
          WHERE d.id = $1",
@@ -484,16 +736,54 @@ pub async fn digest_view(
         delivery.user_timezone.as_deref(),
         Some(&delivery.household_timezone),
     );
-    // Признак ручной сводки — суффикс `#manual`, день — дата ключа до
-    // суффикса (design, решение 7); разбор общий с планировщиком.
-    let manual = digest_key_manual(&delivery.occurrence_key);
-    let day = digest_key_date(&delivery.occurrence_key)
+    let kind = digest_kind(&delivery.occurrence_key).unwrap_or(DigestKind::Morning);
+    let (snapshot_owned, effective_view_id, delivery_day) = match pending_snapshot {
+        Some((_, view_id, day)) => (None, view_id, Some(day)),
+        None => (
+            Some(
+                delivery
+                    .digest_items
+                    .map(|value| {
+                        serde_json::from_value::<Vec<DigestSnapshotItem>>(value).unwrap_or_default()
+                    })
+                    .unwrap_or_default(),
+            ),
+            delivery.digest_view_id,
+            None,
+        ),
+    };
+    let snapshot: &[DigestSnapshotItem] = match (pending_snapshot, snapshot_owned.as_deref()) {
+        (Some((snap, _, _)), _) => snap,
+        (None, Some(snap)) => snap,
+        (None, None) => &[],
+    };
+    let day = delivery_day
+        .or_else(|| {
+            delivery
+                .outbox_created_at
+                .map(|ts| ts.with_timezone(&timezone).date_naive())
+        })
+        .or_else(|| digest_key_date(&delivery.occurrence_key))
         .unwrap_or_else(|| delivery.created_at.with_timezone(&timezone).date_naive());
+    let target_day = if kind == DigestKind::Evening {
+        day + Duration::days(1)
+    } else {
+        day
+    };
+    let saved_view = if kind != DigestKind::Evening
+        && let Some(view_id) = effective_view_id
+    {
+        match saved_views::get_visible(conn, delivery.household_id, view_id, Some(delivery.user_id))
+            .await
+        {
+            Ok(view) => Some((view.id, view.name)),
+            Err(DomainError::NotFound) => None,
+            Err(err) => return Err(domain_db(err)),
+        }
+    } else {
+        None
+    };
     let scope = NotificationSettings::from_settings(&delivery.settings).digest_scope;
-    let snapshot: Vec<DigestSnapshotItem> = delivery
-        .digest_items
-        .map(|value| serde_json::from_value(value).unwrap_or_default())
-        .unwrap_or_default();
 
     let item_ids: Vec<Uuid> = snapshot.iter().map(|line| line.item_id).collect();
     let items: Vec<ViewItem> = sqlx::query_as(
@@ -531,11 +821,14 @@ pub async fn digest_view(
     let member = |user_id: Uuid| members.iter().find(|member| member.id == user_id);
 
     let mut lines = Vec::new();
-    for line in &snapshot {
+    for line in snapshot {
         let item = items.get(&line.item_id);
         // Фильтр состава по текущему исполнителю/участнику — то же правило,
         // что items::mine_predicate у content: назначена получателю или общая.
-        if scope == DigestScope::Mine
+        // Для сводки по сохранённому виду фильтр `Mine` не накладывается:
+        // строки уже отобраны фильтром вида.
+        if saved_view.is_none()
+            && scope == DigestScope::Mine
             && !item.is_none_or(|item| {
                 item.assignee_user_id
                     .is_none_or(|assignee| assignee == delivery.user_id)
@@ -562,7 +855,7 @@ pub async fn digest_view(
             let item = item.expect("item checked");
             notify::DigestLineState::Event {
                 title,
-                when: snapshot_event_when(&line.occurrence_key, item, timezone, day),
+                when: snapshot_event_when(&line.occurrence_key, item, timezone, day, target_day),
             }
         } else {
             let item = item.expect("item checked");
@@ -674,12 +967,10 @@ pub async fn digest_view(
 
     Ok(notify::DigestView {
         delivery_id,
-        kind: if manual {
-            notify::DigestKind::Manual
-        } else {
-            notify::DigestKind::Morning
-        },
+        kind,
         day,
+        target_day,
+        saved_view,
         timezone,
         scope,
         recipient_id: delivery.user_id,
@@ -709,8 +1000,15 @@ fn occurrence_matches(
 /// Время события для строки сводки: начало — из ключа снимка, а не из
 /// текущего срока (повторяющееся событие, сдвинутое на следующее вхождение,
 /// остаётся со своим временем); длительность — из текущего состояния.
-/// Подписи относительны к дню сводки.
-fn snapshot_event_when(key: &str, item: &ViewItem, timezone: Tz, day: NaiveDate) -> String {
+/// Подписи дат относительны к дню доставки `day`, а сокращение однодневного
+/// события (без даты) — к целевому дню `target_day`.
+fn snapshot_event_when(
+    key: &str,
+    item: &ViewItem,
+    timezone: Tz,
+    day: NaiveDate,
+    target_day: NaiveDate,
+) -> String {
     if let Some(date) = key.strip_prefix("date:") {
         let Ok(start_date) = NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
             return String::new();
@@ -725,7 +1023,7 @@ fn snapshot_event_when(key: &str, item: &ViewItem, timezone: Tz, day: NaiveDate)
                 ru::date_label(start_date, day),
                 ru::date_label(end, day)
             ),
-            _ if start_date == day => ru::ALL_DAY.to_owned(),
+            _ if start_date == target_day => ru::ALL_DAY.to_owned(),
             _ => ru::date_label(start_date, day),
         };
     }
@@ -739,7 +1037,7 @@ fn snapshot_event_when(key: &str, item: &ViewItem, timezone: Tz, day: NaiveDate)
     };
     let start_local = start.with_timezone(&timezone);
     let start_day = start_local.date_naive();
-    let prefix = if start_day == day {
+    let prefix = if start_day == target_day {
         String::new()
     } else {
         format!("{}, ", ru::date_label(start_day, day))
