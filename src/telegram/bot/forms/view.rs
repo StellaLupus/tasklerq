@@ -70,7 +70,7 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
 
     match form {
         Form::Onboarding { name, .. } => Ok(onboarding::view(name.as_deref())),
-        Form::Editor(editor_form) => editor::view(ctx, editor_form).await,
+        Form::Editor(editor_form) => Box::pin(editor::view(ctx, editor_form)).await,
         Form::LegacyEdit => Ok(Ui::new()
             .heading("Правка устарела")
             .text("Начнём заново?")
@@ -198,6 +198,8 @@ pub(super) fn prompt_title(step: Step, kind: ListKind) -> &'static str {
         Step::Quantity => "Сколько?",
         Step::Unit => "В чём измерять?",
         Step::Category => "Отдел",
+        Step::Reminder => "Напоминания",
+        Step::RemindAtText => "Точное время напоминания",
         Step::Notes if events => "Заметка",
         Step::Notes => "Описание",
     }
@@ -216,6 +218,10 @@ pub(super) fn prompt_hint(step: Step, draft: &ItemDraft) -> String {
         Step::Interval => "Отправьте число от 1 до 365 или выберите вариант.".to_owned(),
         Step::Quantity => "Отправьте число, например 2 или 1,5.".to_owned(),
         Step::Unit => "Выберите единицу или отправьте свою (до 16 символов).".to_owned(),
+        Step::RemindAtText => format!(
+            "{} Если указать только дату, подставится время напоминаний без срока.",
+            ru::DUE_HINT
+        ),
         Step::Notes => "Отправьте текст описания. Чтобы убрать — отправьте «-».".to_owned(),
         _ => String::new(),
     }
@@ -381,6 +387,8 @@ pub(super) async fn choice_buttons(
         | Step::Quantity
         | Step::Unit
         | Step::Category
+        | Step::Reminder
+        | Step::RemindAtText
         | Step::Notes => {}
     }
     Ok(ui)

@@ -3,23 +3,25 @@
 
 use std::collections::BTreeSet;
 
+use chrono::NaiveTime;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::models::{
-    Field, Item, ItemPatch, ListKind, MonthRule, Recurrence, RecurrenceFreq,
+    Field, Item, ItemPatch, ItemReminderMode, ListKind, MonthRule, Recurrence, RecurrenceFreq,
 };
 use crate::domain::recurrence::rule_changed;
+use crate::domain::settings::{NotificationSettings, parse_hhmm};
 use crate::domain::validation::validate_new_item;
 use crate::storage::repositories::{items, lists, shopping, users};
 use crate::telegram::rich::Button;
 use crate::telegram::ru;
 
-use super::state::{apply_choice, apply_text, today};
+use super::state::{apply_choice, apply_remind_at_text, apply_text, today};
 use super::view::{choice_buttons, prompt_hint, prompt_title, units_row};
 use crate::telegram::bot::card::{
     describe_recurrence_draft, parent_crumb_name, parent_crumb_name_or_list, parent_is_list,
-    priority_label,
+    priority_label, reminder_summary,
 };
 use crate::telegram::bot::model::{
     Action, Choice, Duplicate, Editor, EditorField, EditorTarget, Form, FormAct, ItemDraft,
@@ -78,7 +80,7 @@ impl Editor {
 pub(super) async fn show(ctx: &mut Ctx<'_>, editor: Editor) -> Result<(), Fail> {
     let screen = editor.screen();
     super::put(ctx, &Form::Editor(editor)).await?;
-    ctx.present(screen).await
+    Box::pin(ctx.present(screen)).await
 }
 
 /// Экран редактора из `telegram_views`: живое состояние или «устарела».
@@ -169,8 +171,8 @@ pub async fn view(ctx: &mut Ctx<'_>, editor: Editor) -> Result<Ui, Fail> {
         return Ok(duplicate_screen(&editor, duplicate));
     }
     match editor.field {
-        Some(step) => field_view(ctx, &editor, step).await,
-        None => main_view(ctx, &editor).await,
+        Some(step) => Box::pin(field_view(ctx, &editor, step)).await,
+        None => Box::pin(main_view(ctx, &editor)).await,
     }
 }
 
@@ -237,11 +239,14 @@ async fn main_view(ctx: &mut Ctx<'_>, editor: &Editor) -> Result<Ui, Fail> {
             .row(vec![
                 field_button("🏷 Теги", Step::Tags),
                 field_button("📝 Заметка", Step::Notes),
-            ])
-            .row(vec![
-                field_button("📋 Список", Step::List),
-                field_button("✏️ Название", Step::Title),
             ]);
+        if !editor.is_draft_item() {
+            ui = ui.row(vec![field_button("🔔 Напоминания", Step::Reminder)]);
+        }
+        ui = ui.row(vec![
+            field_button("📋 Список", Step::List),
+            field_button("✏️ Название", Step::Title),
+        ]);
     } else if shopping_like {
         ui = ui.row(vec![
             field_button("🔢 Количество", Step::Quantity),
@@ -272,12 +277,15 @@ async fn main_view(ctx: &mut Ctx<'_>, editor: &Editor) -> Result<Ui, Fail> {
             .row(vec![
                 field_button("🧩 Подзадачи", Step::Subtasks),
                 field_button("🔁 Повторение", Step::Recurrence),
-            ])
-            .row(vec![
-                field_button("📝 Описание", Step::Notes),
-                field_button("📋 Список", Step::List),
-                field_button("✏️ Название", Step::Title),
             ]);
+        if !editor.is_draft_item() {
+            ui = ui.row(vec![field_button("🔔 Напоминания", Step::Reminder)]);
+        }
+        ui = ui.row(vec![
+            field_button("📝 Описание", Step::Notes),
+            field_button("📋 Список", Step::List),
+            field_button("✏️ Название", Step::Title),
+        ]);
     }
 
     ui = ui.row(vec![button("💾 Сохранить", FormAct::Save)]);
@@ -367,6 +375,9 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
         Step::Recurrence => {
             ui = recurrence_buttons(ui, editor);
         }
+        Step::Reminder => {
+            ui = reminder_buttons(ui, editor);
+        }
         Step::Quantity => {
             ui = ui.row(vec![
                 choice("1", Choice::Quantity(1.0)),
@@ -433,12 +444,13 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
         | Step::NewTag
         | Step::Weekdays
         | Step::MonthRule
+        | Step::RemindAtText
         | Step::Notes => {}
     }
 
     if matches!(
         step,
-        Step::Tags | Step::Subtasks | Step::Weekdays | Step::Recurrence
+        Step::Tags | Step::Subtasks | Step::Weekdays | Step::Recurrence | Step::Reminder
     ) {
         ui = ui.row(vec![button(ru::APPLY_BUTTON, FormAct::Done)]);
     }
@@ -458,6 +470,92 @@ async fn field_view(ctx: &mut Ctx<'_>, editor: &Editor, step: Step) -> Result<Ui
         ));
     }
     Ok(ui.row(footer))
+}
+
+/// Пресеты смещений напоминаний (до 7 дней), минуты.
+const REMINDER_OFFSET_PRESETS: [u16; 8] = [5, 15, 30, 60, 180, 1440, 4320, 10_080];
+
+fn reminder_buttons(mut ui: Ui, editor: &Editor) -> Ui {
+    let draft = &editor.draft;
+    let mark = |mode: ItemReminderMode| {
+        if draft.reminder_mode == mode {
+            "● "
+        } else {
+            ""
+        }
+    };
+    ui = ui
+        .row(vec![
+            choice(
+                format!("{}По настройкам", mark(ItemReminderMode::Default)),
+                Choice::ReminderMode(ItemReminderMode::Default),
+            ),
+            choice(
+                format!("{}Без напоминаний", mark(ItemReminderMode::Mute)),
+                Choice::ReminderMode(ItemReminderMode::Mute),
+            ),
+        ])
+        .row(vec![choice(
+            format!("{}Свои пороги", mark(ItemReminderMode::Custom)),
+            Choice::ReminderMode(ItemReminderMode::Custom),
+        )]);
+
+    if draft.reminder_mode == ItemReminderMode::Custom {
+        for chunk in REMINDER_OFFSET_PRESETS.chunks(3) {
+            ui = ui.row(
+                chunk
+                    .iter()
+                    .map(|&minutes| {
+                        let m = if draft.reminder_offsets.contains(&minutes) {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        choice(
+                            format!("{m}{}", ru::lead_time_label(minutes)),
+                            Choice::ReminderOffsetToggle(minutes),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        let non_preset: Vec<u16> = draft
+            .reminder_offsets
+            .iter()
+            .copied()
+            .filter(|m| !REMINDER_OFFSET_PRESETS.contains(m))
+            .collect();
+        for chunk in non_preset.chunks(3) {
+            ui = ui.row(
+                chunk
+                    .iter()
+                    .map(|&minutes| {
+                        choice(
+                            format!("✓ {}", ru::lead_time_label(minutes)),
+                            Choice::ReminderOffsetToggle(minutes),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    if draft.reminder_mode != ItemReminderMode::Mute {
+        let mut row = vec![button("⏰ Точное время", FormAct::Go(Step::RemindAtText))];
+        if draft.remind_at.is_some() {
+            row.push(choice("✖ Убрать время", Choice::RemindAtClear));
+        }
+        ui = ui.row(row);
+    }
+
+    ui
+}
+
+fn reminder_draft_problem(draft: &ItemDraft) -> Option<String> {
+    if draft.reminder_mode == ItemReminderMode::Custom && draft.reminder_offsets.is_empty() {
+        return Some("Выберите хотя бы один порог или смените режим напоминаний.".to_owned());
+    }
+    None
 }
 
 fn recurrence_buttons(mut ui: Ui, editor: &Editor) -> Ui {
@@ -595,6 +693,17 @@ async fn values(ctx: &mut Ctx<'_>, editor: &Editor, kind: ListKind) -> Result<Ve
                 .as_deref()
                 .map_or_else(|| "—".to_owned(), |notes| clip(notes, 60))
         ));
+        if !editor.is_draft_item() {
+            let summary = reminder_summary(
+                draft.reminder_mode,
+                &draft.reminder_offsets,
+                draft.remind_at,
+                ctx.tz,
+                ctx.now,
+            )
+            .unwrap_or_else(|| "по настройкам".to_owned());
+            lines.push(format!("Напоминания: {summary}"));
+        }
     } else {
         let (due_at, due_date) = draft.due(ctx.tz)?;
         match ru::due_label(due_at, due_date, ctx.tz, ctx.now) {
@@ -633,6 +742,17 @@ async fn values(ctx: &mut Ctx<'_>, editor: &Editor, kind: ListKind) -> Result<Ve
                 .as_ref()
                 .map_or_else(|| "нет".to_owned(), describe_recurrence_draft)
         ));
+        if !editor.is_draft_item() {
+            let summary = reminder_summary(
+                draft.reminder_mode,
+                &draft.reminder_offsets,
+                draft.remind_at,
+                ctx.tz,
+                ctx.now,
+            )
+            .unwrap_or_else(|| "по настройкам".to_owned());
+            lines.push(format!("Напоминания: {summary}"));
+        }
         lines.push(format!(
             "Описание: {}",
             draft
@@ -693,7 +813,24 @@ fn value_eq(
             crate::domain::models::Field::Null => snapshot.category_id.is_none(),
             crate::domain::models::Field::Value(id) => snapshot.category_id == Some(id),
         },
+        EditorField::Reminder => {
+            draft.reminder_mode == snapshot.reminder_mode
+                && normalized_reminder_offsets(draft.reminder_mode, &draft.reminder_offsets)
+                    == snapshot.reminder_offsets.as_deref().map(sorted_offsets)
+                && draft.remind_at == snapshot.remind_at
+        }
     })
+}
+
+fn sorted_offsets(offsets: &[u16]) -> Vec<u16> {
+    let mut v = offsets.to_vec();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v.dedup();
+    v
+}
+
+fn normalized_reminder_offsets(mode: ItemReminderMode, offsets: &[u16]) -> Option<Vec<u16>> {
+    (mode == ItemReminderMode::Custom).then(|| sorted_offsets(offsets))
 }
 
 fn sorted(tags: &[String]) -> Vec<String> {
@@ -749,6 +886,11 @@ fn current_differs(field: EditorField, current: &ItemSnapshot, base: &ItemSnapsh
         EditorField::Quantity => current.quantity != base.quantity,
         EditorField::Unit => current.unit != base.unit,
         EditorField::Category => current.category_id != base.category_id,
+        EditorField::Reminder => {
+            current.reminder_mode != base.reminder_mode
+                || current.reminder_offsets != base.reminder_offsets
+                || current.remind_at != base.remind_at
+        }
     }
 }
 
@@ -797,6 +939,11 @@ fn adopt(base: &mut ItemSnapshot, seen: &ItemSnapshot, field: EditorField) {
         EditorField::Quantity => base.quantity = seen.quantity,
         EditorField::Unit => base.unit.clone_from(&seen.unit),
         EditorField::Category => base.category_id = seen.category_id,
+        EditorField::Reminder => {
+            base.reminder_mode = seen.reminder_mode;
+            base.reminder_offsets.clone_from(&seen.reminder_offsets);
+            base.remind_at = seen.remind_at;
+        }
     }
 }
 
@@ -834,6 +981,13 @@ fn restore(
                 crate::domain::models::Field::Null,
                 crate::domain::models::Field::Value,
             );
+        }
+        EditorField::Reminder => {
+            draft.reminder_mode = seen_draft.reminder_mode;
+            draft
+                .reminder_offsets
+                .clone_from(&seen_draft.reminder_offsets);
+            draft.remind_at = seen_draft.remind_at;
         }
     }
 }
@@ -879,6 +1033,13 @@ async fn save_item(
     if let Some((message, field)) = event_draft_problem(&editor, list.kind, ctx.tz)? {
         editor.error = Some(message);
         editor.field = field;
+        return show(ctx, editor).await;
+    }
+    if matches!(list.kind, ListKind::Tasks | ListKind::Events)
+        && let Some(message) = reminder_draft_problem(&editor.draft)
+    {
+        editor.error = Some(message);
+        editor.field = Some(Step::Reminder);
         return show(ctx, editor).await;
     }
     let back = editor.back();
@@ -977,6 +1138,11 @@ async fn save_new(
     if let Some((message, field)) = event_draft_problem(&editor, list.kind, ctx.tz)? {
         editor.error = Some(message);
         editor.field = field;
+        return show(ctx, editor).await;
+    }
+    if !shopping && let Some(message) = reminder_draft_problem(&editor.draft) {
+        editor.error = Some(message);
+        editor.field = Some(Step::Reminder);
         return show(ctx, editor).await;
     }
     let (due_at, due_date) = editor.draft.due(ctx.tz)?;
@@ -1235,6 +1401,11 @@ async fn write(
             EditorField::Category => {
                 if target_list.kind == ListKind::Shopping {
                     patch.category_id = editor.draft.category_id.clone();
+                }
+            }
+            EditorField::Reminder => {
+                if matches!(target_list.kind, ListKind::Tasks | ListKind::Events) {
+                    merge(&mut patch, editor.draft.patch_for(Step::Reminder, ctx.tz)?);
                 }
             }
             _ => merge(&mut patch, editor.draft.patch_for(field.step(), ctx.tz)?),
@@ -1513,6 +1684,7 @@ fn field_title(field: EditorField) -> &'static str {
         EditorField::Quantity => "Количество",
         EditorField::Unit => "Единица",
         EditorField::Category => "Отдел",
+        EditorField::Reminder => "Напоминания",
     }
 }
 
@@ -1584,6 +1756,14 @@ async fn field_value(
         ),
         EditorField::Unit => draft.unit.clone().unwrap_or_else(|| "шт".to_owned()),
         EditorField::Category => category_label(ctx, &draft.category_id).await?,
+        EditorField::Reminder => reminder_summary(
+            draft.reminder_mode,
+            &draft.reminder_offsets,
+            draft.remind_at,
+            ctx.tz,
+            ctx.now,
+        )
+        .unwrap_or_else(|| "по настройкам".to_owned()),
     })
 }
 
@@ -1613,9 +1793,17 @@ pub(super) async fn on_text(ctx: &mut Ctx<'_>, mut editor: Editor, text: &str) -
         return show(ctx, editor).await;
     }
 
-    let today = today(ctx);
-    let now_time = ctx.now.with_timezone(&ctx.tz).time();
-    match apply_text(step, &mut editor.draft, text, today, now_time) {
+    let applied = if step == Step::RemindAtText {
+        let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
+        let all_day_time = parse_hhmm(&settings.all_day_time, "all_day_time")
+            .unwrap_or_else(|_| NaiveTime::from_hms_opt(9, 0, 0).expect("09:00"));
+        apply_remind_at_text(&mut editor.draft, text, all_day_time, ctx.tz, ctx.now)
+    } else {
+        let today = today(ctx);
+        let now_time = ctx.now.with_timezone(&ctx.tz).time();
+        apply_text(step, &mut editor.draft, text, today, now_time)
+    };
+    match applied {
         Ok(()) => {
             if let Some(field) = EditorField::from_step(step) {
                 editor.touched.insert(field);
@@ -1631,9 +1819,10 @@ pub(super) async fn on_text(ctx: &mut Ctx<'_>, mut editor: Editor, text: &str) -
                     editor.field = Some(Step::Subtasks);
                     editor.field_back = None;
                 }
-                // Произвольный интервал вводится с подэкрана повторения:
-                // после ввода возвращаемся туда, чтобы нажать «Применить».
-                Step::Interval => {
+                // Произвольный интервал и точное время напоминания вводятся с
+                // подэкрана поля: после ввода возвращаемся туда, чтобы нажать
+                // «Применить».
+                Step::Interval | Step::RemindAtText => {
                     if let Some(parent) = editor.field_back.take() {
                         editor.field = Some(parent);
                     } else {
@@ -1709,6 +1898,12 @@ pub(super) async fn on_action(
             show(ctx, editor).await
         }
         FormAct::Done => {
+            if editor.field == Some(Step::Reminder)
+                && let Some(message) = reminder_draft_problem(&editor.draft)
+            {
+                editor.error = Some(message);
+                return show(ctx, editor).await;
+            }
             if let Some(step) = editor.field
                 && let Some(field) = EditorField::from_step(step)
             {
@@ -1753,6 +1948,7 @@ pub(super) async fn on_action(
                             | Step::Weekdays
                             | Step::MonthRule
                             | Step::Recurrence
+                            | Step::Reminder
                     );
                     if multi {
                         editor.error = None;
@@ -1817,14 +2013,21 @@ fn switch_list(editor: &mut Editor, list: &crate::domain::models::List) {
             editor.draft.tags.clear();
             editor.draft.subtasks.clear();
             editor.draft.recurrence = None;
+            editor.draft.reminder_mode = ItemReminderMode::Default;
+            editor.draft.reminder_offsets.clear();
+            editor.draft.remind_at = None;
             for field in [
                 EditorField::Due,
                 EditorField::Priority,
                 EditorField::Tags,
                 EditorField::Subtasks,
                 EditorField::Recurrence,
+                EditorField::Reminder,
             ] {
                 editor.touched.remove(&field);
+            }
+            if matches!(editor.field, Some(Step::Reminder | Step::RemindAtText)) {
+                editor.field = None;
             }
         } else {
             editor.draft.quantity = None;
@@ -1909,6 +2112,9 @@ mod tests {
             quantity: None,
             unit: None,
             category_id: None,
+            reminder_mode: ItemReminderMode::Default,
+            reminder_offsets: None,
+            remind_at: None,
         }
     }
 
@@ -2343,5 +2549,147 @@ mod tests {
         // Adopting current updates base.category_id.
         adopt(&mut base, &current, EditorField::Category);
         assert_eq!(base.category_id, Some(cat_c));
+    }
+
+    #[test]
+    fn switch_list_from_tasks_or_events_to_shopping_or_checklist_clears_reminders() {
+        let remind_at = chrono::DateTime::parse_from_rfc3339("2026-11-15T12:00:00Z")
+            .expect("dt")
+            .with_timezone(&chrono::Utc);
+        for from_kind in [ListKind::Tasks, ListKind::Events] {
+            for to_kind in [ListKind::Shopping, ListKind::Checklist] {
+                let target_list = crate::domain::models::List {
+                    id: Uuid::now_v7(),
+                    household_id: Uuid::nil(),
+                    name: "Покупки".into(),
+                    kind: to_kind,
+                    is_default: false,
+                    is_archived: false,
+                    position: 1,
+                    created_at: chrono::DateTime::UNIX_EPOCH,
+                    updated_at: chrono::DateTime::UNIX_EPOCH,
+                    deleted_at: None,
+                };
+                let mut editor = Editor {
+                    target: EditorTarget::New {
+                        kind: from_kind,
+                        back: Screen::Menu,
+                    },
+                    draft: ItemDraft {
+                        title: "Молоко".into(),
+                        reminder_mode: ItemReminderMode::Custom,
+                        reminder_offsets: vec![60, 15],
+                        remind_at: Some(remind_at),
+                        ..ItemDraft::default()
+                    },
+                    touched: BTreeSet::from([EditorField::Reminder, EditorField::Title]),
+                    field: Some(Step::Reminder),
+                    field_back: None,
+                    field_backup: None,
+                    list_id: Uuid::nil(),
+                    error: None,
+                    conflict: None,
+                    conflict_seen: None,
+                    duplicate: None,
+                    category_page: 0,
+                };
+
+                switch_list(&mut editor, &target_list);
+
+                assert_eq!(editor.draft.reminder_mode, ItemReminderMode::Default);
+                assert!(editor.draft.reminder_offsets.is_empty());
+                assert_eq!(editor.draft.remind_at, None);
+                assert!(!editor.touched.contains(&EditorField::Reminder));
+                assert!(editor.touched.contains(&EditorField::Title));
+                assert_eq!(editor.field, None);
+            }
+        }
+    }
+
+    #[test]
+    fn reminder_participates_in_merge_and_conflict_resolution() {
+        let at_a = chrono::DateTime::parse_from_rfc3339("2026-11-15T10:00:00Z")
+            .expect("dt")
+            .with_timezone(&chrono::Utc);
+        let at_b = chrono::DateTime::parse_from_rfc3339("2026-11-15T12:00:00Z")
+            .expect("dt")
+            .with_timezone(&chrono::Utc);
+        let at_c = chrono::DateTime::parse_from_rfc3339("2026-11-15T14:00:00Z")
+            .expect("dt")
+            .with_timezone(&chrono::Utc);
+
+        // 1. merge() forwards non-missing reminder fields and preserves target when Missing.
+        let mut target = ItemPatch::default();
+        merge(
+            &mut target,
+            ItemPatch {
+                reminder_mode: Field::Value(ItemReminderMode::Custom),
+                reminder_offsets: Field::Value(vec![60, 15]),
+                remind_at: Field::Value(at_b),
+                ..ItemPatch::default()
+            },
+        );
+        assert_eq!(target.reminder_mode, Field::Value(ItemReminderMode::Custom));
+        assert_eq!(target.reminder_offsets, Field::Value(vec![60, 15]));
+        assert_eq!(target.remind_at, Field::Value(at_b));
+
+        merge(&mut target, ItemPatch::default());
+        assert_eq!(target.reminder_mode, Field::Value(ItemReminderMode::Custom));
+        assert_eq!(target.reminder_offsets, Field::Value(vec![60, 15]));
+        assert_eq!(target.remind_at, Field::Value(at_b));
+
+        merge(
+            &mut target,
+            ItemPatch {
+                reminder_mode: Field::Value(ItemReminderMode::Default),
+                remind_at: Field::Null,
+                ..ItemPatch::default()
+            },
+        );
+        assert_eq!(
+            target.reminder_mode,
+            Field::Value(ItemReminderMode::Default)
+        );
+        assert_eq!(target.remind_at, Field::Null);
+
+        // 2. conflicts() detects concurrent reminder change; restore() and adopt() update all 3 fields.
+        let mut base = snapshot();
+        base.reminder_mode = ItemReminderMode::Custom;
+        base.reminder_offsets = Some(vec![60]);
+        base.remind_at = Some(at_a);
+
+        let mut current = base.clone();
+        current.reminder_mode = ItemReminderMode::Custom;
+        current.reminder_offsets = Some(vec![1440, 30]);
+        current.remind_at = Some(at_c);
+
+        let mut ours = draft();
+        ours.reminder_mode = ItemReminderMode::Custom;
+        ours.reminder_offsets = vec![60, 15];
+        ours.remind_at = Some(at_b);
+
+        let mut editor = editor_with(ours, &base, &[EditorField::Reminder]);
+        let changed = changed_fields(&editor, &base, chrono_tz::UTC).expect("changed");
+        assert!(changed.contains(&EditorField::Reminder));
+        let found =
+            conflicts(&editor, &current, &base, &changed, chrono_tz::UTC).expect("conflicts");
+        assert_eq!(found, BTreeSet::from([EditorField::Reminder]));
+
+        let current_draft = ItemDraft::from_snapshot(&current, chrono_tz::UTC);
+        restore(
+            &mut editor.draft,
+            &mut editor.list_id,
+            &current,
+            &current_draft,
+            EditorField::Reminder,
+        );
+        assert_eq!(editor.draft.reminder_mode, ItemReminderMode::Custom);
+        assert_eq!(editor.draft.reminder_offsets, vec![1440, 30]);
+        assert_eq!(editor.draft.remind_at, Some(at_c));
+
+        adopt(&mut base, &current, EditorField::Reminder);
+        assert_eq!(base.reminder_mode, ItemReminderMode::Custom);
+        assert_eq!(base.reminder_offsets, Some(vec![1440, 30]));
+        assert_eq!(base.remind_at, Some(at_c));
     }
 }

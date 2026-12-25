@@ -1037,6 +1037,9 @@ fn seed(raw: &RawItem, view: &DraftView) -> ItemDraft {
         } else {
             Field::Missing
         },
+        reminder_mode: crate::domain::models::ItemReminderMode::Default,
+        reminder_offsets: Vec::new(),
+        remind_at: None,
     }
 }
 

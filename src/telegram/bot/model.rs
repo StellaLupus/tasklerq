@@ -17,8 +17,8 @@ use crate::domain::error::DomainError;
 use crate::domain::events::end_day;
 use crate::domain::first_contact::FirstContact;
 use crate::domain::models::{
-    Field, Item, ItemPatch, ItemPriority, ItemStatus, ListKind, MonthRule, NewItem, Recurrence,
-    RecurrenceFreq, RecurrenceInput, SubtaskInput,
+    Field, Item, ItemPatch, ItemPriority, ItemReminderMode, ItemStatus, ListKind, MonthRule,
+    NewItem, Recurrence, RecurrenceFreq, RecurrenceInput, SubtaskInput,
 };
 use crate::domain::recurrence::resolve_local;
 use crate::domain::search::{
@@ -799,6 +799,10 @@ pub enum Step {
     Unit,
     /// Отдел покупки.
     Category,
+    /// Напоминания элемента.
+    Reminder,
+    /// Ввод точного времени напоминания текстом.
+    RemindAtText,
     /// Заметка.
     Notes,
 }
@@ -816,6 +820,7 @@ impl Step {
                 | Self::Interval
                 | Self::Quantity
                 | Self::Unit
+                | Self::RemindAtText
                 | Self::Notes
         )
     }
@@ -855,6 +860,8 @@ pub enum EditorField {
     Unit,
     /// Отдел покупки.
     Category,
+    /// Напоминания элемента.
+    Reminder,
 }
 
 impl EditorField {
@@ -876,6 +883,7 @@ impl EditorField {
             Step::Quantity => Some(Self::Quantity),
             Step::Unit => Some(Self::Unit),
             Step::Category => Some(Self::Category),
+            Step::Reminder | Step::RemindAtText => Some(Self::Reminder),
         }
     }
 
@@ -895,6 +903,7 @@ impl EditorField {
             Self::Quantity => Step::Quantity,
             Self::Unit => Step::Unit,
             Self::Category => Step::Category,
+            Self::Reminder => Step::Reminder,
         }
     }
 }
@@ -935,6 +944,15 @@ pub struct ItemSnapshot {
     /// Отдел покупки.
     #[serde(default)]
     pub category_id: Option<Uuid>,
+    /// Режим индивидуальных напоминаний.
+    #[serde(default)]
+    pub reminder_mode: ItemReminderMode,
+    /// Пользовательские смещения напоминаний (минуты).
+    #[serde(default)]
+    pub reminder_offsets: Option<Vec<u16>>,
+    /// Точное время разового напоминания.
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
 }
 
 impl ItemSnapshot {
@@ -963,6 +981,9 @@ impl ItemSnapshot {
             quantity: item.quantity,
             unit: item.unit.clone(),
             category_id: item.category_id,
+            reminder_mode: item.reminder_mode,
+            reminder_offsets: item.reminder_offsets.clone(),
+            remind_at: item.remind_at,
         }
     }
 }
@@ -1040,6 +1061,12 @@ pub enum Choice {
     Unit(String),
     /// Отдел покупки (`None` — «Без категории»).
     Category(Option<Uuid>),
+    /// Режим напоминаний элемента (`default` / `mute` / `custom`).
+    ReminderMode(ItemReminderMode),
+    /// Переключить пресет смещения напоминаний элемента (минуты).
+    ReminderOffsetToggle(u16),
+    /// Убрать точное время напоминания (`remind_at = None`).
+    RemindAtClear,
 }
 
 /// Управление формой.
@@ -2074,6 +2101,15 @@ pub struct ItemDraft {
     /// Отдел покупки (`Missing` — автокатегоризация, `Null` — без категории).
     #[serde(default, skip_serializing_if = "Field::is_missing")]
     pub category_id: Field<Uuid>,
+    /// Режим индивидуальных напоминаний.
+    #[serde(default)]
+    pub reminder_mode: ItemReminderMode,
+    /// Пользовательские смещения напоминаний для режима `Custom` (минуты).
+    #[serde(default)]
+    pub reminder_offsets: Vec<u16>,
+    /// Точное время разового напоминания.
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
 }
 
 impl ItemDraft {
@@ -2113,6 +2149,9 @@ impl ItemDraft {
             end_date,
             end_time,
             category_id: snapshot.category_id.map_or(Field::Null, Field::Value),
+            reminder_mode: snapshot.reminder_mode,
+            reminder_offsets: snapshot.reminder_offsets.clone().unwrap_or_default(),
+            remind_at: snapshot.remind_at,
         }
     }
 
@@ -2175,6 +2214,15 @@ impl ItemDraft {
         let (end_at, end_date) = self.end(timezone)?;
         // У события нет количества и единицы: это поля покупки.
         let shopping = !matches!(kind, ListKind::Tasks | ListKind::Events);
+        let supports_reminders = matches!(kind, ListKind::Tasks | ListKind::Events);
+        let reminder_mode = (supports_reminders && self.reminder_mode != ItemReminderMode::Default)
+            .then_some(self.reminder_mode);
+        let reminder_offsets = (supports_reminders
+            && self.reminder_mode == ItemReminderMode::Custom)
+            .then(|| self.reminder_offsets.clone());
+        let remind_at = (supports_reminders && self.reminder_mode != ItemReminderMode::Mute)
+            .then_some(self.remind_at)
+            .flatten();
         Ok(NewItem {
             list_id,
             title: self.title.clone(),
@@ -2196,9 +2244,9 @@ impl ItemDraft {
             } else {
                 Field::Missing
             },
-            reminder_mode: None,
-            reminder_offsets: None,
-            remind_at: None,
+            reminder_mode,
+            reminder_offsets,
+            remind_at,
         })
     }
 
@@ -2258,6 +2306,23 @@ impl ItemDraft {
             Step::Quantity => patch.quantity = self.quantity.map_or(Field::Null, Field::Value),
             Step::Unit => patch.unit = self.unit.clone().map_or(Field::Null, Field::Value),
             Step::Category => patch.category_id = self.category_id.clone(),
+            Step::Reminder | Step::RemindAtText => {
+                patch.reminder_mode = Field::Value(self.reminder_mode);
+                match self.reminder_mode {
+                    ItemReminderMode::Mute => {
+                        patch.reminder_offsets = Field::Missing;
+                        patch.remind_at = Field::Missing;
+                    }
+                    ItemReminderMode::Default => {
+                        patch.reminder_offsets = Field::Missing;
+                        patch.remind_at = self.remind_at.map_or(Field::Null, Field::Value);
+                    }
+                    ItemReminderMode::Custom => {
+                        patch.reminder_offsets = Field::Value(self.reminder_offsets.clone());
+                        patch.remind_at = self.remind_at.map_or(Field::Null, Field::Value);
+                    }
+                }
+            }
             Step::Notes => patch.notes = self.notes.clone().map_or(Field::Null, Field::Value),
             Step::List => {}
         }
@@ -3953,5 +4018,140 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&action).expect("ser")).expect("de");
             assert_eq!(rt, action);
         }
+    }
+
+    #[test]
+    fn reminder_step_snapshot_draft_and_choices_round_trip() {
+        assert!(!Step::Reminder.expects_text());
+        assert!(Step::RemindAtText.expects_text());
+        assert_eq!(
+            EditorField::from_step(Step::Reminder),
+            Some(EditorField::Reminder)
+        );
+        assert_eq!(
+            EditorField::from_step(Step::RemindAtText),
+            Some(EditorField::Reminder)
+        );
+        assert_eq!(EditorField::Reminder.step(), Step::Reminder);
+
+        for choice in [
+            Choice::ReminderMode(ItemReminderMode::Default),
+            Choice::ReminderMode(ItemReminderMode::Mute),
+            Choice::ReminderMode(ItemReminderMode::Custom),
+            Choice::ReminderOffsetToggle(60),
+            Choice::RemindAtClear,
+        ] {
+            let action = Action::Form {
+                act: FormAct::Choose(choice),
+            };
+            assert_eq!(action.name(), "form");
+            let rt: Action =
+                serde_json::from_value(serde_json::to_value(&action).expect("ser")).expect("de");
+            assert_eq!(rt, action);
+        }
+
+        let list_id = Uuid::now_v7();
+        let tz = chrono_tz::Europe::Moscow;
+        let remind_at = chrono::DateTime::parse_from_rfc3339("2026-11-15T12:00:00Z")
+            .expect("dt")
+            .with_timezone(&Utc);
+
+        // Legacy ItemSnapshot without reminder fields deserializes with defaults.
+        let legacy_snap: ItemSnapshot = serde_json::from_value(json!({
+            "list_id": list_id,
+            "title": "Позвонить",
+            "notes": null,
+            "due_at": null,
+            "due_date": null,
+            "priority": "normal",
+            "assignee": null,
+            "tags": [],
+            "subtasks": [],
+            "recurrence": null,
+            "quantity": null,
+            "unit": null
+        }))
+        .expect("legacy snapshot");
+        assert_eq!(legacy_snap.reminder_mode, ItemReminderMode::Default);
+        assert_eq!(legacy_snap.reminder_offsets, None);
+        assert_eq!(legacy_snap.remind_at, None);
+
+        // Legacy ItemDraft without reminder fields deserializes with defaults.
+        let legacy_draft: ItemDraft = serde_json::from_value(json!({
+            "title": "Позвонить",
+            "notes": null,
+            "date": null,
+            "time": null,
+            "priority": "normal",
+            "assignee": null,
+            "tags": [],
+            "subtasks": [],
+            "recurrence": null,
+            "quantity": null,
+            "unit": null
+        }))
+        .expect("legacy draft");
+        assert_eq!(legacy_draft.reminder_mode, ItemReminderMode::Default);
+        assert!(legacy_draft.reminder_offsets.is_empty());
+        assert_eq!(legacy_draft.remind_at, None);
+
+        // to_new_item propagates reminders only for Tasks and Events.
+        let custom_draft = ItemDraft {
+            title: "Оплатить".into(),
+            reminder_mode: ItemReminderMode::Custom,
+            reminder_offsets: vec![60, 15],
+            remind_at: Some(remind_at),
+            ..ItemDraft::default()
+        };
+        for kind in [ListKind::Tasks, ListKind::Events] {
+            let new_item = custom_draft.to_new_item(list_id, tz, kind).expect("new");
+            assert_eq!(new_item.reminder_mode, Some(ItemReminderMode::Custom));
+            assert_eq!(new_item.reminder_offsets, Some(vec![60, 15]));
+            assert_eq!(new_item.remind_at, Some(remind_at));
+        }
+        for kind in [ListKind::Shopping, ListKind::Checklist] {
+            let new_item = custom_draft.to_new_item(list_id, tz, kind).expect("new");
+            assert_eq!(new_item.reminder_mode, None);
+            assert_eq!(new_item.reminder_offsets, None);
+            assert_eq!(new_item.remind_at, None);
+        }
+
+        // patch_for(Step::Reminder) builds valid patches for Mute, Default, Custom.
+        let mute_patch = ItemDraft {
+            reminder_mode: ItemReminderMode::Mute,
+            ..ItemDraft::default()
+        }
+        .patch_for(Step::Reminder, tz)
+        .expect("mute patch");
+        assert_eq!(
+            mute_patch.reminder_mode,
+            Field::Value(ItemReminderMode::Mute)
+        );
+        assert_eq!(mute_patch.reminder_offsets, Field::Missing);
+        assert_eq!(mute_patch.remind_at, Field::Missing);
+
+        let default_clear_patch = ItemDraft {
+            reminder_mode: ItemReminderMode::Default,
+            remind_at: None,
+            ..ItemDraft::default()
+        }
+        .patch_for(Step::Reminder, tz)
+        .expect("default patch");
+        assert_eq!(
+            default_clear_patch.reminder_mode,
+            Field::Value(ItemReminderMode::Default)
+        );
+        assert_eq!(default_clear_patch.reminder_offsets, Field::Missing);
+        assert_eq!(default_clear_patch.remind_at, Field::Null);
+
+        let custom_patch = custom_draft
+            .patch_for(Step::Reminder, tz)
+            .expect("custom patch");
+        assert_eq!(
+            custom_patch.reminder_mode,
+            Field::Value(ItemReminderMode::Custom)
+        );
+        assert_eq!(custom_patch.reminder_offsets, Field::Value(vec![60, 15]));
+        assert_eq!(custom_patch.remind_at, Field::Value(remind_at));
     }
 }

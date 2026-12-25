@@ -1,8 +1,11 @@
 //! Применение значений к черновику: конечный автомат шагов формы.
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
+use chrono_tz::Tz;
 
-use crate::domain::models::Field;
+use crate::domain::models::{Field, ItemReminderMode};
+use crate::domain::recurrence::resolve_local;
+use crate::domain::settings::MAX_REMINDER_OFFSETS;
 use crate::domain::validation::{
     MAX_NOTES, MAX_SUBTASKS, MAX_TAG, MAX_TAGS, MAX_TITLE, MAX_UNIT, sanitize,
 };
@@ -99,7 +102,64 @@ pub(super) fn apply_choice(
         Choice::Category(category_id) => {
             draft.category_id = category_id.map_or(Field::Null, Field::Value);
         }
+        Choice::ReminderMode(mode) => {
+            draft.reminder_mode = mode;
+            match mode {
+                ItemReminderMode::Mute => {
+                    draft.reminder_offsets.clear();
+                    draft.remind_at = None;
+                }
+                ItemReminderMode::Default => {
+                    draft.reminder_offsets.clear();
+                }
+                ItemReminderMode::Custom => {}
+            }
+        }
+        Choice::ReminderOffsetToggle(minutes) => {
+            if let Some(position) = draft
+                .reminder_offsets
+                .iter()
+                .position(|&value| value == minutes)
+            {
+                draft.reminder_offsets.remove(position);
+            } else if draft.reminder_offsets.len() >= MAX_REMINDER_OFFSETS {
+                return Err("Сначала уберите одно из трёх смещений.".to_owned());
+            } else {
+                draft.reminder_offsets.push(minutes);
+                draft.reminder_offsets.sort_unstable_by(|a, b| b.cmp(a));
+            }
+        }
+        Choice::RemindAtClear => {
+            draft.remind_at = None;
+        }
     }
+    Ok(())
+}
+
+/// Разобрать и применить текстовый ввод точного времени напоминания (`Step::RemindAtText`).
+///
+/// Если введена дата без времени, подставляется `all_day_time` пользователя в его
+/// часовом поясе. Время в прошлом или равное `now` отклоняется.
+pub(super) fn apply_remind_at_text(
+    draft: &mut ItemDraft,
+    text: &str,
+    all_day_time: NaiveTime,
+    tz: Tz,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let cleaned = sanitize(text);
+    let text = cleaned.trim();
+    let today = now.with_timezone(&tz).date_naive();
+    let parsed = ru::parse_due(text, today)
+        .ok_or_else(|| format!("Не понял дату и время. {}", ru::DUE_HINT))?;
+    let date = parsed.date.unwrap_or(today);
+    let time = parsed.time.unwrap_or(all_day_time);
+    let dt = resolve_local(tz, date, time)
+        .map_err(|_| format!("Не понял дату и время. {}", ru::DUE_HINT))?;
+    if dt <= now {
+        return Err("Время напоминания должно быть в будущем.".to_owned());
+    }
+    draft.remind_at = Some(dt);
     Ok(())
 }
 
@@ -213,7 +273,9 @@ pub(super) fn apply_text(
         | Step::Recurrence
         | Step::Weekdays
         | Step::MonthRule
-        | Step::Category => {
+        | Step::Category
+        | Step::Reminder
+        | Step::RemindAtText => {
             return Err("Здесь нужно нажать кнопку.".to_owned());
         }
     }
@@ -375,5 +437,97 @@ mod tests {
 
         apply_choice(&mut draft, Choice::Category(None), today).expect("clear category");
         assert_eq!(draft.category_id, crate::domain::models::Field::Null);
+    }
+
+    #[test]
+    fn reminder_choices_enforce_mute_clear_and_three_offset_limit() {
+        let today = date(2026, 10, 30);
+        let remind_at = chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z")
+            .expect("dt")
+            .with_timezone(&Utc);
+        let mut draft = ItemDraft {
+            remind_at: Some(remind_at),
+            ..ItemDraft::default()
+        };
+
+        apply_choice(
+            &mut draft,
+            Choice::ReminderMode(ItemReminderMode::Custom),
+            today,
+        )
+        .expect("custom");
+        assert_eq!(draft.reminder_mode, ItemReminderMode::Custom);
+        assert_eq!(draft.remind_at, Some(remind_at));
+
+        apply_choice(&mut draft, Choice::ReminderOffsetToggle(15), today).expect("15");
+        apply_choice(&mut draft, Choice::ReminderOffsetToggle(1440), today).expect("1440");
+        apply_choice(&mut draft, Choice::ReminderOffsetToggle(60), today).expect("60");
+        assert_eq!(draft.reminder_offsets, vec![1440, 60, 15]);
+
+        let err = apply_choice(&mut draft, Choice::ReminderOffsetToggle(30), today).unwrap_err();
+        assert_eq!(err, "Сначала уберите одно из трёх смещений.");
+
+        apply_choice(&mut draft, Choice::ReminderOffsetToggle(60), today).expect("untoggle 60");
+        assert_eq!(draft.reminder_offsets, vec![1440, 15]);
+
+        apply_choice(&mut draft, Choice::RemindAtClear, today).expect("clear remind_at");
+        assert_eq!(draft.remind_at, None);
+
+        draft.remind_at = Some(remind_at);
+        apply_choice(
+            &mut draft,
+            Choice::ReminderMode(ItemReminderMode::Mute),
+            today,
+        )
+        .expect("mute");
+        assert_eq!(draft.reminder_mode, ItemReminderMode::Mute);
+        assert!(draft.reminder_offsets.is_empty());
+        assert_eq!(draft.remind_at, None);
+    }
+
+    #[test]
+    fn remind_at_text_parses_date_with_and_without_time_and_rejects_past_or_invalid() {
+        let tz = chrono_tz::Europe::Moscow;
+        // 2026-10-30 12:00 MSK = 09:00 UTC
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-30T09:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        let all_day = NaiveTime::from_hms_opt(8, 30, 0).expect("08:30");
+        let mut draft = ItemDraft::default();
+
+        // Date + time
+        apply_remind_at_text(&mut draft, "завтра 15:00", all_day, tz, now).expect("tomorrow 15:00");
+        assert_eq!(
+            draft.remind_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-10-31T12:00:00Z")
+                    .expect("dt")
+                    .with_timezone(&Utc)
+            )
+        );
+
+        // Date without time -> uses user's all_day_time (08:30 MSK = 05:30 UTC)
+        apply_remind_at_text(&mut draft, "завтра", all_day, tz, now).expect("tomorrow all_day");
+        assert_eq!(
+            draft.remind_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-10-31T05:30:00Z")
+                    .expect("dt")
+                    .with_timezone(&Utc)
+            )
+        );
+
+        // Past or equal to now -> rejected without overwriting draft.remind_at
+        let saved = draft.remind_at;
+        for past in ["29.10", "сегодня 09:00", "сегодня 12:00"] {
+            let err = apply_remind_at_text(&mut draft, past, all_day, tz, now).unwrap_err();
+            assert_eq!(err, "Время напоминания должно быть в будущем.", "{past}");
+            assert_eq!(draft.remind_at, saved);
+        }
+
+        // Garbage input -> rejected with hint
+        let err = apply_remind_at_text(&mut draft, "когда-нибудь", all_day, tz, now).unwrap_err();
+        assert!(err.starts_with("Не понял дату и время."), "{err}");
+        assert_eq!(draft.remind_at, saved);
     }
 }

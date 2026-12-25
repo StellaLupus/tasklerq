@@ -34,7 +34,7 @@ use super::editor;
 pub async fn on_text(ctx: &mut Ctx<'_>, form: Form, text: &str) -> Result<(), Fail> {
     match form {
         Form::Onboarding { name, claim_id } => onboarding::on_text(ctx, name, claim_id, text).await,
-        Form::Editor(editor_form) => editor::on_text(ctx, editor_form, text).await,
+        Form::Editor(editor_form) => Box::pin(editor::on_text(ctx, editor_form, text)).await,
         Form::LegacyEdit => legacy_expired(ctx).await,
         Form::DueText {
             item_id,
@@ -455,7 +455,7 @@ pub async fn on_action(ctx: &mut Ctx<'_>, act: FormAct) -> Result<(), Fail> {
         return super::expired(ctx).await;
     };
     match form {
-        Form::Editor(editor_form) => editor::on_action(ctx, editor_form, act).await,
+        Form::Editor(editor_form) => Box::pin(editor::on_action(ctx, editor_form, act)).await,
         Form::LegacyEdit => legacy_expired(ctx).await,
         Form::DueText { item_id, back, .. } => {
             clear(ctx).await?;
