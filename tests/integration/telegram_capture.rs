@@ -5056,3 +5056,29 @@ async fn an_expired_draft_closes_the_time_form() {
     assert_eq!(stand.jobs().await, 2);
     assert_eq!(stand.ai.calls(), calls, "the new text waits for the worker");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_item_editor_hides_reminder_button() {
+    let db = db().await;
+    let mut stand = stand(
+        &db.pool,
+        vec![Ok(
+            json!({"items": [support::llm::v4::task("Позвонить маме")]}),
+        )],
+    )
+    .await;
+
+    stand.capture("позвонить маме").await;
+    stand.bot.press("Изменить").await;
+    stand.bot.assert_screen_contains("Позвонить маме");
+    assert!(
+        stand.bot.find_button("🔔 Напоминания").is_none(),
+        "DraftItem editor must hide the reminder button:\n{}",
+        stand.bot.screen()
+    );
+    assert!(
+        !stand.bot.screen().contains("Напоминания:"),
+        "DraftItem editor must hide the reminder summary line:\n{}",
+        stand.bot.screen()
+    );
+}

@@ -5,17 +5,17 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::row::{hydrate_one, load_item, row_by_id};
+use super::row::{hydrate_one, load_item, reminder_mode_to_db, reminder_offsets_to_db, row_by_id};
 use super::{local_today, recurrence_values, version_conflict};
 use crate::domain::error::DomainError;
 use crate::domain::models::{
-    Actor, EventType, Field, Item, ItemPatch, ItemStatus, ListKind, SubtaskInput,
+    Actor, EventType, Field, Item, ItemPatch, ItemReminderMode, ItemStatus, ListKind, SubtaskInput,
 };
 use crate::domain::recurrence::{Due, parse_timezone, resolve_local, rule_changed};
 use crate::domain::validation::{
     MAX_NOTES, MAX_TITLE, ValidatedItem, normalize_due_for_recurrence, normalize_recurrence,
-    normalize_subtasks, normalize_tags, normalize_text, normalize_text_allow_empty, normalize_unit,
-    validate_fields_for_kind, validate_quantity,
+    normalize_reminder_offsets, normalize_subtasks, normalize_tags, normalize_text,
+    normalize_text_allow_empty, normalize_unit, validate_fields_for_kind, validate_quantity,
 };
 use crate::storage::repositories::{
     active_member, events, lists, notifications, shopping, subtasks, tags,
@@ -58,6 +58,9 @@ pub async fn create(
         recurrence,
         source,
         category_id,
+        reminder_mode,
+        reminder_offsets,
+        remind_at,
     } = item;
 
     let (resolved_category_id, remember_cat_id) = if list.kind != ListKind::Shopping {
@@ -102,6 +105,9 @@ pub async fn create(
         recurrence_occurrence_time,
     ) = recurrence_values(recurrence.as_ref());
 
+    let reminder_mode_db = reminder_mode_to_db(reminder_mode.unwrap_or_default());
+    let reminder_offsets_db = reminder_offsets_to_db(reminder_offsets.as_deref());
+
     let item_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO items (
@@ -110,12 +116,13 @@ pub async fn create(
              category_id, position, recurrence_freq, recurrence_interval, recurrence_byweekday,
              recurrence_until, recurrence_timezone, recurrence_anchor_date,
              recurrence_month_rule, recurrence_occurrence_date, recurrence_occurrence_time,
+             reminder_mode, reminder_offsets, remind_at,
              created_at, updated_at
          )
          VALUES (
              $1, $2, $3, $4, $5, 'open', $6, $7, $8, $9, $10, $11, $12, $13,
              $14::float8::numeric, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-             $25, $26, $27, $27
+             $25, $26, $27, $28, $29, $30, $30
          )",
     )
     .bind(item_id)
@@ -144,6 +151,9 @@ pub async fn create(
     .bind(recurrence_month_rule)
     .bind(recurrence_occurrence_date)
     .bind(recurrence_occurrence_time)
+    .bind(reminder_mode_db)
+    .bind(reminder_offsets_db)
+    .bind(remind_at)
     .bind(now)
     .execute(&mut *conn)
     .await?;
@@ -640,6 +650,28 @@ async fn update_inner(
             .collect(),
     };
 
+    let reminder_mode = match patch.reminder_mode {
+        Field::Missing => current.reminder_mode,
+        Field::Null => ItemReminderMode::Default,
+        Field::Value(mode) => mode,
+    };
+    let reminder_offsets = match patch.reminder_offsets {
+        Field::Missing => match reminder_mode {
+            ItemReminderMode::Custom => current.reminder_offsets.clone(),
+            ItemReminderMode::Default | ItemReminderMode::Mute => None,
+        },
+        Field::Null => None,
+        Field::Value(offsets) => Some(offsets),
+    };
+    let remind_at = match patch.remind_at {
+        Field::Missing => match reminder_mode {
+            ItemReminderMode::Mute => None,
+            ItemReminderMode::Default | ItemReminderMode::Custom => current.remind_at,
+        },
+        Field::Null => None,
+        Field::Value(at) => Some(at),
+    };
+
     validate_fields_for_kind(
         target_list.kind,
         due_at,
@@ -651,7 +683,15 @@ async fn update_inner(
         unit_supplied,
         !subtask_inputs.is_empty(),
         category_id.is_some(),
+        reminder_mode,
+        reminder_offsets.as_deref(),
+        remind_at,
     )?;
+
+    let reminder_offsets = reminder_offsets
+        .as_deref()
+        .map(|offsets| normalize_reminder_offsets(offsets, "reminder_offsets"))
+        .transpose()?;
 
     if target_list.kind == ListKind::Shopping {
         match category_patch {
@@ -704,6 +744,9 @@ async fn update_inner(
         && unit == current.unit
         && category_id == current.category_id
         && recurrence == current.recurrence
+        && reminder_mode == current.reminder_mode
+        && reminder_offsets == current.reminder_offsets
+        && remind_at == current.remind_at
         && tags_unchanged
         && subtasks_unchanged;
     if unchanged {
@@ -712,6 +755,9 @@ async fn update_inner(
         // тоже не создаётся.
         return Ok((current, None));
     }
+
+    let reminder_mode_db = reminder_mode_to_db(reminder_mode);
+    let reminder_offsets_db = reminder_offsets_to_db(reminder_offsets.as_deref());
 
     sqlx::query(
         "UPDATE items
@@ -724,7 +770,8 @@ async fn update_inner(
              recurrence_timezone = $19, recurrence_anchor_date = $20,
              recurrence_month_rule = $21, recurrence_occurrence_date = $22,
              recurrence_occurrence_time = $23,
-             version = version + 1, updated_at = $24
+             reminder_mode = $24, reminder_offsets = $25, remind_at = $26,
+             version = version + 1, updated_at = $27
          WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL",
     )
     .bind(item_id)
@@ -750,6 +797,9 @@ async fn update_inner(
     .bind(recurrence_month_rule)
     .bind(recurrence_occurrence_date)
     .bind(recurrence_occurrence_time)
+    .bind(reminder_mode_db)
+    .bind(reminder_offsets_db)
+    .bind(remind_at)
     .bind(now)
     .execute(&mut *conn)
     .await?;

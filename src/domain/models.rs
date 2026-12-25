@@ -43,7 +43,9 @@ pub enum ItemStatus {
 }
 
 /// Приоритет задачи.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, sqlx::Type,
+)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "item_priority", rename_all = "lowercase")]
 pub enum ItemPriority {
@@ -56,6 +58,23 @@ pub enum ItemPriority {
     High,
     /// Срочный.
     Urgent,
+}
+
+/// Режим напоминаний элемента.
+///
+/// Неизвестное строковое значение разбирается как [`Default`](Self::Default),
+/// чтобы откат и чтение исторических снимков не ломали десериализацию.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemReminderMode {
+    /// Отключить все напоминания по элементу.
+    Mute,
+    /// Использовать индивидуальные смещения (`reminder_offsets`).
+    Custom,
+    /// Использовать общие настройки пользователя.
+    #[default]
+    #[serde(other)]
+    Default,
 }
 
 /// Частота повторения.
@@ -415,6 +434,15 @@ pub struct Item {
     pub version: i32,
     /// Правило повторения.
     pub recurrence: Option<Recurrence>,
+    /// Режим напоминаний элемента.
+    #[serde(default)]
+    pub reminder_mode: ItemReminderMode,
+    /// Индивидуальные смещения напоминаний в минутах (для `reminder_mode = custom`).
+    #[serde(default)]
+    pub reminder_offsets: Option<Vec<u16>>,
+    /// Разовое напоминание в точное время UTC.
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
     /// Время создания.
     pub created_at: DateTime<Utc>,
     /// Время изменения.
@@ -474,6 +502,12 @@ pub struct NewItem {
     pub recurrence: Option<RecurrenceInput>,
     /// Категория покупки (только для списков покупок).
     pub category_id: Field<Uuid>,
+    /// Режим напоминаний элемента.
+    pub reminder_mode: Option<ItemReminderMode>,
+    /// Индивидуальные смещения напоминаний в минутах.
+    pub reminder_offsets: Option<Vec<u16>>,
+    /// Разовое напоминание в точное время UTC.
+    pub remind_at: Option<DateTime<Utc>>,
 }
 
 /// Подзадача при создании/замене.
@@ -581,6 +615,15 @@ pub struct ItemPatch {
     /// Категория покупки (только для списков покупок).
     #[serde(default)]
     pub category_id: Field<Uuid>,
+    /// Режим напоминаний элемента.
+    #[serde(default)]
+    pub reminder_mode: Field<ItemReminderMode>,
+    /// Индивидуальные смещения напоминаний в минутах.
+    #[serde(default)]
+    pub reminder_offsets: Field<Vec<u16>>,
+    /// Разовое напоминание в точное время UTC.
+    #[serde(default)]
+    pub remind_at: Field<DateTime<Utc>>,
 }
 
 /// Актор доменного действия.
@@ -700,5 +743,83 @@ mod tests {
 
         let item: Item = serde_json::from_value(legacy).expect("legacy item deserializes");
         assert_eq!(item.category_id, None);
+        assert_eq!(item.reminder_mode, ItemReminderMode::Default);
+        assert_eq!(item.reminder_offsets, None);
+        assert_eq!(item.remind_at, None);
+    }
+
+    #[test]
+    fn item_priority_orders_from_low_to_urgent() {
+        assert!(ItemPriority::Low < ItemPriority::Normal);
+        assert!(ItemPriority::Normal < ItemPriority::High);
+        assert!(ItemPriority::High < ItemPriority::Urgent);
+    }
+
+    #[test]
+    fn item_reminder_mode_round_trips_and_falls_back_on_unknown() {
+        assert_eq!(ItemReminderMode::default(), ItemReminderMode::Default);
+        assert_eq!(
+            serde_json::to_value(ItemReminderMode::Default).expect("serialize default"),
+            json!("default")
+        );
+        assert_eq!(
+            serde_json::to_value(ItemReminderMode::Mute).expect("serialize mute"),
+            json!("mute")
+        );
+        assert_eq!(
+            serde_json::to_value(ItemReminderMode::Custom).expect("serialize custom"),
+            json!("custom")
+        );
+        assert_eq!(
+            serde_json::from_value::<ItemReminderMode>(json!("default"))
+                .expect("deserialize default"),
+            ItemReminderMode::Default
+        );
+        assert_eq!(
+            serde_json::from_value::<ItemReminderMode>(json!("mute")).expect("deserialize mute"),
+            ItemReminderMode::Mute
+        );
+        assert_eq!(
+            serde_json::from_value::<ItemReminderMode>(json!("custom"))
+                .expect("deserialize custom"),
+            ItemReminderMode::Custom
+        );
+        assert_eq!(
+            serde_json::from_value::<ItemReminderMode>(json!("unknown_future_mode"))
+                .expect("unknown falls back to default"),
+            ItemReminderMode::Default
+        );
+    }
+
+    #[test]
+    fn item_patch_deserializes_reminder_fields_with_missing_default() {
+        let empty: ItemPatch = serde_json::from_value(json!({})).expect("empty patch");
+        assert_eq!(empty.reminder_mode, Field::Missing);
+        assert_eq!(empty.reminder_offsets, Field::Missing);
+        assert_eq!(empty.remind_at, Field::Missing);
+
+        let now = Utc::now();
+        let populated: ItemPatch = serde_json::from_value(json!({
+            "reminder_mode": "custom",
+            "reminder_offsets": [60, 15],
+            "remind_at": now,
+        }))
+        .expect("populated patch");
+        assert_eq!(
+            populated.reminder_mode,
+            Field::Value(ItemReminderMode::Custom)
+        );
+        assert_eq!(populated.reminder_offsets, Field::Value(vec![60, 15]));
+        assert_eq!(populated.remind_at, Field::Value(now));
+
+        let nulled: ItemPatch = serde_json::from_value(json!({
+            "reminder_mode": null,
+            "reminder_offsets": null,
+            "remind_at": null,
+        }))
+        .expect("nulled patch");
+        assert_eq!(nulled.reminder_mode, Field::Null);
+        assert_eq!(nulled.reminder_offsets, Field::Null);
+        assert_eq!(nulled.remind_at, Field::Null);
     }
 }

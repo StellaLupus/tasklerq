@@ -98,7 +98,60 @@ pub async fn insert(
     delivery: &NewDelivery<'_>,
     now: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
-    Ok(insert_with_flags(conn, delivery, false, now).await?.0)
+    Ok(insert_with_flags(conn, delivery, false, None, now).await?.0)
+}
+
+/// Вставить доставку сводки с опциональной привязкой к сохранённому виду
+/// (`notification_deliveries.digest_view_id`).
+pub async fn insert_digest(
+    conn: &mut PgConnection,
+    delivery: &NewDelivery<'_>,
+    digest_view_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    Ok(
+        insert_with_flags(conn, delivery, false, digest_view_id, now)
+            .await?
+            .0,
+    )
+}
+
+/// Записать снимок строк сводки, её хеш и привязку к сохранённому виду
+/// (`digest_view_id`) для доставки.
+pub async fn set_digest_snapshot(
+    conn: &mut PgConnection,
+    delivery_id: Uuid,
+    digest_items: &serde_json::Value,
+    digest_hash: &str,
+    digest_view_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE notification_deliveries
+         SET digest_items = $2, digest_hash = $3, digest_view_id = $4, updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(delivery_id)
+    .bind(digest_items)
+    .bind(digest_hash)
+    .bind(digest_view_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Прочитать `digest_view_id` доставки сводки.
+pub async fn get_digest_view_id(
+    conn: &mut PgConnection,
+    delivery_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let row: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT digest_view_id FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(row.flatten())
 }
 
 /// Вставить snooze-доставку; возвращает затёртый id сообщения «😴 Напомню …».
@@ -154,7 +207,9 @@ pub async fn insert_snooze(
             return Ok(overwritten);
         }
     }
-    Ok(insert_with_flags(conn, delivery, batched, now).await?.1)
+    Ok(insert_with_flags(conn, delivery, batched, None, now)
+        .await?
+        .1)
 }
 
 /// Вставить доставку; `batched` отмечает групповой snooze. Признак `deferred`
@@ -176,6 +231,7 @@ async fn insert_with_flags(
     conn: &mut PgConnection,
     delivery: &NewDelivery<'_>,
     batched: bool,
+    digest_view_id: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<(u64, Option<i64>), sqlx::Error> {
     let row: Option<(i64, Option<i64>)> = sqlx::query_as(
@@ -189,9 +245,9 @@ async fn insert_with_flags(
              INSERT INTO notification_deliveries (
                  id, household_id, user_id, item_id, occurrence_key, origin_key, kind,
                  status, scheduled_at, deferred, batched, replaces_message_id,
-                 created_at, updated_at
+                 digest_view_id, created_at, updated_at
              )
-             SELECT $1, $2, $3, $4, $5, $6, $7, 'pending', $8, false, $9, $10, $11, $11
+             SELECT $1, $2, $3, $4, $5, $6, $7, 'pending', $8, false, $9, $10, $11, $12, $12
              WHERE NOT EXISTS (
                  SELECT 1 FROM notification_deliveries d
                  WHERE d.user_id = $3 AND d.item_id IS NOT DISTINCT FROM $4
@@ -207,6 +263,7 @@ async fn insert_with_flags(
                  deferred = EXCLUDED.deferred,
                  batched = EXCLUDED.batched,
                  replaces_message_id = EXCLUDED.replaces_message_id,
+                 digest_view_id = EXCLUDED.digest_view_id,
                  outbox_seq = NULL,
                  updated_at = EXCLUDED.updated_at
              WHERE notification_deliveries.status = 'cancelled'
@@ -229,6 +286,7 @@ async fn insert_with_flags(
     .bind(delivery.scheduled_at)
     .bind(batched)
     .bind(delivery.replaces_message_id)
+    .bind(digest_view_id)
     .bind(now)
     .fetch_optional(conn)
     .await?;
@@ -498,9 +556,11 @@ pub async fn notify_assignment(
         replaces_message_id: None,
         scheduled_at: now,
     };
-    Ok(insert_with_flags(conn, &delivery, notice.batched, now)
-        .await?
-        .0)
+    Ok(
+        insert_with_flags(conn, &delivery, notice.batched, None, now)
+            .await?
+            .0,
+    )
 }
 
 /// Отметить сообщение уведомления окончательно убранным из чата.

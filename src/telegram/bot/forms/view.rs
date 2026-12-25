@@ -10,7 +10,8 @@ use crate::telegram::views::{self, Lookup};
 
 use crate::telegram::bot::card::priority_label;
 use crate::telegram::bot::model::{
-    Action, Choice, Form, FormAct, ItemDraft, Screen, ShoppingTextTarget, Step, TimeField, Ui,
+    Action, Choice, Form, FormAct, ItemDraft, ReminderOffsetTarget, Screen, ShoppingTextTarget,
+    Step, TimeField, Ui,
 };
 use crate::telegram::bot::onboarding;
 use crate::telegram::bot::screens::{clip, nav_row};
@@ -69,7 +70,7 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
 
     match form {
         Form::Onboarding { name, .. } => Ok(onboarding::view(name.as_deref())),
-        Form::Editor(editor_form) => editor::view(ctx, editor_form).await,
+        Form::Editor(editor_form) => Box::pin(editor::view(ctx, editor_form)).await,
         Form::LegacyEdit => Ok(Ui::new()
             .heading("Правка устарела")
             .text("Начнём заново?")
@@ -108,9 +109,12 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
                 ))
                 .row(vec![cancel_button()]))
         }
-        Form::Lead => Ok(Ui::new()
-            .heading("За сколько минут напоминать?")
-            .text("Отправьте число от 5 до 1440.")
+        Form::Lead { target } => Ok(Ui::new()
+            .heading(match target {
+                ReminderOffsetTarget::Tasks => "За сколько минут напоминать о задаче?",
+                ReminderOffsetTarget::Events => "За сколько минут напоминать о событии?",
+            })
+            .text("Отправьте число от 5 до 10080 (7 дней).")
             .row(vec![cancel_button()])),
         Form::Time { field } => Ok(Ui::new()
             .heading(time_title(field))
@@ -147,8 +151,10 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
 
 fn time_title(field: TimeField) -> &'static str {
     match field {
-        TimeField::Digest => "Во сколько присылать сводку?",
+        TimeField::Digest => "Во сколько присылать утреннюю сводку?",
+        TimeField::EveningDigest => "Во сколько присылать вечернюю сводку?",
         TimeField::AllDay => "Во сколько напоминать о задачах без времени?",
+        TimeField::AllDayEve => "Во сколько напоминать накануне?",
         TimeField::QuietStart => "Когда начинаются тихие часы?",
         TimeField::QuietEnd => "Когда заканчиваются тихие часы?",
     }
@@ -192,6 +198,8 @@ pub(super) fn prompt_title(step: Step, kind: ListKind) -> &'static str {
         Step::Quantity => "Сколько?",
         Step::Unit => "В чём измерять?",
         Step::Category => "Отдел",
+        Step::Reminder => "Напоминания",
+        Step::RemindAtText => "Точное время напоминания",
         Step::Notes if events => "Заметка",
         Step::Notes => "Описание",
     }
@@ -210,6 +218,10 @@ pub(super) fn prompt_hint(step: Step, draft: &ItemDraft) -> String {
         Step::Interval => "Отправьте число от 1 до 365 или выберите вариант.".to_owned(),
         Step::Quantity => "Отправьте число, например 2 или 1,5.".to_owned(),
         Step::Unit => "Выберите единицу или отправьте свою (до 16 символов).".to_owned(),
+        Step::RemindAtText => format!(
+            "{} Если указать только дату, подставится время напоминаний для задач без времени.",
+            ru::DUE_HINT
+        ),
         Step::Notes => "Отправьте текст описания. Чтобы убрать — отправьте «-».".to_owned(),
         _ => String::new(),
     }
@@ -375,6 +387,8 @@ pub(super) async fn choice_buttons(
         | Step::Quantity
         | Step::Unit
         | Step::Category
+        | Step::Reminder
+        | Step::RemindAtText
         | Step::Notes => {}
     }
     Ok(ui)

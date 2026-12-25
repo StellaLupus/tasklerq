@@ -333,6 +333,7 @@ async fn apply_event_advance(
         "UPDATE items
          SET due_at = $3, due_date = $4, end_at = $5, end_date = $6,
              recurrence_occurrence_date = NULL, recurrence_occurrence_time = NULL,
+             remind_at = NULL,
              version = version + 1, updated_at = $7
          WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL",
     )

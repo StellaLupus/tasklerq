@@ -17,6 +17,7 @@ mod capture_render;
 mod database_constraints;
 mod event_advance;
 mod first_contact;
+mod flexible_reminders;
 mod ha_api_examples;
 mod headless_ha;
 mod health;

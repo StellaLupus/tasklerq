@@ -9,10 +9,11 @@ use crate::domain::bulk::{
 };
 use crate::domain::calendar::CalendarEvent;
 use crate::domain::models::{
-    Field, Household, Item, ItemPatch, ItemPriority, ItemSource, List, ListKind, RecurrenceInput,
-    SubtaskInput, User,
+    Field, Household, Item, ItemPatch, ItemPriority, ItemReminderMode, ItemSource, List, ListKind,
+    RecurrenceInput, SubtaskInput, User,
 };
 use crate::domain::search::{FilterSpec, SavedView, SavedViewScope};
+use crate::domain::settings::{DigestScope, NotificationSettingsUpdate, ReminderMinPriority};
 use crate::domain::shopping::{ShoppingCategory, ShoppingStore};
 
 use super::super::error::ApiError;
@@ -73,6 +74,217 @@ pub struct UpdateListRequest {
     pub is_archived: Option<bool>,
 }
 
+/// Десериализатор для `Option<T>` в `PATCH`-DTO: отсутствие поля даёт `None`
+/// (через `#[serde(default)]`), а явный `null` отклоняется ошибкой разбора (`422`).
+fn deserialize_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Строгий входной enum для `digest_scope` (без `#[serde(other)]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DigestScopeInput {
+    /// Только задачи и события получателя.
+    Mine,
+    /// Задачи и события всей семьи.
+    All,
+}
+
+impl From<DigestScopeInput> for DigestScope {
+    fn from(value: DigestScopeInput) -> Self {
+        match value {
+            DigestScopeInput::Mine => Self::Mine,
+            DigestScopeInput::All => Self::All,
+        }
+    }
+}
+
+/// Строгий входной enum для порога приоритета напоминаний (без `#[serde(other)]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReminderMinPriorityInput {
+    /// Любой приоритет.
+    All,
+    /// Обычный и выше.
+    Normal,
+    /// Высокий и выше.
+    High,
+    /// Только срочный.
+    Urgent,
+}
+
+impl From<ReminderMinPriorityInput> for ReminderMinPriority {
+    fn from(value: ReminderMinPriorityInput) -> Self {
+        match value {
+            ReminderMinPriorityInput::All => Self::All,
+            ReminderMinPriorityInput::Normal => Self::Normal,
+            ReminderMinPriorityInput::High => Self::High,
+            ReminderMinPriorityInput::Urgent => Self::Urgent,
+        }
+    }
+}
+
+/// Строгий входной enum для режима напоминаний элемента (без `#[serde(other)]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemReminderModeInput {
+    /// Использовать настройки пользователя.
+    Default,
+    /// Отключить напоминания для элемента.
+    Mute,
+    /// Использовать индивидуальные смещения элемента.
+    Custom,
+}
+
+impl From<ItemReminderModeInput> for ItemReminderMode {
+    fn from(value: ItemReminderModeInput) -> Self {
+        match value {
+            ItemReminderModeInput::Default => Self::Default,
+            ItemReminderModeInput::Mute => Self::Mute,
+            ItemReminderModeInput::Custom => Self::Custom,
+        }
+    }
+}
+
+/// Частичное обновление настроек уведомлений участника (`PATCH /api/v1/members/{id}/notifications`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMemberNotificationsRequest {
+    /// Напоминания о сроках.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub reminders_enabled: Option<bool>,
+    /// Утренняя сводка.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub digest_enabled: Option<bool>,
+    /// Уведомления о назначении.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub assignment_enabled: Option<bool>,
+    /// За сколько минут до срока напоминать (legacy `5..=1440`).
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub lead_minutes: Option<u16>,
+    /// Смещения напоминаний для задач, минут (`1..=3` значения `5..=10080`; `null` и `[]` → `422`).
+    #[serde(default)]
+    pub task_reminder_offsets: Field<Vec<u16>>,
+    /// Смещения напоминаний для событий (`[]` или `null` сбрасывают к наследованию от задач).
+    #[serde(default)]
+    pub event_reminder_offsets: Field<Vec<u16>>,
+    /// Напоминание накануне вседневных задач и событий.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub all_day_eve_enabled: Option<bool>,
+    /// Время напоминания накануне вседневных задач и событий, `HH:MM`.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub all_day_eve_time: Option<String>,
+    /// Минимальный приоритет задачи для напоминаний.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub reminder_min_priority: Option<ReminderMinPriorityInput>,
+    /// Срочные задачи обходят тихие часы.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub urgent_bypass_quiet_hours: Option<bool>,
+    /// Повторные напоминания по просроченным задачам.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub overdue_repeat_enabled: Option<bool>,
+    /// Интервал повтора просроченных задач, часов (`4 | 12 | 24`).
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub overdue_repeat_hours: Option<u16>,
+    /// Максимальное количество повторов просроченной задачи (`1..=3`).
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub overdue_repeat_max: Option<u8>,
+    /// Минимальный приоритет задачи для повторов просроченных.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub overdue_min_priority: Option<ReminderMinPriorityInput>,
+    /// Время утренней сводки, `HH:MM`.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub digest_time: Option<String>,
+    /// Состав сводки: `mine` или `all`.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub digest_scope: Option<DigestScopeInput>,
+    /// Пропускать пустую утреннюю и вечернюю сводку.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub digest_skip_empty: Option<bool>,
+    /// Сохранённый вид для утренней и ручной сводки (`null` очищает).
+    #[serde(default)]
+    pub digest_view_id: Field<Uuid>,
+    /// Вечерняя сводка на завтра.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub evening_digest_enabled: Option<bool>,
+    /// Время вечерней сводки, `HH:MM`.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub evening_digest_time: Option<String>,
+    /// Время напоминания о задачах на весь день, `HH:MM`.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub all_day_time: Option<String>,
+    /// Тихие часы включены.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub quiet_hours_enabled: Option<bool>,
+    /// Начало тихих часов, `HH:MM`.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub quiet_start: Option<String>,
+    /// Конец тихих часов, `HH:MM`.
+    #[serde(default, deserialize_with = "deserialize_non_null")]
+    pub quiet_end: Option<String>,
+}
+
+impl UpdateMemberNotificationsRequest {
+    /// Преобразовать запрос в доменное обновление настроек уведомлений.
+    pub fn into_update(self) -> Result<NotificationSettingsUpdate, ApiError> {
+        let task_reminder_offsets = match self.task_reminder_offsets {
+            Field::Missing => None,
+            Field::Null => {
+                return Err(ApiError::validation("task_reminder_offsets cannot be null"));
+            }
+            Field::Value(offsets) => {
+                if offsets.is_empty() {
+                    return Err(ApiError::validation(
+                        "task_reminder_offsets must not be empty",
+                    ));
+                }
+                Some(offsets)
+            }
+        };
+        let event_reminder_offsets = match self.event_reminder_offsets {
+            Field::Missing => None,
+            Field::Null => Some(Vec::new()),
+            Field::Value(offsets) => Some(offsets),
+        };
+        let digest_view_id = match self.digest_view_id {
+            Field::Missing => None,
+            Field::Null => Some(None),
+            Field::Value(id) => Some(Some(id)),
+        };
+
+        Ok(NotificationSettingsUpdate {
+            reminders_enabled: self.reminders_enabled,
+            digest_enabled: self.digest_enabled,
+            assignment_enabled: self.assignment_enabled,
+            lead_minutes: self.lead_minutes,
+            task_reminder_offsets,
+            event_reminder_offsets,
+            all_day_eve_enabled: self.all_day_eve_enabled,
+            all_day_eve_time: self.all_day_eve_time,
+            reminder_min_priority: self.reminder_min_priority.map(Into::into),
+            urgent_bypass_quiet_hours: self.urgent_bypass_quiet_hours,
+            overdue_repeat_enabled: self.overdue_repeat_enabled,
+            overdue_repeat_hours: self.overdue_repeat_hours,
+            overdue_repeat_max: self.overdue_repeat_max,
+            overdue_min_priority: self.overdue_min_priority.map(Into::into),
+            digest_time: self.digest_time,
+            digest_scope: self.digest_scope.map(Into::into),
+            digest_skip_empty: self.digest_skip_empty,
+            digest_view_id,
+            evening_digest_enabled: self.evening_digest_enabled,
+            evening_digest_time: self.evening_digest_time,
+            all_day_time: self.all_day_time,
+            quiet_hours_enabled: self.quiet_hours_enabled,
+            quiet_start: self.quiet_start,
+            quiet_end: self.quiet_end,
+        })
+    }
+}
+
 /// Создание элемента.
 #[derive(Debug, Deserialize)]
 pub struct CreateItemRequest {
@@ -112,6 +324,99 @@ pub struct CreateItemRequest {
     /// Категория (отдел) покупки; только для `ListKind::Shopping`.
     #[serde(default)]
     pub category_id: Field<Uuid>,
+    /// Режим напоминаний элемента (`default`, `mute`, `custom`).
+    #[serde(default)]
+    pub reminder_mode: Option<ItemReminderModeInput>,
+    /// Индивидуальные смещения напоминаний в минутах.
+    #[serde(default)]
+    pub reminder_offsets: Option<Vec<u16>>,
+    /// Разовое напоминание в точное время UTC.
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
+}
+
+/// Строгий входной патч элемента для HTTP API (без `#[serde(other)]` на `reminder_mode`).
+#[derive(Debug, Default, Deserialize)]
+pub struct ItemPatchInput {
+    /// Название.
+    pub title: Option<String>,
+    /// Описание.
+    #[serde(default)]
+    pub notes: Field<String>,
+    /// Приоритет.
+    pub priority: Option<ItemPriority>,
+    /// Срок со временем.
+    #[serde(default)]
+    pub due_at: Field<DateTime<Utc>>,
+    /// Вседневный срок.
+    #[serde(default)]
+    pub due_date: Field<NaiveDate>,
+    /// Конец события со временем.
+    #[serde(default)]
+    pub end_at: Field<DateTime<Utc>>,
+    /// Последний день вседневного события включительно.
+    #[serde(default)]
+    pub end_date: Field<NaiveDate>,
+    /// Исполнитель.
+    #[serde(default)]
+    pub assignee_user_id: Field<Uuid>,
+    /// Количество.
+    #[serde(default)]
+    pub quantity: Field<f64>,
+    /// Единица.
+    #[serde(default)]
+    pub unit: Field<String>,
+    /// Полный набор тегов.
+    pub tags: Option<Vec<String>>,
+    /// Полный набор подзадач.
+    pub subtasks: Option<Vec<SubtaskInput>>,
+    /// Правило повторения.
+    #[serde(default)]
+    pub recurrence: Field<RecurrenceInput>,
+    /// Перенос в другой список.
+    pub list_id: Option<Uuid>,
+    /// Категория покупки (только для списков покупок).
+    #[serde(default)]
+    pub category_id: Field<Uuid>,
+    /// Режим напоминаний элемента (`default`, `mute`, `custom`; `null` сбрасывает в `default`).
+    #[serde(default)]
+    pub reminder_mode: Field<ItemReminderModeInput>,
+    /// Индивидуальные смещения напоминаний в минутах.
+    #[serde(default)]
+    pub reminder_offsets: Field<Vec<u16>>,
+    /// Разовое напоминание в точное время UTC.
+    #[serde(default)]
+    pub remind_at: Field<DateTime<Utc>>,
+}
+
+impl From<ItemPatchInput> for ItemPatch {
+    fn from(input: ItemPatchInput) -> Self {
+        let reminder_mode = match input.reminder_mode {
+            Field::Missing => Field::Missing,
+            Field::Null => Field::Null,
+            Field::Value(mode) => Field::Value(mode.into()),
+        };
+        Self {
+            title: input.title,
+            notes: input.notes,
+            priority: input.priority,
+            due_at: input.due_at,
+            due_date: input.due_date,
+            end_at: input.end_at,
+            end_date: input.end_date,
+            assignee_user_id: input.assignee_user_id,
+            quantity: input.quantity,
+            unit: input.unit,
+            tags: input.tags,
+            subtasks: input.subtasks,
+            recurrence: input.recurrence,
+            list_id: input.list_id,
+            category_id: input.category_id,
+            reminder_mode,
+            reminder_offsets: input.reminder_offsets,
+            remind_at: input.remind_at,
+        }
+    }
 }
 
 /// Изменение элемента с обязательной версией.
@@ -127,7 +432,7 @@ pub struct UpdateItemRequest {
     pub source: Option<ItemSource>,
     /// Остальные поля.
     #[serde(flatten)]
-    pub patch: ItemPatch,
+    pub patch: ItemPatchInput,
 }
 
 /// Необязательная версия и атрибуция для complete/reopen.

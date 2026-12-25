@@ -6361,3 +6361,143 @@ async fn undo_last_rejects_concurrent_category_change_without_deadlock() {
     .expect("delete_category(cat2) must succeed cleanly");
     tx1.commit().await.expect("tx1 commit");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recurring_task_reminders_preserved_remind_at_cleared_and_restored_on_undo_and_reopen() {
+    use tasklerq::domain::models::ItemReminderMode;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now().trunc_subsecs(0);
+    let remind_at = now + Duration::hours(1);
+
+    let mut input = support::new_item(household.tasks_list_id, "Полить цветы");
+    input.due_at = Some(now + Duration::hours(2));
+    input.recurrence = Some(support::recurrence(RecurrenceFreq::Daily, vec![]));
+    input.reminder_mode = Some(ItemReminderMode::Custom);
+    input.reminder_offsets = Some(vec![60, 15]);
+    input.remind_at = Some(remind_at);
+    let created =
+        support::create_item(&db.pool, &household, household.tasks_list_id, &actor, input).await;
+    let now = created.created_at;
+    assert_eq!(created.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(created.reminder_offsets, Some(vec![60, 15]));
+    assert_eq!(created.remind_at, Some(remind_at));
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let advanced = items::complete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        created.id,
+        Some(created.version),
+        "Europe/Moscow",
+        now + Duration::minutes(1),
+    )
+    .await
+    .expect("complete recurring");
+    assert_eq!(advanced.status, ItemStatus::Open);
+    assert_eq!(advanced.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(advanced.reminder_offsets, Some(vec![60, 15]));
+    assert_eq!(
+        advanced.remind_at, None,
+        "remind_at must be cleared on recurring advance"
+    );
+
+    // undo_last восстанавливает все 3 поля (включая remind_at).
+    let undone = items::undo_last(
+        &mut conn,
+        household.household_id,
+        &actor,
+        created.id,
+        now + Duration::minutes(2),
+    )
+    .await
+    .expect("undo_last");
+    assert_eq!(undone.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(undone.reminder_offsets, Some(vec![60, 15]));
+    assert_eq!(undone.remind_at, Some(remind_at));
+
+    // Повторно завершаем и откатываем через revert_completion (restore_snapshot).
+    let advanced2 = items::complete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        created.id,
+        Some(undone.version),
+        "Europe/Moscow",
+        now + Duration::minutes(3),
+    )
+    .await
+    .expect("complete recurring again");
+    assert_eq!(advanced2.remind_at, None);
+
+    let latest = items::completions::latest_for_item(&mut conn, household.household_id, created.id)
+        .await
+        .expect("latest completion")
+        .expect("completion exists");
+    let reverted = items::revert_completion(
+        &mut conn,
+        household.household_id,
+        &actor,
+        created.id,
+        latest.completion.event_id,
+        now + Duration::minutes(4),
+    )
+    .await
+    .expect("revert_completion");
+    assert_eq!(reverted.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(reverted.reminder_offsets, Some(vec![60, 15]));
+    assert_eq!(reverted.remind_at, Some(remind_at));
+
+    // Исторический снимок без ключей reminder_* корректно открывается через reopen.
+    let mut single = support::new_item(household.tasks_list_id, "Историческая задача");
+    single.due_date = Some(date(2026, 11, 10));
+    let single = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        single,
+    )
+    .await;
+    let done = items::complete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        single.id,
+        Some(single.version),
+        "Europe/Moscow",
+        now + Duration::minutes(5),
+    )
+    .await
+    .expect("complete single");
+    sqlx::query(
+        "UPDATE item_events
+         SET payload = jsonb_set(
+             payload,
+             '{before}',
+             (payload->'before') - 'reminder_mode' - 'reminder_offsets' - 'remind_at'
+         )
+         WHERE item_id = $1 AND event_type = 'completed'",
+    )
+    .bind(single.id)
+    .execute(&mut *conn)
+    .await
+    .expect("strip reminder fields from historical snapshot");
+    let reopened = items::reopen(
+        &mut conn,
+        household.household_id,
+        &actor,
+        done.id,
+        Some(done.version),
+        now + Duration::minutes(6),
+    )
+    .await
+    .expect("reopen from historical snapshot");
+    assert_eq!(reopened.status, ItemStatus::Open);
+    assert_eq!(reopened.reminder_mode, ItemReminderMode::Default);
+    assert_eq!(reopened.reminder_offsets, None);
+    assert_eq!(reopened.remind_at, None);
+}

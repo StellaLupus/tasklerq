@@ -378,6 +378,9 @@ fn validate_item_in(
                 } else {
                     Field::Missing
                 },
+                reminder_mode: None,
+                reminder_offsets: None,
+                remind_at: None,
             };
             confirm_domain(context, list.kind, item, today, &mut errors)
         }

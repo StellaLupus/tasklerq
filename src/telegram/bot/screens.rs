@@ -72,6 +72,12 @@ pub async fn build(ctx: &mut Ctx<'_>, screen: &Screen) -> Result<Ui, Fail> {
         | Screen::Profile
         | Screen::Danger
         | Screen::Notifications
+        | Screen::ReminderSettings
+        | Screen::ReminderOffsets { .. }
+        | Screen::OverdueSettings
+        | Screen::DigestSettings
+        | Screen::DigestViewPicker { .. }
+        | Screen::QuietSettings
         | Screen::LeadTime
         | Screen::Timezones
         | Screen::Family
@@ -83,7 +89,7 @@ pub async fn build(ctx: &mut Ctx<'_>, screen: &Screen) -> Result<Ui, Fail> {
         | Screen::ConfirmTransfer { .. }
         | Screen::ConfirmRevokeToken { .. }
         | Screen::ConfirmLeave
-        | Screen::InviteCreated { .. } => settings::view(ctx, screen).await,
+        | Screen::InviteCreated { .. } => Box::pin(settings::view(ctx, screen)).await,
         Screen::ShoppingMode { .. }
         | Screen::ShoppingManage { .. }
         | Screen::ShoppingCategories { .. }

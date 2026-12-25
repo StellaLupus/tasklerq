@@ -1296,13 +1296,34 @@ async fn run_action(
             back,
         } => bulk::undo(ctx, bulk_operation_id, back).await,
         Action::RenameStart => forms::start_rename(ctx).await,
-        Action::LeadStart => forms::start_lead(ctx).await,
+        Action::LeadStart { target } => forms::start_lead(ctx, target).await,
         Action::TimeStart { field } => forms::start_time(ctx, field).await,
         Action::HouseholdDeleteStart => forms::start_delete_household(ctx).await,
 
         Action::SetTimezone { zone } => settings::set_timezone(ctx, &zone).await,
-        Action::Toggle { setting } => settings::toggle(ctx, setting).await,
-        Action::SetLead { minutes } => settings::set_lead(ctx, minutes).await,
+        Action::Toggle { setting, back } => {
+            Box::pin(settings::toggle(ctx, setting, back.map(|s| *s))).await
+        }
+        Action::SetLead { minutes } => Box::pin(settings::set_lead(ctx, minutes)).await,
+        Action::ToggleReminderOffset { target, minutes } => {
+            Box::pin(settings::toggle_reminder_offset(ctx, target, minutes)).await
+        }
+        Action::ResetEventOffsets => Box::pin(settings::reset_event_offsets(ctx)).await,
+        Action::SetReminderMinPriority { priority } => {
+            Box::pin(settings::set_reminder_min_priority(ctx, priority)).await
+        }
+        Action::SetOverdueRepeatHours { hours } => {
+            Box::pin(settings::set_overdue_repeat_hours(ctx, hours)).await
+        }
+        Action::SetOverdueRepeatMax { max } => {
+            Box::pin(settings::set_overdue_repeat_max(ctx, max)).await
+        }
+        Action::SetOverdueMinPriority { priority } => {
+            Box::pin(settings::set_overdue_min_priority(ctx, priority)).await
+        }
+        Action::SetDigestView { view_id } => {
+            Box::pin(settings::set_digest_view(ctx, view_id)).await
+        }
         Action::InviteCreate => settings::invite_create(ctx).await,
         Action::InviteRevoke { invite_id } => settings::invite_revoke(ctx, invite_id).await,
         Action::RevokeToken { token_id } => settings::revoke_token(ctx, token_id).await,
@@ -1339,6 +1360,10 @@ async fn run_action(
             } else {
                 notify::digest_toggle(ctx, message_id, delivery_id, item_id, version).await
             }
+        }
+        Action::DigestMore { view_id, fallback } => {
+            view_store::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+            notify::digest_more(ctx, view_id, *fallback).await
         }
 
         Action::BatchPage { batch_id, page } => {

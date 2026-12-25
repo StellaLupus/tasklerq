@@ -7,17 +7,21 @@ use crate::domain::error::DomainError;
 use crate::domain::identity::{AuditEvent, AuditEventType};
 use crate::domain::models::{Actor, ActorType, Household, User, UserRole};
 use crate::domain::settings::{
-    DigestScope, NotificationSettings, NotificationSettingsUpdate, ProfileUpdate,
+    ALLOWED_OVERDUE_REPEAT_HOURS, DigestScope, MAX_OVERDUE_REPEAT, MAX_REMINDER_OFFSETS,
+    NotificationSettings, NotificationSettingsUpdate, ProfileUpdate, ReminderMinPriority,
     SUGGESTED_TIMEZONES, validate_timezone,
 };
-use crate::jobs::{batch, delivery, quiet};
-use crate::storage::repositories::{audit, invites, members, tokens, users};
+use crate::jobs::delivery;
+use crate::jobs::release::{self, ReconcileKind, SettingsSnapshot};
+use crate::storage::repositories::{audit, invites, items, members, saved_views, tokens, users};
 use crate::telegram::callbacks::Scope;
 use crate::telegram::outbox::{self, Outgoing};
 use crate::telegram::rich::{Span, button, escape};
 use crate::telegram::ru;
 
-use super::model::{Action, PAGE_SIZE, Screen, Setting, TimeField, Ui, screen_heading};
+use super::model::{
+    Action, PAGE_SIZE, ReminderOffsetTarget, Screen, Setting, TimeField, Ui, screen_heading,
+};
 use super::screens::{back_button, clip, nav_row, page_bounds, pager};
 use super::{Ctx, Fail, delete_dedupe_key, display_timezone, issue_and_render};
 
@@ -36,6 +40,9 @@ fn zone_label(user: &User, household: &Household) -> String {
     }
 }
 
+/// Пресеты смещений напоминаний (до 7 дней), минуты.
+const OFFSET_PRESETS: [u16; 8] = [5, 15, 30, 60, 180, 1440, 4320, 10_080];
+
 /// Какая правка тихих часов запускает ручной выпуск отложенных.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReleaseTrigger {
@@ -45,14 +52,21 @@ pub(super) enum ReleaseTrigger {
     Boundaries,
     /// Изменён часовой пояс.
     Timezone,
+    /// Включён обход тихих часов для срочных задач.
+    UrgentBypass,
 }
 
 /// Баннер над экраном настроек после ручного выпуска.
-fn release_banner(
+pub(super) fn release_banner(
     trigger: ReleaseTrigger,
     settings: &NotificationSettings,
     count: usize,
 ) -> String {
+    let count = i64::try_from(count).unwrap_or(i64::MAX);
+    let noun = ru::plural(count, "уведомление", "уведомления", "уведомлений");
+    if trigger == ReleaseTrigger::UrgentBypass {
+        return format!("Срочные обходят тихие часы — накопилось {count} {noun} — ниже");
+    }
     let reason = match (settings.quiet_hours_enabled, trigger) {
         (false, _) => "Тихие часы выключены.".to_owned(),
         (true, ReleaseTrigger::Timezone) => "Часовой пояс обновлён.".to_owned(),
@@ -61,51 +75,139 @@ fn release_banner(
             settings.quiet_start, settings.quiet_end
         ),
     };
-    let count = i64::try_from(count).unwrap_or(i64::MAX);
-    format!(
-        "{reason} Накопилось {count} {} — ниже",
-        ru::plural(count, "уведомление", "уведомления", "уведомлений")
-    )
+    format!("{reason} Накопилось {count} {noun} — ниже")
 }
 
-/// Показать экран после правки настроек и, если сейчас уже не тихо, сразу
-/// выпустить отложенные тихими часами уведомления.
+/// Решение замыкания в [`apply_profile_update_with`] после чтения свежей строки
+/// пользователя под `delivery::recipient_lock`.
+pub(super) enum ProfileUpdatePlan {
+    /// Применить правку профиля через `users::update_profile`.
+    Apply(Box<ProfileUpdate>),
+    /// Ничего не менять в БД, но показать экран (опционально с toast/banner).
+    Noop {
+        toast: Option<&'static str>,
+        banner: Option<&'static str>,
+    },
+}
+
+/// Применить правку профиля/настроек с соблюдением строгого порядка
+/// блокировок `delivery::recipient_lock` → `users FOR UPDATE` и двухфазного
+/// `jobs::release` вокруг `ctx.present(screen)`.
 ///
-/// Всё выполняется в транзакции обработчика: сохранение настройки, экран и
-/// выпуск фиксируются вместе. Блокировка получателя ожидающая: планировщик
-/// держит её только на время одной транзакции тика, поэтому после коммита
-/// записи уже `sent` и дубля не будет.
-pub(super) async fn finish_settings_change(
+/// При `DomainError::Validation` возвращает `Ok(Err(error))` без отрисовки
+/// экрана, чтобы форма могла показать inline-ошибку.
+pub(super) async fn apply_profile_update(
     ctx: &mut Ctx<'_>,
-    user: User,
+    update: ProfileUpdate,
     screen: Screen,
     trigger: Option<ReleaseTrigger>,
-) -> Result<(), Fail> {
-    ctx.user = Some(user);
-    let Some(trigger) = trigger else {
-        return ctx.present(screen).await;
-    };
+    toast: Option<&str>,
+    clear_form: bool,
+) -> Result<Result<(), DomainError>, Fail> {
+    apply_profile_update_with(
+        ctx,
+        |_| ProfileUpdatePlan::Apply(Box::new(update)),
+        screen,
+        trigger,
+        toast,
+        clear_form,
+    )
+    .await
+}
 
-    let user = ctx.user()?;
-    let user_id = user.id;
-    let settings = NotificationSettings::from_settings(&user.settings);
+/// Вариант [`apply_profile_update`] для read-modify-write: читает актуальную
+/// строку пользователя (`users::get`) **после** захвата `delivery::recipient_lock`
+/// и передаёт её в `build` для формирования правки (или no-op).
+pub(super) async fn apply_profile_update_with<F>(
+    ctx: &mut Ctx<'_>,
+    build: F,
+    screen: Screen,
+    trigger: Option<ReleaseTrigger>,
+    toast: Option<&str>,
+    clear_form: bool,
+) -> Result<Result<(), DomainError>, Fail>
+where
+    F: FnOnce(&User) -> ProfileUpdatePlan,
+{
+    let household = ctx.household()?.clone();
+    let actor = ctx.actor()?;
+    let user_id = ctx.user()?.id;
 
     delivery::recipient_lock(&mut *ctx.conn, user_id).await?;
 
-    if let Some(end) = quiet::quiet_end_at(ctx.now, ctx.tz, &settings) {
-        // По новым настройкам сейчас всё ещё тихо: не выпускаем, но переносим
-        // отложенные на конец нового интервала; snooze — не раньше своего срока.
-        batch::postpone_deferred_for_user(&mut *ctx.conn, user_id, end, ctx.now).await?;
-        return ctx.present(screen).await;
+    let fresh = users::get(&mut *ctx.conn, household.id, user_id).await?;
+    let before = SettingsSnapshot::from_user(
+        &fresh.settings,
+        fresh.timezone.as_deref(),
+        Some(&household.timezone),
+    );
+
+    let update = match build(&fresh) {
+        ProfileUpdatePlan::Apply(update) => *update,
+        ProfileUpdatePlan::Noop {
+            toast: noop_toast,
+            banner,
+        } => {
+            ctx.tz = display_timezone(Some(&fresh), ctx.household.as_ref());
+            ctx.user = Some(fresh);
+            if clear_form {
+                crate::telegram::views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+            }
+            if let Some(text) = noop_toast {
+                ctx.toast(text);
+            }
+            if let Some(text) = banner {
+                ctx.banner(text);
+            }
+            Box::pin(ctx.present(screen)).await?;
+            return Ok(Ok(()));
+        }
+    };
+
+    let updated =
+        match users::update_profile(&mut *ctx.conn, household.id, &actor, update, ctx.now).await {
+            Ok(user) => user,
+            Err(error @ DomainError::Validation(_)) => return Ok(Err(error)),
+            Err(error) => return Err(error.into()),
+        };
+
+    let after = SettingsSnapshot::from_user(
+        &updated.settings,
+        updated.timezone.as_deref(),
+        Some(&household.timezone),
+    );
+    ctx.tz = display_timezone(Some(&updated), ctx.household.as_ref());
+    ctx.user = Some(updated);
+
+    if clear_form {
+        crate::telegram::views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
+    }
+    if let Some(toast) = toast {
+        ctx.toast(toast);
     }
 
-    let release = batch::prepare_release(&mut *ctx.conn, user_id, ctx.now).await?;
-    if !release.is_empty() {
-        ctx.banner(release_banner(trigger, &settings, release.notifications()));
+    let prepared =
+        release::prepare_settings_reconcile(&mut *ctx.conn, user_id, &before, &after, ctx.now)
+            .await?;
+    if prepared.released_count() > 0 {
+        let effective_trigger = match prepared.kind() {
+            ReconcileKind::UrgentBypass => Some(ReleaseTrigger::UrgentBypass),
+            ReconcileKind::Manual => trigger,
+            ReconcileKind::None => None,
+        };
+        if let Some(trigger) = effective_trigger {
+            ctx.banner(release_banner(
+                trigger,
+                &after.settings,
+                prepared.released_count(),
+            ));
+        }
     }
-    ctx.present(screen).await?;
-    batch::commit_release(&mut *ctx.conn, release, ctx.now).await?;
-    Ok(())
+    drop(before);
+    drop(after);
+    Box::pin(ctx.present(screen)).await?;
+    release::commit_settings_reconcile(&mut *ctx.conn, prepared, ctx.now).await?;
+    Ok(Ok(()))
 }
 
 /// Собрать экран раздела «Настройки».
@@ -114,8 +216,14 @@ pub async fn view(ctx: &mut Ctx<'_>, screen: &Screen) -> Result<Ui, Fail> {
         Screen::Settings => settings(ctx),
         Screen::Profile => profile(ctx),
         Screen::Danger => danger(ctx),
-        Screen::Notifications => notifications(ctx),
-        Screen::LeadTime => lead_time(ctx),
+        Screen::Notifications => notifications(ctx).await,
+        Screen::ReminderSettings => reminder_settings(ctx),
+        Screen::ReminderOffsets { target } => reminder_offsets(ctx, *target),
+        Screen::OverdueSettings => overdue_settings(ctx),
+        Screen::DigestSettings => digest_settings(ctx).await,
+        Screen::DigestViewPicker { page } => digest_view_picker(ctx, *page).await,
+        Screen::QuietSettings => quiet_settings(ctx),
+        Screen::LeadTime => reminder_offsets(ctx, ReminderOffsetTarget::Tasks),
         Screen::Timezones => Ok(timezones()),
         Screen::Family => family(ctx).await,
         Screen::Integrations { page } => integrations(ctx, *page).await,
@@ -224,148 +332,666 @@ fn danger(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
     Ok(ui.row(nav_row(&Screen::Danger, Screen::Settings)))
 }
 
-fn notifications(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
+fn format_offsets(offsets: &[u16]) -> String {
+    offsets
+        .iter()
+        .map(|&minutes| ru::lead_time_label(minutes))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn min_priority_label(priority: ReminderMinPriority) -> &'static str {
+    match priority {
+        ReminderMinPriority::All => "Все",
+        ReminderMinPriority::Normal => "Обычные+",
+        ReminderMinPriority::High => "Высокие+",
+        ReminderMinPriority::Urgent => "Срочные",
+    }
+}
+
+async fn resolve_digest_view_name(
+    ctx: &mut Ctx<'_>,
+    view_id: Option<Uuid>,
+) -> Result<Option<String>, Fail> {
+    let Some(view_id) = view_id else {
+        return Ok(None);
+    };
+    let household_id = ctx.household()?.id;
+    let user_id = ctx.user()?.id;
+    match saved_views::get_visible(&mut *ctx.conn, household_id, view_id, Some(user_id)).await {
+        Ok(view) => Ok(Some(view.name)),
+        Err(DomainError::NotFound) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn notifications(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
     let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
+    let view_name = resolve_digest_view_name(ctx, settings.digest_view_id).await?;
     // Переключатель называет действие, а не текущее состояние.
     let toggle = |value: bool, setting: Setting| {
         button(
             if value { "Выкл" } else { "Вкл" },
-            Action::Toggle { setting },
+            Action::Toggle {
+                setting,
+                back: Some(Box::new(Screen::Notifications)),
+            },
         )
     };
 
     let mut ui = Ui::new().heading(Screen::Notifications.trail("Уведомления", None));
 
-    ui = ui.text(format!(
-        "🔔 Напоминания: {}",
-        if settings.reminders_enabled {
-            format!("за {}", ru::minutes(i64::from(settings.lead_minutes)))
-        } else {
-            "выкл".to_owned()
+    // 1. Напоминания о сроках
+    let reminder_summary = if settings.reminders_enabled {
+        let mut parts = vec![format!(
+            "за {}",
+            format_offsets(&settings.effective_task_offsets())
+        )];
+        if settings.reminder_min_priority != ReminderMinPriority::All {
+            parts.push(min_priority_label(settings.reminder_min_priority).to_owned());
         }
-    ));
+        parts.join(" · ")
+    } else {
+        "выкл".to_owned()
+    };
+    ui = ui.text(format!("🔔 Напоминания о сроках: {reminder_summary}"));
     if settings.reminders_enabled {
-        ui = ui
-            .row(vec![
-                back_button(
-                    &format!("⏱ За {}", ru::minutes(i64::from(settings.lead_minutes))),
-                    Screen::LeadTime,
-                ),
-                toggle(settings.reminders_enabled, Setting::Reminders),
-            ])
-            .row(vec![button(
-                format!("без времени — в {}", settings.all_day_time),
-                Action::TimeStart {
-                    field: TimeField::AllDay,
-                },
-            )]);
+        ui = ui.row(vec![
+            back_button("⚙️ Настроить напоминания", Screen::ReminderSettings),
+            toggle(settings.reminders_enabled, Setting::Reminders),
+        ]);
     } else {
         ui = ui.row(vec![toggle(settings.reminders_enabled, Setting::Reminders)]);
     }
 
-    ui = ui.rule().text(format!(
-        "🌅 Утренняя сводка: {}",
+    // 2. Сводки (подэкран доступен всегда, чтобы можно было включить вечернюю сводку
+    // даже при выключенной утренней).
+    let digest_summary = {
+        let mut parts = Vec::new();
         if settings.digest_enabled {
-            settings.digest_time.clone()
-        } else {
-            "выкл".to_owned()
+            parts.push(format!("утро {}", settings.digest_time));
         }
-    ));
-    ui = if settings.digest_enabled {
-        ui.row(vec![
-            button(
-                format!("🕗 Время сводки: {}", settings.digest_time),
-                Action::TimeStart {
-                    field: TimeField::Digest,
-                },
-            ),
+        if settings.evening_digest_enabled {
+            parts.push(format!("вечер {}", settings.evening_digest_time));
+        }
+        if let Some(name) = view_name.as_deref()
+            && settings.digest_enabled
+        {
+            parts.push(format!("вид «{}»", clip(name, 20)));
+        }
+        if parts.is_empty() {
+            "выкл".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    };
+    ui = ui
+        .rule()
+        .text(format!("🌅 Сводки: {digest_summary}"))
+        .row(vec![
+            back_button("⚙️ Настроить сводки", Screen::DigestSettings),
             toggle(settings.digest_enabled, Setting::Digest),
-        ])
+        ]);
+
+    // 3. О назначениях
+    ui = ui
+        .rule()
         .text(format!(
-            "Задачи в сводке: {}",
-            match settings.digest_scope {
-                DigestScope::All => "все в семье",
-                DigestScope::Mine => "только мои",
-            }
+            "👤 О назначениях: {}",
+            on_off(settings.assignment_enabled)
         ))
-        .row(vec![button(
-            match settings.digest_scope {
-                DigestScope::All => "👤 Только мои",
-                DigestScope::Mine => "👥 Все в семье",
-            },
-            Action::Toggle {
-                setting: Setting::DigestScope,
-            },
-        )])
-    } else {
-        ui.row(vec![toggle(settings.digest_enabled, Setting::Digest)])
-    };
-
-    ui = ui.rule().text(format!(
-        "👤 О назначениях: {}",
-        on_off(settings.assignment_enabled)
-    ));
-    ui = ui.row(vec![toggle(
-        settings.assignment_enabled,
-        Setting::Assignment,
-    )]);
-
-    ui = ui.rule().text(format!(
-        "🌙 Тихие часы: {}",
-        if settings.quiet_hours_enabled {
-            format!("{}–{}", settings.quiet_start, settings.quiet_end)
-        } else {
-            "выкл".to_owned()
-        }
-    ));
-    ui = if settings.quiet_hours_enabled {
-        ui.row(vec![
-            button(
-                format!("Начало тихих: {}", settings.quiet_start),
-                Action::TimeStart {
-                    field: TimeField::QuietStart,
-                },
-            ),
-            button(
-                format!("Конец тихих: {}", settings.quiet_end),
-                Action::TimeStart {
-                    field: TimeField::QuietEnd,
-                },
-            ),
-        ])
         .row(vec![toggle(
-            settings.quiet_hours_enabled,
-            Setting::QuietHours,
-        )])
+            settings.assignment_enabled,
+            Setting::Assignment,
+        )]);
+
+    // 4. Тихие часы (кнопка настройки только при включённых тихих часах).
+    let quiet_summary = if settings.quiet_hours_enabled {
+        if settings.urgent_bypass_quiet_hours {
+            format!(
+                "{}–{} · срочные обходят",
+                settings.quiet_start, settings.quiet_end
+            )
+        } else {
+            format!("{}–{}", settings.quiet_start, settings.quiet_end)
+        }
     } else {
-        ui.row(vec![toggle(
+        "выкл".to_owned()
+    };
+    ui = ui.rule().text(format!("🌙 Тихие часы: {quiet_summary}"));
+    if settings.quiet_hours_enabled {
+        ui = ui.row(vec![
+            back_button("⚙️ Настроить тихие часы", Screen::QuietSettings),
+            toggle(settings.quiet_hours_enabled, Setting::QuietHours),
+        ]);
+    } else {
+        ui = ui.row(vec![toggle(
             settings.quiet_hours_enabled,
             Setting::QuietHours,
-        )])
-    };
+        )]);
+    }
 
     Ok(ui.row(nav_row(&Screen::Notifications, Screen::Settings)))
 }
 
-fn lead_time(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
+fn reminder_settings(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
     let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
-    let lead = |minutes: u16| {
-        let mark = if settings.lead_minutes == minutes {
+    let task_offsets = format_offsets(&settings.effective_task_offsets());
+    let event_offsets = if settings.event_reminder_offsets.is_empty() {
+        "как у задач".to_owned()
+    } else {
+        format_offsets(&settings.event_reminder_offsets)
+    };
+    let priority_btn = |priority: ReminderMinPriority| {
+        let mark = if settings.reminder_min_priority == priority {
             "● "
         } else {
             ""
         };
-        button(format!("{mark}{minutes} мин"), Action::SetLead { minutes })
+        button(
+            format!("{mark}{}", min_priority_label(priority)),
+            Action::SetReminderMinPriority { priority },
+        )
     };
-    Ok(Ui::new()
-        .heading(Screen::LeadTime.trail("За сколько напоминать?", None))
+
+    let mut ui = Ui::new()
+        .heading(Screen::ReminderSettings.trail("Напоминания", None))
+        .text(format!("⏱ Смещения задач: {task_offsets}"))
+        .text(format!("🗓 Смещения событий: {event_offsets}"))
         .text(format!(
-            "Сейчас: за {}.",
-            ru::minutes(i64::from(settings.lead_minutes))
+            "Порог приоритета: {}",
+            min_priority_label(settings.reminder_min_priority)
         ))
-        .row(vec![lead(5), lead(15), lead(30)])
-        .row(vec![lead(60), button("Своё…", Action::LeadStart)])
-        .row(nav_row(&Screen::LeadTime, Screen::Notifications)))
+        .text(format!("Задачи без времени: в {}", settings.all_day_time))
+        .text(format!(
+            "Накануне: {}",
+            if settings.all_day_eve_enabled {
+                settings.all_day_eve_time.clone()
+            } else {
+                "выкл".to_owned()
+            }
+        ))
+        .text(format!(
+            "Повторы просроченных: {}",
+            if settings.overdue_repeat_enabled {
+                format!(
+                    "каждые {} ч, до {}",
+                    settings.overdue_repeat_hours, settings.overdue_repeat_max
+                )
+            } else {
+                "выкл".to_owned()
+            }
+        ))
+        .row(vec![
+            priority_btn(ReminderMinPriority::All),
+            priority_btn(ReminderMinPriority::Normal),
+        ])
+        .row(vec![
+            priority_btn(ReminderMinPriority::High),
+            priority_btn(ReminderMinPriority::Urgent),
+        ])
+        .row(vec![button(
+            format!("без времени — в {}", settings.all_day_time),
+            Action::TimeStart {
+                field: TimeField::AllDay,
+            },
+        )]);
+
+    if settings.all_day_eve_enabled {
+        ui = ui.row(vec![
+            button(
+                format!("Накануне: {}", settings.all_day_eve_time),
+                Action::TimeStart {
+                    field: TimeField::AllDayEve,
+                },
+            ),
+            button(
+                "Накануне: Выкл",
+                Action::Toggle {
+                    setting: Setting::AllDayEve,
+                    back: Some(Box::new(Screen::ReminderSettings)),
+                },
+            ),
+        ]);
+    } else {
+        ui = ui.row(vec![button(
+            "Накануне: Вкл",
+            Action::Toggle {
+                setting: Setting::AllDayEve,
+                back: Some(Box::new(Screen::ReminderSettings)),
+            },
+        )]);
+    }
+
+    ui = ui
+        .row(vec![
+            back_button(
+                "⏱ Смещения задач",
+                Screen::ReminderOffsets {
+                    target: ReminderOffsetTarget::Tasks,
+                },
+            ),
+            back_button(
+                "🗓 Смещения событий",
+                Screen::ReminderOffsets {
+                    target: ReminderOffsetTarget::Events,
+                },
+            ),
+        ])
+        .row(vec![back_button(
+            "🔁 Повторы просроченных",
+            Screen::OverdueSettings,
+        )]);
+
+    Ok(ui.row(nav_row(&Screen::ReminderSettings, Screen::Notifications)))
+}
+
+fn reminder_offsets(ctx: &Ctx<'_>, target: ReminderOffsetTarget) -> Result<Ui, Fail> {
+    let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
+    let screen = Screen::ReminderOffsets { target };
+    let (title, selected, status_line) = match target {
+        ReminderOffsetTarget::Tasks => {
+            let list = settings.effective_task_offsets();
+            let line = format!(
+                "Выбрано (до {MAX_REMINDER_OFFSETS}): {}",
+                format_offsets(&list)
+            );
+            ("Смещения задач", list, line)
+        }
+        ReminderOffsetTarget::Events => {
+            if settings.event_reminder_offsets.is_empty() {
+                let inherited = format_offsets(&settings.effective_task_offsets());
+                (
+                    "Смещения событий",
+                    Vec::new(),
+                    format!("Сейчас: как у задач ({inherited})."),
+                )
+            } else {
+                let list = settings.event_reminder_offsets.clone();
+                let line = format!(
+                    "Выбрано (до {MAX_REMINDER_OFFSETS}): {}",
+                    format_offsets(&list)
+                );
+                ("Смещения событий", list, line)
+            }
+        }
+    };
+
+    let mut ui = Ui::new()
+        .heading(screen.trail(title, None))
+        .text(status_line);
+
+    for chunk in OFFSET_PRESETS.chunks(3) {
+        ui = ui.row(
+            chunk
+                .iter()
+                .map(|&minutes| {
+                    let mark = if selected.contains(&minutes) {
+                        "✓ "
+                    } else {
+                        ""
+                    };
+                    button(
+                        format!("{mark}{}", ru::lead_time_label(minutes)),
+                        Action::ToggleReminderOffset { target, minutes },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    let custom: Vec<u16> = selected
+        .iter()
+        .copied()
+        .filter(|m| !OFFSET_PRESETS.contains(m))
+        .collect();
+    if !custom.is_empty() {
+        ui = ui.row(
+            custom
+                .into_iter()
+                .map(|minutes| {
+                    button(
+                        format!("✓ {}", ru::lead_time_label(minutes)),
+                        Action::ToggleReminderOffset { target, minutes },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    let mut extra_row = Vec::new();
+    if target == ReminderOffsetTarget::Events {
+        let mark = if settings.event_reminder_offsets.is_empty() {
+            "● "
+        } else {
+            ""
+        };
+        extra_row.push(button(
+            format!("{mark}Как у задач"),
+            Action::ResetEventOffsets,
+        ));
+    }
+    extra_row.push(button("Своё…", Action::LeadStart { target }));
+    ui = ui.row(extra_row);
+
+    Ok(ui.row(nav_row(&screen, Screen::ReminderSettings)))
+}
+
+fn overdue_settings(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
+    let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
+    let priority_btn = |priority: ReminderMinPriority| {
+        let mark = if settings.overdue_min_priority == priority {
+            "● "
+        } else {
+            ""
+        };
+        button(
+            format!("{mark}{}", min_priority_label(priority)),
+            Action::SetOverdueMinPriority { priority },
+        )
+    };
+
+    let ui = Ui::new()
+        .heading(Screen::OverdueSettings.trail("Просроченные", None))
+        .text(format!(
+            "🔁 Повторы просроченных: {}",
+            on_off(settings.overdue_repeat_enabled)
+        ))
+        .text(format!(
+            "Интервал: каждые {} ч · Макс. повторов: {} · Приоритет: {}",
+            settings.overdue_repeat_hours,
+            settings.overdue_repeat_max,
+            min_priority_label(settings.overdue_min_priority)
+        ))
+        .row(vec![button(
+            if settings.overdue_repeat_enabled {
+                "Выкл"
+            } else {
+                "Вкл"
+            },
+            Action::Toggle {
+                setting: Setting::OverdueRepeat,
+                back: Some(Box::new(Screen::OverdueSettings)),
+            },
+        )])
+        .row(
+            ALLOWED_OVERDUE_REPEAT_HOURS
+                .iter()
+                .map(|&hours| {
+                    let mark = if settings.overdue_repeat_hours == hours {
+                        "● "
+                    } else {
+                        ""
+                    };
+                    button(
+                        format!("{mark}{hours} ч"),
+                        Action::SetOverdueRepeatHours { hours },
+                    )
+                })
+                .collect(),
+        )
+        .row(
+            (1..=MAX_OVERDUE_REPEAT)
+                .map(|max| {
+                    let mark = if settings.overdue_repeat_max == max {
+                        "● "
+                    } else {
+                        ""
+                    };
+                    let label = ru::plural(i64::from(max), "повтор", "повтора", "повторов");
+                    button(
+                        format!("{mark}{max} {label}"),
+                        Action::SetOverdueRepeatMax { max },
+                    )
+                })
+                .collect(),
+        )
+        .row(vec![
+            priority_btn(ReminderMinPriority::All),
+            priority_btn(ReminderMinPriority::Normal),
+        ])
+        .row(vec![
+            priority_btn(ReminderMinPriority::High),
+            priority_btn(ReminderMinPriority::Urgent),
+        ]);
+
+    Ok(ui.row(nav_row(&Screen::OverdueSettings, Screen::ReminderSettings)))
+}
+
+async fn digest_settings(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
+    let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
+    let view_name = resolve_digest_view_name(ctx, settings.digest_view_id).await?;
+
+    let mut ui = Ui::new()
+        .heading(Screen::DigestSettings.trail("Сводки", None))
+        .text(format!(
+            "🌅 Утренняя сводка: {}",
+            if settings.digest_enabled {
+                settings.digest_time.clone()
+            } else {
+                "выкл".to_owned()
+            }
+        ));
+
+    if settings.digest_enabled {
+        ui = ui
+            .row(vec![
+                button(
+                    format!("🕗 Время сводки: {}", settings.digest_time),
+                    Action::TimeStart {
+                        field: TimeField::Digest,
+                    },
+                ),
+                button(
+                    "Выкл",
+                    Action::Toggle {
+                        setting: Setting::Digest,
+                        back: Some(Box::new(Screen::DigestSettings)),
+                    },
+                ),
+            ])
+            .text(format!(
+                "Вид сводки: {}",
+                view_name.as_deref().unwrap_or("Стандартная сводка")
+            ))
+            .row(vec![back_button(
+                "📌 Вид сводки",
+                Screen::DigestViewPicker { page: 0 },
+            )]);
+    } else {
+        ui = ui.row(vec![button(
+            "Вкл",
+            Action::Toggle {
+                setting: Setting::Digest,
+                back: Some(Box::new(Screen::DigestSettings)),
+            },
+        )]);
+    }
+
+    if settings.digest_enabled || settings.evening_digest_enabled {
+        ui = ui
+            .text(format!(
+                "Задачи в сводке: {}",
+                match settings.digest_scope {
+                    DigestScope::All => "все в семье",
+                    DigestScope::Mine => "только мои",
+                }
+            ))
+            .row(vec![button(
+                match settings.digest_scope {
+                    DigestScope::All => "👤 Только мои",
+                    DigestScope::Mine => "👥 Все в семье",
+                },
+                Action::Toggle {
+                    setting: Setting::DigestScope,
+                    back: Some(Box::new(Screen::DigestSettings)),
+                },
+            )])
+            .text(format!(
+                "Пропускать пустую: {}",
+                on_off(settings.digest_skip_empty)
+            ))
+            .row(vec![button(
+                if settings.digest_skip_empty {
+                    "Пропускать пустую: Выкл"
+                } else {
+                    "Пропускать пустую: Вкл"
+                },
+                Action::Toggle {
+                    setting: Setting::DigestSkipEmpty,
+                    back: Some(Box::new(Screen::DigestSettings)),
+                },
+            )]);
+    }
+
+    ui = ui.rule().text(format!(
+        "🌙 Вечерняя сводка: {}",
+        if settings.evening_digest_enabled {
+            settings.evening_digest_time.clone()
+        } else {
+            "выкл".to_owned()
+        }
+    ));
+    if settings.evening_digest_enabled {
+        ui = ui.row(vec![
+            button(
+                format!("🕗 Время вечерней: {}", settings.evening_digest_time),
+                Action::TimeStart {
+                    field: TimeField::EveningDigest,
+                },
+            ),
+            button(
+                "Вечерняя: Выкл",
+                Action::Toggle {
+                    setting: Setting::EveningDigest,
+                    back: Some(Box::new(Screen::DigestSettings)),
+                },
+            ),
+        ]);
+    } else {
+        ui = ui.row(vec![button(
+            "Вечерняя: Вкл",
+            Action::Toggle {
+                setting: Setting::EveningDigest,
+                back: Some(Box::new(Screen::DigestSettings)),
+            },
+        )]);
+    }
+
+    Ok(ui.row(nav_row(&Screen::DigestSettings, Screen::Notifications)))
+}
+
+async fn digest_view_picker(ctx: &mut Ctx<'_>, page: usize) -> Result<Ui, Fail> {
+    let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
+    let household_id = ctx.household()?.id;
+    let user_id = ctx.user()?.id;
+    let all_views = saved_views::list_for_user(&mut *ctx.conn, household_id, user_id).await?;
+    let mut compatible = Vec::new();
+    for view in all_views {
+        if items::is_digest_compatible_view(&mut *ctx.conn, household_id, &view.filter).await? {
+            compatible.push(view);
+        }
+    }
+
+    let (start, end, page, pages) = page_bounds(compatible.len(), u32::try_from(page).unwrap_or(0));
+    let current = Screen::DigestViewPicker { page };
+    let std_mark = if settings.digest_view_id.is_none() {
+        "● "
+    } else {
+        ""
+    };
+
+    let mut ui = Ui::new()
+        .heading(current.trail("Вид сводки", None))
+        .row(vec![button(
+            format!("{std_mark}Стандартная сводка"),
+            Action::SetDigestView { view_id: None },
+        )]);
+
+    if compatible.is_empty() {
+        ui = ui.text("Нет подходящих сохранённых видов.");
+    } else {
+        for view in &compatible[start..end] {
+            let mark = if settings.digest_view_id == Some(view.id) {
+                "● "
+            } else {
+                ""
+            };
+            ui = ui.row(vec![button(
+                format!("{mark}{}", clip(&view.name, 34)),
+                Action::SetDigestView {
+                    view_id: Some(view.id),
+                },
+            )]);
+        }
+    }
+
+    let ui = pager(ui, page, pages, |page| Screen::DigestViewPicker { page });
+    Ok(ui.row(nav_row(&current, Screen::DigestSettings)))
+}
+
+fn quiet_settings(ctx: &Ctx<'_>) -> Result<Ui, Fail> {
+    let settings = NotificationSettings::from_settings(&ctx.user()?.settings);
+    let mut ui = Ui::new()
+        .heading(Screen::QuietSettings.trail("Тихие часы", None))
+        .text(format!(
+            "🌙 Тихие часы: {}",
+            if settings.quiet_hours_enabled {
+                format!("{}–{}", settings.quiet_start, settings.quiet_end)
+            } else {
+                "выкл".to_owned()
+            }
+        ));
+
+    if settings.quiet_hours_enabled {
+        ui = ui
+            .text(format!(
+                "🚨 Срочные обходят тихие часы: {}",
+                on_off(settings.urgent_bypass_quiet_hours)
+            ))
+            .row(vec![
+                button(
+                    format!("Начало тихих: {}", settings.quiet_start),
+                    Action::TimeStart {
+                        field: TimeField::QuietStart,
+                    },
+                ),
+                button(
+                    format!("Конец тихих: {}", settings.quiet_end),
+                    Action::TimeStart {
+                        field: TimeField::QuietEnd,
+                    },
+                ),
+            ])
+            .row(vec![button(
+                if settings.urgent_bypass_quiet_hours {
+                    "🚨 Срочные обходят тихие часы: Выкл"
+                } else {
+                    "🚨 Срочные обходят тихие часы: Вкл"
+                },
+                Action::Toggle {
+                    setting: Setting::UrgentBypassQuietHours,
+                    back: Some(Box::new(Screen::QuietSettings)),
+                },
+            )])
+            .row(vec![button(
+                "Выкл",
+                Action::Toggle {
+                    setting: Setting::QuietHours,
+                    back: Some(Box::new(Screen::QuietSettings)),
+                },
+            )]);
+    } else {
+        ui = ui.row(vec![button(
+            "Вкл",
+            Action::Toggle {
+                setting: Setting::QuietHours,
+                back: Some(Box::new(Screen::QuietSettings)),
+            },
+        )]);
+    }
+
+    Ok(ui.row(nav_row(&Screen::QuietSettings, Screen::Notifications)))
 }
 
 fn timezones() -> Ui {
@@ -694,85 +1320,142 @@ async fn journal(ctx: &mut Ctx<'_>, page: u32) -> Result<Ui, Fail> {
 
 /// Выбрать личный часовой пояс; пустая строка возвращает пояс household.
 pub async fn set_timezone(ctx: &mut Ctx<'_>, zone: &str) -> Result<(), Fail> {
-    let household_id = ctx.household()?.id;
-    let actor = ctx.actor()?;
     let timezone = if zone.is_empty() {
         None
     } else {
         Some(validate_timezone(zone)?)
     };
-    let user = users::update_profile(
-        &mut *ctx.conn,
-        household_id,
-        &actor,
+    let res = apply_profile_update(
+        ctx,
         ProfileUpdate {
             timezone: Some(timezone),
             ..ProfileUpdate::default()
         },
-        ctx.now,
+        Screen::Profile,
+        Some(ReleaseTrigger::Timezone),
+        Some("Часовой пояс обновлён"),
+        false,
     )
     .await?;
-    ctx.tz = display_timezone(Some(&user), ctx.household.as_ref());
-    ctx.toast("Часовой пояс обновлён");
-    finish_settings_change(ctx, user, Screen::Profile, Some(ReleaseTrigger::Timezone)).await
+    if let Err(error) = res {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 async fn update_notifications(
     ctx: &mut Ctx<'_>,
     update: NotificationSettingsUpdate,
+    screen: Screen,
     trigger: Option<ReleaseTrigger>,
 ) -> Result<(), Fail> {
-    let household_id = ctx.household()?.id;
-    let actor = ctx.actor()?;
-    let user = users::update_profile(
-        &mut *ctx.conn,
-        household_id,
-        &actor,
+    let res = apply_profile_update(
+        ctx,
         ProfileUpdate {
             notifications: Some(update),
             ..ProfileUpdate::default()
         },
-        ctx.now,
+        screen,
+        trigger,
+        None,
+        false,
     )
     .await?;
-    finish_settings_change(ctx, user, Screen::Notifications, trigger).await
+    if let Err(error) = res {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// Переключить настройку уведомлений.
-pub async fn toggle(ctx: &mut Ctx<'_>, setting: Setting) -> Result<(), Fail> {
+pub async fn toggle(ctx: &mut Ctx<'_>, setting: Setting, back: Option<Screen>) -> Result<(), Fail> {
     let current = NotificationSettings::from_settings(&ctx.user()?.settings);
-    let update = match setting {
-        Setting::Reminders => NotificationSettingsUpdate {
-            reminders_enabled: Some(!current.reminders_enabled),
-            ..Default::default()
-        },
-        Setting::Digest => NotificationSettingsUpdate {
-            digest_enabled: Some(!current.digest_enabled),
-            ..Default::default()
-        },
-        Setting::DigestScope => NotificationSettingsUpdate {
-            digest_scope: Some(match current.digest_scope {
-                DigestScope::All => DigestScope::Mine,
-                DigestScope::Mine => DigestScope::All,
-            }),
-            ..Default::default()
-        },
-        Setting::Assignment => NotificationSettingsUpdate {
-            assignment_enabled: Some(!current.assignment_enabled),
-            ..Default::default()
-        },
-        Setting::QuietHours => NotificationSettingsUpdate {
-            quiet_hours_enabled: Some(!current.quiet_hours_enabled),
-            ..Default::default()
-        },
+    let (update, default_screen) = match setting {
+        Setting::Reminders => (
+            NotificationSettingsUpdate {
+                reminders_enabled: Some(!current.reminders_enabled),
+                ..Default::default()
+            },
+            Screen::Notifications,
+        ),
+        Setting::AllDayEve => (
+            NotificationSettingsUpdate {
+                all_day_eve_enabled: Some(!current.all_day_eve_enabled),
+                ..Default::default()
+            },
+            Screen::ReminderSettings,
+        ),
+        Setting::OverdueRepeat => (
+            NotificationSettingsUpdate {
+                overdue_repeat_enabled: Some(!current.overdue_repeat_enabled),
+                ..Default::default()
+            },
+            Screen::OverdueSettings,
+        ),
+        Setting::Digest => (
+            NotificationSettingsUpdate {
+                digest_enabled: Some(!current.digest_enabled),
+                ..Default::default()
+            },
+            Screen::Notifications,
+        ),
+        Setting::DigestScope => (
+            NotificationSettingsUpdate {
+                digest_scope: Some(match current.digest_scope {
+                    DigestScope::All => DigestScope::Mine,
+                    DigestScope::Mine => DigestScope::All,
+                }),
+                ..Default::default()
+            },
+            Screen::DigestSettings,
+        ),
+        Setting::DigestSkipEmpty => (
+            NotificationSettingsUpdate {
+                digest_skip_empty: Some(!current.digest_skip_empty),
+                ..Default::default()
+            },
+            Screen::DigestSettings,
+        ),
+        Setting::EveningDigest => (
+            NotificationSettingsUpdate {
+                evening_digest_enabled: Some(!current.evening_digest_enabled),
+                ..Default::default()
+            },
+            Screen::DigestSettings,
+        ),
+        Setting::Assignment => (
+            NotificationSettingsUpdate {
+                assignment_enabled: Some(!current.assignment_enabled),
+                ..Default::default()
+            },
+            Screen::Notifications,
+        ),
+        Setting::QuietHours => (
+            NotificationSettingsUpdate {
+                quiet_hours_enabled: Some(!current.quiet_hours_enabled),
+                ..Default::default()
+            },
+            Screen::Notifications,
+        ),
+        Setting::UrgentBypassQuietHours => (
+            NotificationSettingsUpdate {
+                urgent_bypass_quiet_hours: Some(!current.urgent_bypass_quiet_hours),
+                ..Default::default()
+            },
+            Screen::QuietSettings,
+        ),
     };
-    // Выключение тихих часов — ручной выпуск. Включение ничего не ускоряет.
-    let trigger = (setting == Setting::QuietHours && current.quiet_hours_enabled)
-        .then_some(ReleaseTrigger::Disabled);
-    update_notifications(ctx, update, trigger).await
+    let trigger = match setting {
+        Setting::QuietHours if current.quiet_hours_enabled => Some(ReleaseTrigger::Disabled),
+        Setting::UrgentBypassQuietHours if !current.urgent_bypass_quiet_hours => {
+            Some(ReleaseTrigger::UrgentBypass)
+        }
+        _ => None,
+    };
+    update_notifications(ctx, update, back.unwrap_or(default_screen), trigger).await
 }
 
-/// Выбрать время напоминания.
+/// Выбрать время напоминания (совместимость со старыми токенами `Action::SetLead`).
 pub async fn set_lead(ctx: &mut Ctx<'_>, minutes: u16) -> Result<(), Fail> {
     update_notifications(
         ctx,
@@ -780,6 +1463,192 @@ pub async fn set_lead(ctx: &mut Ctx<'_>, minutes: u16) -> Result<(), Fail> {
             lead_minutes: Some(minutes),
             ..Default::default()
         },
+        Screen::ReminderOffsets {
+            target: ReminderOffsetTarget::Tasks,
+        },
+        None,
+    )
+    .await
+}
+
+/// Переключить пресет смещения напоминаний для задач или событий.
+pub async fn toggle_reminder_offset(
+    ctx: &mut Ctx<'_>,
+    target: ReminderOffsetTarget,
+    minutes: u16,
+) -> Result<(), Fail> {
+    let screen = Screen::ReminderOffsets { target };
+    let res = apply_profile_update_with(
+        ctx,
+        |fresh| {
+            let current = NotificationSettings::from_settings(&fresh.settings);
+            let update = match target {
+                ReminderOffsetTarget::Tasks => {
+                    let mut list = current.effective_task_offsets();
+                    if let Some(pos) = list.iter().position(|&value| value == minutes) {
+                        if list.len() <= 1 {
+                            return ProfileUpdatePlan::Noop {
+                                toast: Some("Должно остаться хотя бы одно смещение"),
+                                banner: Some("Должно остаться хотя бы одно смещение."),
+                            };
+                        }
+                        list.remove(pos);
+                    } else {
+                        if list.len() >= MAX_REMINDER_OFFSETS {
+                            return ProfileUpdatePlan::Noop {
+                                toast: None,
+                                banner: Some("Сначала уберите одно из трёх смещений."),
+                            };
+                        }
+                        list.push(minutes);
+                    }
+                    NotificationSettingsUpdate {
+                        task_reminder_offsets: Some(list),
+                        ..Default::default()
+                    }
+                }
+                ReminderOffsetTarget::Events => {
+                    let mut list = current.event_reminder_offsets.clone();
+                    if list.is_empty() {
+                        list.push(minutes);
+                    } else if let Some(pos) = list.iter().position(|&value| value == minutes) {
+                        list.remove(pos);
+                    } else {
+                        if list.len() >= MAX_REMINDER_OFFSETS {
+                            return ProfileUpdatePlan::Noop {
+                                toast: None,
+                                banner: Some("Сначала уберите одно из трёх смещений."),
+                            };
+                        }
+                        list.push(minutes);
+                    }
+                    NotificationSettingsUpdate {
+                        event_reminder_offsets: Some(list),
+                        ..Default::default()
+                    }
+                }
+            };
+            ProfileUpdatePlan::Apply(Box::new(ProfileUpdate {
+                notifications: Some(update),
+                ..ProfileUpdate::default()
+            }))
+        },
+        screen,
+        None,
+        None,
+        false,
+    )
+    .await?;
+    if let Err(error) = res {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Сбросить смещения событий к наследованию от задач (`[]`).
+pub async fn reset_event_offsets(ctx: &mut Ctx<'_>) -> Result<(), Fail> {
+    update_notifications(
+        ctx,
+        NotificationSettingsUpdate {
+            event_reminder_offsets: Some(Vec::new()),
+            ..Default::default()
+        },
+        Screen::ReminderOffsets {
+            target: ReminderOffsetTarget::Events,
+        },
+        None,
+    )
+    .await
+}
+
+/// Задать минимальный приоритет задач для напоминаний.
+pub async fn set_reminder_min_priority(
+    ctx: &mut Ctx<'_>,
+    priority: ReminderMinPriority,
+) -> Result<(), Fail> {
+    update_notifications(
+        ctx,
+        NotificationSettingsUpdate {
+            reminder_min_priority: Some(priority),
+            ..Default::default()
+        },
+        Screen::ReminderSettings,
+        None,
+    )
+    .await
+}
+
+/// Задать интервал повтора просроченных задач.
+pub async fn set_overdue_repeat_hours(ctx: &mut Ctx<'_>, hours: u16) -> Result<(), Fail> {
+    update_notifications(
+        ctx,
+        NotificationSettingsUpdate {
+            overdue_repeat_hours: Some(hours),
+            ..Default::default()
+        },
+        Screen::OverdueSettings,
+        None,
+    )
+    .await
+}
+
+/// Задать максимальное число повторов просроченных задач.
+pub async fn set_overdue_repeat_max(ctx: &mut Ctx<'_>, max: u8) -> Result<(), Fail> {
+    update_notifications(
+        ctx,
+        NotificationSettingsUpdate {
+            overdue_repeat_max: Some(max),
+            ..Default::default()
+        },
+        Screen::OverdueSettings,
+        None,
+    )
+    .await
+}
+
+/// Задать минимальный приоритет задач для повторов просроченных.
+pub async fn set_overdue_min_priority(
+    ctx: &mut Ctx<'_>,
+    priority: ReminderMinPriority,
+) -> Result<(), Fail> {
+    update_notifications(
+        ctx,
+        NotificationSettingsUpdate {
+            overdue_min_priority: Some(priority),
+            ..Default::default()
+        },
+        Screen::OverdueSettings,
+        None,
+    )
+    .await
+}
+
+/// Выбрать сохранённый вид для утренней/ручной сводки (`None` — стандартная сводка).
+pub async fn set_digest_view(ctx: &mut Ctx<'_>, view_id: Option<Uuid>) -> Result<(), Fail> {
+    if let Some(id) = view_id {
+        let household_id = ctx.household()?.id;
+        let user_id = ctx.user()?.id;
+        let view =
+            match saved_views::get_visible(&mut *ctx.conn, household_id, id, Some(user_id)).await {
+                Ok(view) => view,
+                Err(DomainError::NotFound) => {
+                    ctx.banner("Этот вид больше недоступен.");
+                    return ctx.present(Screen::DigestViewPicker { page: 0 }).await;
+                }
+                Err(error) => return Err(error.into()),
+            };
+        if !items::is_digest_compatible_view(&mut *ctx.conn, household_id, &view.filter).await? {
+            ctx.banner("Этот вид не подходит для сводки.");
+            return ctx.present(Screen::DigestViewPicker { page: 0 }).await;
+        }
+    }
+    update_notifications(
+        ctx,
+        NotificationSettingsUpdate {
+            digest_view_id: Some(view_id),
+            ..Default::default()
+        },
+        Screen::DigestSettings,
         None,
     )
     .await
@@ -1017,4 +1886,41 @@ pub async fn leave(ctx: &mut Ctx<'_>) -> Result<(), Fail> {
     crate::telegram::views::clear_conversation(&mut *ctx.conn, ctx.chat_id).await?;
     ctx.say("Вы вышли из пространства. Чтобы присоединиться снова, понадобится новое приглашение.")
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_banner_formats_urgent_bypass_and_other_triggers() {
+        let mut settings = NotificationSettings::default();
+        assert_eq!(
+            release_banner(ReleaseTrigger::UrgentBypass, &settings, 1),
+            "Срочные обходят тихие часы — накопилось 1 уведомление — ниже"
+        );
+        assert_eq!(
+            release_banner(ReleaseTrigger::UrgentBypass, &settings, 2),
+            "Срочные обходят тихие часы — накопилось 2 уведомления — ниже"
+        );
+        assert_eq!(
+            release_banner(ReleaseTrigger::UrgentBypass, &settings, 5),
+            "Срочные обходят тихие часы — накопилось 5 уведомлений — ниже"
+        );
+
+        assert_eq!(
+            release_banner(ReleaseTrigger::Boundaries, &settings, 2),
+            "Тихие часы: 22:00–08:00. Накопилось 2 уведомления — ниже"
+        );
+        assert_eq!(
+            release_banner(ReleaseTrigger::Timezone, &settings, 1),
+            "Часовой пояс обновлён. Накопилось 1 уведомление — ниже"
+        );
+
+        settings.quiet_hours_enabled = false;
+        assert_eq!(
+            release_banner(ReleaseTrigger::Disabled, &settings, 3),
+            "Тихие часы выключены. Накопилось 3 уведомления — ниже"
+        );
+    }
 }

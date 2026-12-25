@@ -166,6 +166,9 @@ pub async fn create(
         subtasks: request.subtasks,
         recurrence: request.recurrence,
         category_id: request.category_id,
+        reminder_mode: request.reminder_mode.map(Into::into),
+        reminder_offsets: request.reminder_offsets,
+        remind_at: request.remind_at,
     };
     let validated = validate_new_item(list.kind, &household.timezone, new_item, today)?;
 
@@ -220,7 +223,7 @@ pub async fn update(
         &actor,
         id,
         request.version,
-        request.patch,
+        request.patch.into(),
         &household.timezone,
         state.now(),
     )

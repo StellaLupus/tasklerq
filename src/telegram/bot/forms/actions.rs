@@ -5,7 +5,10 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::models::{Item, List, ListKind};
 use crate::domain::recurrence::Due;
-use crate::domain::settings::{NotificationSettingsUpdate, ProfileUpdate, parse_hhmm};
+use crate::domain::settings::{
+    MAX_REMINDER_OFFSET_MINUTES, MAX_REMINDER_OFFSETS, MIN_LEAD_MINUTES, NotificationSettings,
+    NotificationSettingsUpdate, ProfileUpdate, parse_hhmm,
+};
 use crate::domain::shopping::{MAX_SHOPPING_CATEGORIES, MAX_SHOPPING_NAME, MAX_SHOPPING_STORES};
 use crate::storage::repositories::{items, lists, members, shopping, users};
 use crate::telegram::ru;
@@ -14,10 +17,10 @@ use crate::telegram::views::{self};
 use super::state::{apply_text, today};
 use super::{clear, load, start_onboarding};
 use crate::telegram::bot::model::{
-    Form, FormAct, ItemDraft, Screen, ShoppingTextTarget, Step, TimeField,
+    Form, FormAct, ItemDraft, ReminderOffsetTarget, Screen, ShoppingTextTarget, Step, TimeField,
 };
 use crate::telegram::bot::onboarding;
-use crate::telegram::bot::settings::{self, ReleaseTrigger};
+use crate::telegram::bot::settings::{self, ProfileUpdatePlan, ReleaseTrigger};
 use crate::telegram::bot::shopping_manage;
 use crate::telegram::bot::{Ctx, Fail};
 
@@ -31,7 +34,7 @@ use super::editor;
 pub async fn on_text(ctx: &mut Ctx<'_>, form: Form, text: &str) -> Result<(), Fail> {
     match form {
         Form::Onboarding { name, claim_id } => onboarding::on_text(ctx, name, claim_id, text).await,
-        Form::Editor(editor_form) => editor::on_text(ctx, editor_form, text).await,
+        Form::Editor(editor_form) => Box::pin(editor::on_text(ctx, editor_form, text)).await,
         Form::LegacyEdit => legacy_expired(ctx).await,
         Form::DueText {
             item_id,
@@ -45,8 +48,8 @@ pub async fn on_text(ctx: &mut Ctx<'_>, form: Form, text: &str) -> Result<(), Fa
         Form::BulkSelect(state) => crate::telegram::bot::bulk::on_text(ctx, *state).await,
         Form::Rename => rename(ctx, text).await,
         Form::DeleteHousehold => delete_household(ctx, text).await,
-        Form::Lead => set_lead(ctx, text).await,
-        Form::Time { field } => set_time(ctx, field, text).await,
+        Form::Lead { target } => Box::pin(set_lead(ctx, target, text)).await,
+        Form::Time { field } => Box::pin(set_time(ctx, field, text)).await,
         Form::DraftTime { draft_id, index } => draft_time(ctx, draft_id, index, text).await,
         Form::DraftDue { draft_id, index } => draft_due(ctx, draft_id, index, text).await,
         Form::ShoppingText { target, back } => shopping_text(ctx, target, back, text).await,
@@ -163,70 +166,106 @@ async fn rename(ctx: &mut Ctx<'_>, text: &str) -> Result<(), Fail> {
     }
 }
 
-async fn set_lead(ctx: &mut Ctx<'_>, text: &str) -> Result<(), Fail> {
-    let household_id = ctx.household()?.id;
-    let actor = ctx.actor()?;
+async fn set_lead(ctx: &mut Ctx<'_>, target: ReminderOffsetTarget, text: &str) -> Result<(), Fail> {
     let Some(minutes) = text.trim().parse::<u16>().ok() else {
         ctx.banner("Введите число минут, например 30.");
         return ctx.present(Screen::Form).await;
     };
-    let updated = users::update_profile(
-        &mut *ctx.conn,
-        household_id,
-        &actor,
-        ProfileUpdate {
-            notifications: Some(NotificationSettingsUpdate {
-                lead_minutes: Some(minutes),
-                ..NotificationSettingsUpdate::default()
-            }),
-            ..ProfileUpdate::default()
-        },
-        ctx.now,
-    )
-    .await;
-    match updated {
-        Ok(user) => {
-            ctx.user = Some(user);
-            clear(ctx).await?;
-            ctx.present(Screen::Notifications).await
-        }
-        Err(crate::domain::error::DomainError::Validation(_)) => {
-            ctx.banner("Напоминание — от 5 минут до 24 часов (1440 минут).");
-            ctx.present(Screen::Form).await
-        }
-        Err(error) => Err(error.into()),
+    if !(MIN_LEAD_MINUTES..=MAX_REMINDER_OFFSET_MINUTES).contains(&minutes) {
+        ctx.banner(format!(
+            "Напоминание — от {MIN_LEAD_MINUTES} минут до 7 дней ({MAX_REMINDER_OFFSET_MINUTES} минут)."
+        ));
+        return ctx.present(Screen::Form).await;
     }
+
+    let screen = Screen::ReminderOffsets { target };
+    let result = settings::apply_profile_update_with(
+        ctx,
+        |fresh| {
+            let current = NotificationSettings::from_settings(&fresh.settings);
+            let update = match target {
+                ReminderOffsetTarget::Tasks => {
+                    let mut list = current.effective_task_offsets();
+                    if list.contains(&minutes) {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: None,
+                        };
+                    }
+                    if list.len() >= MAX_REMINDER_OFFSETS {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: Some("Сначала уберите одно из трёх смещений."),
+                        };
+                    }
+                    list.push(minutes);
+                    NotificationSettingsUpdate {
+                        task_reminder_offsets: Some(list),
+                        ..NotificationSettingsUpdate::default()
+                    }
+                }
+                ReminderOffsetTarget::Events => {
+                    let mut list = current.event_reminder_offsets.clone();
+                    if list.contains(&minutes) {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: None,
+                        };
+                    }
+                    if list.len() >= MAX_REMINDER_OFFSETS {
+                        return ProfileUpdatePlan::Noop {
+                            toast: None,
+                            banner: Some("Сначала уберите одно из трёх смещений."),
+                        };
+                    }
+                    list.push(minutes);
+                    NotificationSettingsUpdate {
+                        event_reminder_offsets: Some(list),
+                        ..NotificationSettingsUpdate::default()
+                    }
+                }
+            };
+            ProfileUpdatePlan::Apply(Box::new(ProfileUpdate {
+                notifications: Some(update),
+                ..ProfileUpdate::default()
+            }))
+        },
+        screen,
+        None,
+        None,
+        true,
+    )
+    .await?;
+    if result.is_err() {
+        ctx.banner(format!(
+            "Напоминание — от {MIN_LEAD_MINUTES} минут до 7 дней ({MAX_REMINDER_OFFSET_MINUTES} минут)."
+        ));
+        return ctx.present(Screen::Form).await;
+    }
+    Ok(())
 }
 
 async fn set_time(ctx: &mut Ctx<'_>, field: TimeField, text: &str) -> Result<(), Fail> {
-    let household_id = ctx.household()?.id;
-    let actor = ctx.actor()?;
     let value = text.trim();
 
     // Домен проверяет и формат, и несовпадение границ тихих часов.
-    let updated = users::update_profile(
-        &mut *ctx.conn,
-        household_id,
-        &actor,
+    let result = settings::apply_profile_update(
+        ctx,
         ProfileUpdate {
             notifications: Some(field.update(value)),
             ..ProfileUpdate::default()
         },
-        ctx.now,
+        field.back_screen(),
+        field.trigger(),
+        None,
+        true,
     )
-    .await;
-    match updated {
-        Ok(user) => {
-            clear(ctx).await?;
-            settings::finish_settings_change(ctx, user, Screen::Notifications, field.trigger())
-                .await
-        }
-        Err(crate::domain::error::DomainError::Validation(_)) => {
-            ctx.banner(time_error(field, value));
-            ctx.present(Screen::Form).await
-        }
-        Err(error) => Err(error.into()),
+    .await?;
+    if result.is_err() {
+        ctx.banner(time_error(field, value));
+        return ctx.present(Screen::Form).await;
     }
+    Ok(())
 }
 
 impl TimeField {
@@ -236,11 +275,22 @@ impl TimeField {
         let time = Some(value.to_owned());
         match self {
             Self::Digest => update.digest_time = time,
+            Self::EveningDigest => update.evening_digest_time = time,
             Self::AllDay => update.all_day_time = time,
+            Self::AllDayEve => update.all_day_eve_time = time,
             Self::QuietStart => update.quiet_start = time,
             Self::QuietEnd => update.quiet_end = time,
         }
         update
+    }
+
+    /// Владеющий подэкран настроек уведомлений.
+    fn back_screen(self) -> Screen {
+        match self {
+            Self::AllDay | Self::AllDayEve => Screen::ReminderSettings,
+            Self::Digest | Self::EveningDigest => Screen::DigestSettings,
+            Self::QuietStart | Self::QuietEnd => Screen::QuietSettings,
+        }
     }
 
     /// Правка границ тихих часов может сделать текущий момент не тихим: тогда
@@ -405,7 +455,7 @@ pub async fn on_action(ctx: &mut Ctx<'_>, act: FormAct) -> Result<(), Fail> {
         return super::expired(ctx).await;
     };
     match form {
-        Form::Editor(editor_form) => editor::on_action(ctx, editor_form, act).await,
+        Form::Editor(editor_form) => Box::pin(editor::on_action(ctx, editor_form, act)).await,
         Form::LegacyEdit => legacy_expired(ctx).await,
         Form::DueText { item_id, back, .. } => {
             clear(ctx).await?;
@@ -437,14 +487,15 @@ pub async fn on_action(ctx: &mut Ctx<'_>, act: FormAct) -> Result<(), Fail> {
         | Form::Search
         | Form::Rename
         | Form::DeleteHousehold
-        | Form::Lead
+        | Form::Lead { .. }
         | Form::Time { .. } => {
             // У остальных форм одна кнопка — отмена.
             clear(ctx).await?;
             let back = match form {
                 Form::Rename => Screen::Profile,
                 Form::DeleteHousehold => Screen::Danger,
-                Form::Lead | Form::Time { .. } => Screen::Notifications,
+                Form::Lead { target } => Screen::ReminderOffsets { target },
+                Form::Time { field } => field.back_screen(),
                 _ => Screen::Menu,
             };
             if ctx.user.is_none() {

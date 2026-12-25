@@ -72,6 +72,34 @@ pub fn hours(n: i64) -> String {
     format!("{n} {}", plural(n, "час", "часа", "часов"))
 }
 
+/// Компактная подпись смещения напоминания: «15 мин», «1 ч», «1 ч 30 мин», «3 дн», «7 дн».
+pub fn lead_time_label(minutes: u16) -> String {
+    const DAY: u16 = 1440;
+    const HOUR: u16 = 60;
+    if minutes >= DAY {
+        let days = minutes / DAY;
+        let rem = minutes % DAY;
+        let hours = rem / HOUR;
+        let mins = rem % HOUR;
+        match (hours, mins) {
+            (0, 0) => format!("{days} дн"),
+            (h, 0) => format!("{days} дн {h} ч"),
+            (0, m) => format!("{days} дн {m} мин"),
+            (h, m) => format!("{days} дн {h} ч {m} мин"),
+        }
+    } else if minutes >= HOUR {
+        let hours = minutes / HOUR;
+        let mins = minutes % HOUR;
+        if mins == 0 {
+            format!("{hours} ч")
+        } else {
+            format!("{hours} ч {mins} мин")
+        }
+    } else {
+        format!("{minutes} мин")
+    }
+}
+
 /// «5 результатов».
 pub fn results(n: i64) -> String {
     format!(
@@ -1158,5 +1186,21 @@ mod tests {
                 "bulk UI string must not contain forbidden word: {text}"
             );
         }
+    }
+
+    #[test]
+    fn lead_time_label_formats_presets_and_compound_durations() {
+        assert_eq!(lead_time_label(5), "5 мин");
+        assert_eq!(lead_time_label(15), "15 мин");
+        assert_eq!(lead_time_label(30), "30 мин");
+        assert_eq!(lead_time_label(60), "1 ч");
+        assert_eq!(lead_time_label(90), "1 ч 30 мин");
+        assert_eq!(lead_time_label(180), "3 ч");
+        assert_eq!(lead_time_label(1440), "1 дн");
+        assert_eq!(lead_time_label(1500), "1 дн 1 ч");
+        assert_eq!(lead_time_label(1445), "1 дн 5 мин");
+        assert_eq!(lead_time_label(1505), "1 дн 1 ч 5 мин");
+        assert_eq!(lead_time_label(4320), "3 дн");
+        assert_eq!(lead_time_label(10_080), "7 дн");
     }
 }

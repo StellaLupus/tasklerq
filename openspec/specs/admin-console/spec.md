@@ -692,10 +692,10 @@ MUST NOT сохраняться; события выпуска и отзыва M
 
 Консоль SHALL отдавать выгрузку household файлом JSON в том же формате, что
 `tasklerq admin export`, включая `saved_views`, `shopping_categories`,
-`shopping_stores` (с порядками отделов) и `shopping_category_memory`. Выгрузка
+`shopping_stores`, `shopping_category_memory`, `members[].settings` и поля
+напоминаний `items[]` (фильтруя `reminders` по `item_id IS NOT NULL`). Выгрузка
 MUST NOT содержать хеши токенов и секреты, ответ MUST запрещать кеширование.
-Событие выгрузки MUST записываться в аудит без содержимого — и при выгрузке из
-консоли, и при выгрузке через CLI.
+Событие выгрузки MUST писаться в аудит без содержимого — и из консоли, и из CLI.
 
 #### Scenario: Выгрузка
 
@@ -722,3 +722,12 @@ MUST NOT содержать хеши токенов и секреты, отве�
   `shopping_category_memory`, а `items[]` содержат `category_id`
 - **AND** выгрузка по-прежнему не содержит токенов, секретов и данных другого
   household
+
+#### Scenario: Выгрузка с индивидуальными напоминаниями и существующими сводками
+
+- **WHEN** в household есть задачи с `reminder_mode`/`reminder_offsets`/`remind_at`,
+  расширенные настройки уведомлений участников и записи сводок (`item_id IS NULL`)
+  в `notification_deliveries`
+- **THEN** выгрузка завершается без ошибки (`reminders` отфильтрованы по
+  `item_id IS NOT NULL`), `items[]` содержат поля напоминаний, а
+  `members[].settings` — настройки уведомлений

@@ -8,7 +8,10 @@ mod row;
 mod stats;
 mod write;
 
-pub use find::{FilteredPage, SearchHit, list_filtered_page, matching_ids, search};
+pub use find::{
+    FilteredPage, SearchHit, ensure_digest_compatible_view, is_digest_compatible_filter,
+    is_digest_compatible_view, list_filtered_page, list_for_digest_view, matching_ids, search,
+};
 pub use lifecycle::{can_undo, complete, reopen, revert_completion, soft_delete, undo_last};
 pub(crate) use lifecycle::{
     complete_with_event, ensure_can_modify, restore_from_snapshot, soft_delete_with_event,

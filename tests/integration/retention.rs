@@ -1521,3 +1521,423 @@ async fn retention_purges_old_bulk_operations_with_drafts_cutoff() {
             .expect("remaining bulk operations");
     assert_eq!(remaining, vec![recent_id]);
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_typed_delivery(
+    pool: &PgPool,
+    household_id: Uuid,
+    user_id: Uuid,
+    item_id: Option<Uuid>,
+    kind: &str,
+    occurrence_key: &str,
+    status: &str,
+    updated_at: DateTime<Utc>,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind, status,
+             scheduled_at, deferred, outbox_seq, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6::notification_kind, $7::notification_status,
+                 $8, false, NULL, $8, $8)",
+    )
+    .bind(id)
+    .bind(household_id)
+    .bind(user_id)
+    .bind(item_id)
+    .bind(occurrence_key)
+    .bind(kind)
+    .bind(status)
+    .bind(updated_at)
+    .execute(pool)
+    .await
+    .expect("typed delivery");
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_keeps_reminders_for_at_least_9_days() {
+    let db = support::isolated_db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+    let task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        support::new_item(household.tasks_list_id, "Задача"),
+    )
+    .await;
+
+    let rem_5d = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(task.id),
+        "reminder",
+        "2026-11-01T10:00:00.000000Z#m15",
+        "sent",
+        now - Duration::days(5),
+    )
+    .await;
+    let rem_10d = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(task.id),
+        "reminder",
+        "2026-10-25T10:00:00.000000Z#m15",
+        "sent",
+        now - Duration::days(10),
+    )
+    .await;
+    let digest_5d = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        None,
+        "digest",
+        "digest:2026-11-01",
+        "sent",
+        now - Duration::days(5),
+    )
+    .await;
+    let assignment_5d = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(task.id),
+        "assignment",
+        "event:1",
+        "sent",
+        now - Duration::days(5),
+    )
+    .await;
+    let snooze_5d = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(task.id),
+        "snooze",
+        "snooze:1",
+        "sent",
+        now - Duration::days(5),
+    )
+    .await;
+
+    let cfg = RetentionConfig {
+        outbox_days: 1,
+        ..config()
+    };
+    retention::run(&db.pool, &cfg, now)
+        .await
+        .expect("retention");
+
+    let remaining: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM notification_deliveries WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_all(&db.pool)
+            .await
+            .expect("remaining");
+    assert!(remaining.contains(&rem_5d), "5d reminder must be kept");
+    assert!(
+        !remaining.contains(&rem_10d),
+        "10d #m15 reminder must be purged"
+    );
+    assert!(!remaining.contains(&digest_5d), "5d digest must be purged");
+    assert!(
+        !remaining.contains(&assignment_5d),
+        "5d assignment must be purged"
+    );
+    assert!(!remaining.contains(&snooze_5d), "5d snooze must be purged");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_protects_remind_at_and_overdue_for_open_tasks() {
+    let db = support::isolated_db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+    let old = now - Duration::days(15);
+
+    let open_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        support::new_item(household.tasks_list_id, "Открытая"),
+    )
+    .await;
+    let done_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        support::new_item(household.tasks_list_id, "Выполненная"),
+    )
+    .await;
+    let deleted_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &household.owner(),
+        support::new_item(household.tasks_list_id, "Удалённая"),
+    )
+    .await;
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    items::complete(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        done_task.id,
+        Some(done_task.version),
+        "Europe/Moscow",
+        now - Duration::days(1),
+    )
+    .await
+    .expect("complete");
+    items::soft_delete(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        deleted_task.id,
+        now - Duration::days(1),
+    )
+    .await
+    .expect("soft_delete");
+    drop(conn);
+
+    let open_at = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(open_task.id),
+        "reminder",
+        "at:2026-10-01T10:00:00.000000Z",
+        "sent",
+        old,
+    )
+    .await;
+    let open_overdue = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(open_task.id),
+        "reminder",
+        "2026-10-01T10:00:00.000000Z#overdue:3",
+        "sent",
+        old,
+    )
+    .await;
+    let done_at = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(done_task.id),
+        "reminder",
+        "at:2026-10-01T10:00:00.000000Z",
+        "sent",
+        old,
+    )
+    .await;
+    let done_overdue = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(done_task.id),
+        "reminder",
+        "2026-10-01T10:00:00.000000Z#overdue:1",
+        "sent",
+        old,
+    )
+    .await;
+    let del_at = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(deleted_task.id),
+        "reminder",
+        "at:2026-10-01T10:00:00.000000Z",
+        "sent",
+        old,
+    )
+    .await;
+    let del_overdue = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(deleted_task.id),
+        "reminder",
+        "2026-10-01T10:00:00.000000Z#overdue:1",
+        "sent",
+        old,
+    )
+    .await;
+
+    let cfg = RetentionConfig {
+        outbox_days: 1,
+        ..config()
+    };
+    retention::run(&db.pool, &cfg, now)
+        .await
+        .expect("retention");
+
+    let remaining: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM notification_deliveries WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_all(&db.pool)
+            .await
+            .expect("remaining");
+    assert!(remaining.contains(&open_at), "open task at: must be kept");
+    assert!(
+        remaining.contains(&open_overdue),
+        "open task #overdue: must be kept"
+    );
+    assert!(
+        !remaining.contains(&done_at),
+        "done task at: must be purged"
+    );
+    assert!(
+        !remaining.contains(&done_overdue),
+        "done task #overdue: must be purged"
+    );
+    assert!(
+        !remaining.contains(&del_at),
+        "deleted task at: must be purged"
+    );
+    assert!(
+        !remaining.contains(&del_overdue),
+        "deleted task #overdue: must be purged"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_protects_remind_at_for_future_events_and_purges_past_events() {
+    let db = support::isolated_db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc::now();
+    let old = now - Duration::days(15);
+
+    let mut future_ev_in = support::new_item(household.events_list_id, "Будущее событие");
+    future_ev_in.due_at = Some(now + Duration::hours(2));
+    let future_ev = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        future_ev_in,
+    )
+    .await;
+
+    let mut past_ev_in = support::new_item(household.events_list_id, "Прошедшее событие");
+    past_ev_in.due_at = Some(now - Duration::hours(3));
+    past_ev_in.end_at = Some(now - Duration::hours(2));
+    let past_ev = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        past_ev_in,
+    )
+    .await;
+
+    let mut active_allday_in =
+        support::new_item(household.events_list_id, "Сегодняшнее вседневное");
+    active_allday_in.due_date = Some(now.date_naive());
+    let active_allday = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        active_allday_in,
+    )
+    .await;
+
+    let mut past_allday_in = support::new_item(household.events_list_id, "Давнее вседневное");
+    past_allday_in.due_date = Some(now.date_naive() - Duration::days(3));
+    let past_allday = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        past_allday_in,
+    )
+    .await;
+
+    let future_at = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(future_ev.id),
+        "reminder",
+        "at:2026-10-01T10:00:00.000000Z",
+        "sent",
+        old,
+    )
+    .await;
+    let past_at = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(past_ev.id),
+        "reminder",
+        "at:2026-10-01T10:00:00.000000Z",
+        "sent",
+        old,
+    )
+    .await;
+    let active_allday_at = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(active_allday.id),
+        "reminder",
+        "at:2026-10-01T10:00:00.000000Z",
+        "sent",
+        old,
+    )
+    .await;
+    let past_allday_at = insert_typed_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(past_allday.id),
+        "reminder",
+        "at:2026-10-01T10:00:00.000000Z",
+        "sent",
+        old,
+    )
+    .await;
+
+    let cfg = RetentionConfig {
+        outbox_days: 1,
+        ..config()
+    };
+    retention::run(&db.pool, &cfg, now)
+        .await
+        .expect("retention");
+
+    let remaining: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM notification_deliveries WHERE household_id = $1")
+            .bind(household.household_id)
+            .fetch_all(&db.pool)
+            .await
+            .expect("remaining");
+    assert!(
+        remaining.contains(&future_at),
+        "future event at: must be kept"
+    );
+    assert!(
+        remaining.contains(&active_allday_at),
+        "current all-day event at: must be kept"
+    );
+    assert!(
+        !remaining.contains(&past_at),
+        "past event at: must be purged"
+    );
+    assert!(
+        !remaining.contains(&past_allday_at),
+        "past all-day event at: must be purged"
+    );
+}

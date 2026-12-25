@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::models::{
-    Field, Item, ItemPatch, ItemPriority, ItemStatus, List, ListKind, MonthRule, Recurrence,
-    RecurrenceFreq,
+    Field, Item, ItemPatch, ItemPriority, ItemReminderMode, ItemStatus, List, ListKind, MonthRule,
+    Recurrence, RecurrenceFreq,
 };
 use crate::domain::recurrence::{Due, resolve_local};
 use crate::storage::repositories::{items, lists, saved_views, shopping, users};
@@ -25,6 +25,42 @@ use super::{Ctx, Fail};
 
 /// Сколько последних выполнений показывает карточка.
 const RECENT_COMPLETIONS: usize = 5;
+
+/// Короткое описание индивидуальных напоминаний элемента.
+///
+/// Возвращает `None`, если на элементе заданы только настройки по умолчанию
+/// (`Default` без `remind_at`): карточка в этом случае строку не показывает.
+pub(super) fn reminder_summary(
+    mode: ItemReminderMode,
+    offsets: &[u16],
+    remind_at: Option<DateTime<Utc>>,
+    tz: Tz,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if mode == ItemReminderMode::Default && remind_at.is_none() {
+        return None;
+    }
+    if mode == ItemReminderMode::Mute {
+        return Some("выкл".to_owned());
+    }
+    let mut parts = Vec::new();
+    if mode == ItemReminderMode::Custom {
+        if offsets.is_empty() {
+            parts.push("свои (не выбраны)".to_owned());
+        } else {
+            let mut sorted = offsets.to_vec();
+            sorted.sort_unstable_by(|a, b| b.cmp(a));
+            let labels: Vec<String> = sorted.into_iter().map(ru::lead_time_label).collect();
+            parts.push(format!("за {}", labels.join(", ")));
+        }
+    }
+    if let Some(at) = remind_at {
+        let label = ru::due_label(Some(at), None, tz, now)
+            .unwrap_or_else(|| at.with_timezone(&tz).format("%d.%m, %H:%M").to_string());
+        parts.push(format!("разовое: {label}"));
+    }
+    Some(parts.join(" · "))
+}
 
 /// Название приоритета с маркером, понятным без цвета.
 pub fn priority_label(priority: ItemPriority) -> &'static str {
@@ -315,6 +351,17 @@ pub async fn view(
         if let Some(next) = next_occurrence(&item, ctx) {
             ui = ui.text(format!("Следующее: {next}"));
         }
+    }
+    if !shopping_like
+        && let Some(summary) = reminder_summary(
+            item.reminder_mode,
+            item.reminder_offsets.as_deref().unwrap_or(&[]),
+            item.remind_at,
+            ctx.tz,
+            ctx.now,
+        )
+    {
+        ui = ui.text(format!("🔔 Напоминания: {summary}"));
     }
     let (done_count, total) = item.subtask_progress();
     if total > 0 {

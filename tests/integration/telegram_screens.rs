@@ -1828,28 +1828,29 @@ async fn settings_profile_timezone_and_notifications() {
     bot.press("Назад").await;
     bot.assert_screen_contains("Настройки");
     bot.press("Уведомления").await;
-    bot.assert_screen_contains("🔔 Напоминания: за 15 мин");
+    bot.assert_screen_contains("🔔 Напоминания о сроках: за 15 мин");
 
-    // Выключенные напоминания скрывают уточняющие кнопки.
-    bot.press_after("🔔 Напоминания", "Выкл").await;
-    bot.assert_screen_contains("🔔 Напоминания: выкл");
-    assert!(bot.find_button("⏱ За").is_none());
-    assert!(bot.find_button("без времени").is_none());
+    // Выключенные напоминания скрывают кнопку перехода в подэкран.
+    bot.press_after("🔔 Напоминания о сроках", "Выкл").await;
+    bot.assert_screen_contains("🔔 Напоминания о сроках: выкл");
+    assert!(bot.find_button("Настроить напоминания").is_none());
 
-    // Выбор срока на отдельном экране возвращает на уведомления.
-    bot.press_after("🔔 Напоминания", "Вкл").await;
-    bot.press("⏱ За 15 мин").await;
-    bot.assert_screen_contains("Настройки › Уведомления › За сколько напоминать?");
+    // Выбор смещения на подэкране «Смещения задач».
+    bot.press_after("🔔 Напоминания о сроках", "Вкл").await;
+    bot.press("Настроить напоминания").await;
+    bot.press("Смещения задач").await;
+    bot.assert_screen_contains("Настройки › Уведомления › Напоминания › Смещения задач");
     bot.press("30 мин").await;
-    bot.assert_screen_contains("🔔 Напоминания: за 30 мин");
+    bot.press("15 мин").await;
+    bot.assert_screen_contains("Выбрано (до 3): 30 мин");
 
     // Своё значение вне диапазона отклоняется, форма остаётся открытой.
-    bot.press("⏱ За 30 мин").await;
     bot.press("Своё").await;
     bot.text("2").await;
     bot.assert_screen_contains("от 5 минут");
     bot.text("45").await;
-    bot.assert_screen_contains("Напоминания: за 45 мин");
+    bot.assert_screen_contains("45 мин");
+    bot.assert_screen_contains("30 мин");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1913,13 +1914,14 @@ async fn quiet_hours_can_be_switched_and_hide_boundaries_when_off() {
     bot.press("Настройки").await;
     bot.press("Уведомления").await;
     bot.assert_screen_contains("🌙 Тихие часы: 22:00–08:00");
-    bot.assert_has_button("Начало тихих: 22:00");
-    bot.assert_has_button("Конец тихих: 08:00");
+    bot.assert_has_button("Настроить тихие часы");
 
     bot.press_after("🌙 Тихие часы", "Выкл").await;
     bot.assert_screen_contains("🌙 Тихие часы: выкл");
+    assert!(bot.find_button("Настроить тихие часы").is_none());
     assert!(bot.find_button("Начало тихих").is_none());
     assert!(bot.find_button("Конец тихих").is_none());
+    assert!(bot.find_button("Срочные обходят").is_none());
     let screen = bot.screen();
     let quiet = &screen[screen.find("🌙 Тихие часы").expect("quiet block")..];
     assert!(
@@ -1931,8 +1933,7 @@ async fn quiet_hours_can_be_switched_and_hide_boundaries_when_off() {
 
     bot.press_after("🌙 Тихие часы", "Вкл").await;
     bot.assert_screen_contains("🌙 Тихие часы: 22:00–08:00");
-    bot.assert_has_button("Начало тихих: 22:00");
-    bot.assert_has_button("Конец тихих: 08:00");
+    bot.assert_has_button("Настроить тихие часы");
     let screen = bot.screen();
     let quiet = &screen[screen.find("🌙 Тихие часы").expect("quiet block")..];
     assert!(
@@ -1941,6 +1942,11 @@ async fn quiet_hours_can_be_switched_and_hide_boundaries_when_off() {
             .any(|(label, _)| label == "Выкл"),
         "the toggle must name the action:\n{screen}"
     );
+
+    bot.press("Настроить тихие часы").await;
+    bot.assert_has_button("Начало тихих: 22:00");
+    bot.assert_has_button("Конец тихих: 08:00");
+    bot.assert_has_button("Срочные обходят тихие часы: Вкл");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1950,6 +1956,7 @@ async fn reminder_for_tasks_without_due_time_has_a_clear_label() {
 
     bot.press("Настройки").await;
     bot.press("Уведомления").await;
+    bot.press("Настроить напоминания").await;
     bot.assert_has_button("без времени — в 09:00");
     assert!(!bot.screen().contains("Вседневн"));
 
@@ -1966,15 +1973,14 @@ async fn settings_edit_notification_times_and_reject_invalid_values() {
     bot.press("Настройки").await;
     assert!(!bot.screen().contains("Тихие часы:"));
     bot.press("Уведомления").await;
-    bot.assert_screen_contains("🌅 Утренняя сводка: 08:30");
-    bot.assert_has_button("Время сводки: 08:30");
-    bot.assert_has_button("без времени — в 09:00");
-    bot.assert_has_button("Начало тихих: 22:00");
-    bot.assert_has_button("Конец тихих: 08:00");
+    bot.assert_screen_contains("🌅 Сводки: утро 08:30");
 
     // Время сводки: ошибки формата не меняют прежнее значение.
+    bot.press("Настроить сводки").await;
+    bot.assert_screen_contains("🌅 Утренняя сводка: 08:30");
+    bot.assert_has_button("Время сводки: 08:30");
     bot.press("Время сводки").await;
-    bot.assert_screen_contains("Во сколько присылать сводку");
+    bot.assert_screen_contains("Во сколько присылать утреннюю сводку");
     for bad in ["25:00", "9-30"] {
         bot.text(bad).await;
         bot.assert_screen_contains("формате HH:MM");
@@ -1989,6 +1995,9 @@ async fn settings_edit_notification_times_and_reject_invalid_values() {
     );
 
     // Время напоминания о задачах без срока.
+    bot.press("Назад").await;
+    bot.press("Настроить напоминания").await;
+    bot.assert_has_button("без времени — в 09:00");
     bot.press("без времени").await;
     bot.assert_screen_contains("задачах без времени");
     bot.text("10:15").await;
@@ -1999,6 +2008,10 @@ async fn settings_edit_notification_times_and_reject_invalid_values() {
     );
 
     // Начало и конец тихих часов не могут совпадать; прежний конец остаётся.
+    bot.press("Назад").await;
+    bot.press("Настроить тихие часы").await;
+    bot.assert_has_button("Начало тихих: 22:00");
+    bot.assert_has_button("Конец тихих: 08:00");
     bot.press("Начало тихих").await;
     bot.text("23:00").await;
     bot.assert_has_button("Начало тихих: 23:00");
@@ -2020,20 +2033,10 @@ async fn digest_scope_switches_on_the_notifications_screen() {
 
     bot.press("Настройки").await;
     bot.press("Уведомления").await;
+    bot.press("Настроить сводки").await;
     bot.assert_screen_contains("🌅 Утренняя сводка: 08:30");
     bot.assert_screen_contains("Задачи в сводке: все в семье");
     bot.assert_has_button("👤 Только мои");
-    // Строка и переключатель — внутри блока сводки.
-    let screen = bot.screen();
-    let block = &screen[screen.find("🌅 Утренняя сводка").expect("digest block")
-        ..screen.find("👤 О назначениях").expect("assignments block")];
-    assert!(block.contains("Задачи в сводке: все в семье"), "{block}");
-    assert!(
-        support::telegram::buttons(block)
-            .iter()
-            .any(|(label, _)| label == "👤 Только мои"),
-        "the scope toggle must sit in the digest block:\n{block}"
-    );
 
     bot.press("👤 Только мои").await;
     bot.assert_screen_contains("Задачи в сводке: только мои");
@@ -2051,7 +2054,7 @@ async fn digest_scope_switches_on_the_notifications_screen() {
         DigestScope::All
     );
 
-    // При выключенной сводке ни строки, ни переключателя нет.
+    // При выключенной утренней и вечерней сводке ни строки, ни переключателя нет.
     bot.press_after("🌅 Утренняя сводка", "Выкл").await;
     bot.assert_screen_contains("🌅 Утренняя сводка: выкл");
     assert!(!bot.screen().contains("Задачи в сводке"));
@@ -2071,6 +2074,7 @@ async fn notification_time_changes_apply_on_the_next_scheduler_tick() {
 
     bot.press("Настройки").await;
     bot.press("Уведомления").await;
+    bot.press("Настроить сводки").await;
     bot.press("Время сводки").await;
     bot.text("09:15").await;
     bot.assert_screen_contains("Время сводки: 09:15");
@@ -2104,6 +2108,8 @@ async fn notification_time_changes_apply_on_the_next_scheduler_tick() {
             .await
             .digest_enabled
     );
+    bot.press("Назад").await;
+    bot.press("Настроить напоминания").await;
     bot.press("без времени").await;
     bot.text("14:00").await;
 
@@ -2179,7 +2185,7 @@ async fn bot_answers_user_actions_during_quiet_hours() {
 
     bot.press("Уведомления").await;
     bot.assert_screen_contains("🌙 Тихие часы: 22:00–08:00");
-    bot.assert_has_button("Начало тихих: 22:00");
+    bot.assert_has_button("Настроить тихие часы");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2588,7 +2594,14 @@ async fn notification_actions_are_idempotent() {
 
     // Напоминание ставится в outbox так же, как это сделает планировщик.
     let tz: chrono_tz::Tz = "Europe/Moscow".parse().expect("tz");
-    let ui = notify::reminder_ui(&item, &list, tz, bot.now, Some(15));
+    let ui = notify::reminder_ui(
+        &item,
+        &list,
+        tz,
+        bot.now,
+        notify::ReminderHeading::InMinutes(15),
+        "09:00",
+    );
     {
         let mut conn = db.pool.acquire().await.expect("conn");
         let html = notify::render_notice(&mut conn, bot.chat, household.household_id, &ui, bot.now)
@@ -2611,7 +2624,7 @@ async fn notification_actions_are_idempotent() {
         .expect("enqueue");
     }
     bot.deliver().await;
-    bot.assert_latest_contains("⏰ Через 15 минут");
+    bot.assert_latest_contains("⏰ Через 15 мин");
     bot.assert_latest_contains("Оплатить интернет");
     let (notice_id, notice_html) = bot.latest();
     let button_of = |label: &str| {
@@ -2624,7 +2637,7 @@ async fn notification_actions_are_idempotent() {
     let done = button_of("Выполнено");
 
     // Отложить: исходное сообщение обновляется, а доставку создаёт планировщик.
-    let snooze = button_of("на час");
+    let snooze = button_of("😴 1 ч");
     bot.press_data(&snooze, notice_id).await;
     bot.assert_latest_contains("Напомню");
     let scheduled: i64 = sqlx::query_scalar(
@@ -3858,7 +3871,14 @@ async fn action_labels_do_not_say_gotovo() {
     .await
     .expect("list");
     let tz: chrono_tz::Tz = "Europe/Moscow".parse().expect("tz");
-    let reminder = notify::reminder_ui(&task, &list, tz, bot.now, Some(15));
+    let reminder = notify::reminder_ui(
+        &task,
+        &list,
+        tz,
+        bot.now,
+        notify::ReminderHeading::InMinutes(15),
+        "09:00",
+    );
     let entries = [BatchEntry {
         item_id: task.id,
         kind: NotificationKind::Reminder,
@@ -4177,11 +4197,16 @@ async fn every_screen_has_back_and_no_legacy_return_labels() {
     owner.press("Назад").await;
     owner.assert_screen_contains("Настройки");
 
-    // Время напоминания — ребёнок экрана уведомлений.
+    // Подэкраны настроек уведомлений (глубины 4–5).
     owner.press("Уведомления").await;
-    owner.press("⏱ За 15 мин").await;
+    owner.press("Настроить напоминания").await;
     assert_navigation(&owner, true);
-    owner.assert_screen_contains("Настройки › Уведомления › За сколько напоминать?");
+    owner.assert_screen_contains("Настройки › Уведомления › Напоминания");
+    owner.press("Смещения задач").await;
+    assert_navigation(&owner, true);
+    owner.assert_screen_contains("Настройки › Уведомления › Напоминания › Смещения задач");
+    owner.press("Назад").await;
+    owner.assert_screen_contains("Настройки › Уведомления › Напоминания");
     owner.press("Назад").await;
     owner.assert_screen_contains("Уведомления");
     owner.press("Назад").await;
@@ -7935,4 +7960,726 @@ async fn editor_step_category_paginates_and_is_hidden_on_checklist() {
         "checklist editor must not show category line:\n{}",
         owner.screen()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notification_subscreens_offsets_overdue_digest_views_and_lead_alias() {
+    use tasklerq::domain::search::{FilterSpec, SavedViewScope, StatusQuery};
+    use tasklerq::domain::settings::ReminderMinPriority;
+    use tasklerq::storage::repositories::saved_views;
+
+    let db = db().await;
+    let mut bot = onboarded_named(&db.pool, "Alice").await;
+    let household = household_for(&db.pool, bot.chat).await;
+
+    // Создадим 1 совместимый и 3 несовместимых вида (Shopping, Checklist, Done).
+    let (compat_view, shopping_view, checklist_view, done_view) = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        let compat = saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Household,
+            None,
+            "Срочные дела",
+            FilterSpec {
+                status: StatusQuery::Open,
+                list_kind: Some(ListKind::Tasks),
+                ..FilterSpec::default()
+            },
+            bot.now,
+        )
+        .await
+        .expect("compat view");
+        let shopping = saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Household,
+            None,
+            "Покупки вид",
+            FilterSpec {
+                list_kind: Some(ListKind::Shopping),
+                ..FilterSpec::default()
+            },
+            bot.now,
+        )
+        .await
+        .expect("shopping view");
+        let checklist = saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Household,
+            None,
+            "Чеклист вид",
+            FilterSpec {
+                list_kind: Some(ListKind::Checklist),
+                ..FilterSpec::default()
+            },
+            bot.now,
+        )
+        .await
+        .expect("checklist view");
+        let done = saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Household,
+            None,
+            "Выполненные вид",
+            FilterSpec {
+                status: StatusQuery::Done,
+                ..FilterSpec::default()
+            },
+            bot.now,
+        )
+        .await
+        .expect("done view");
+        (compat, shopping, checklist, done)
+    };
+
+    // 1. ReminderSettings + ReminderOffsets (Tasks)
+    bot.press("Настройки").await;
+    bot.press("Уведомления").await;
+    bot.press("Настроить напоминания").await;
+    bot.assert_screen_contains("Настройки › Уведомления › Напоминания");
+    bot.assert_has_button("без времени — в 09:00");
+    assert!(!bot.screen().contains("Вседневн"));
+
+    // Переключение порога приоритета и «Накануне».
+    bot.press("Высокие+").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .reminder_min_priority,
+        ReminderMinPriority::High
+    );
+    bot.press("Накануне: Вкл").await;
+    bot.press("Накануне: 20:00").await;
+    bot.text("19:30").await;
+    bot.assert_screen_contains("Накануне: 19:30");
+    let settings = notification_settings(&db.pool, bot.chat).await;
+    assert!(settings.all_day_eve_enabled);
+    assert_eq!(settings.all_day_eve_time, "19:30");
+
+    // Смещения задач: нельзя снять последнее, до 3 смещений, 4-е → пояснение, ручной ввод 10080.
+    bot.press("Смещения задач").await;
+    bot.press("15 мин").await;
+    bot.assert_screen_contains("Должно остаться хотя бы одно смещение");
+    bot.press("1 ч").await;
+    bot.press("1 дн").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![1440, 60, 15]
+    );
+    bot.press("3 дн").await;
+    bot.assert_screen_contains("Сначала уберите одно из трёх смещений");
+
+    // Форма Form::Lead при уже 3 смещениях.
+    bot.press("Своё").await;
+    bot.text("10080").await;
+    bot.assert_screen_contains("Сначала уберите одно из трёх смещений");
+    // Снимаем одно и добавляем 7 дней (10080) вручную.
+    bot.press("1 дн").await;
+    bot.press("Своё").await;
+    bot.text("10080").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![10_080, 60, 15]
+    );
+
+    // 2. Смещения событий + «Как у задач».
+    bot.press("Назад").await;
+    bot.press("Смещения событий").await;
+    bot.assert_screen_contains("как у задач");
+    bot.press("3 ч").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .event_reminder_offsets,
+        vec![180]
+    );
+    bot.press("Как у задач").await;
+    assert!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .event_reminder_offsets
+            .is_empty()
+    );
+
+    // 3. OverdueSettings
+    bot.press("Назад").await;
+    bot.press("Повторы просроченных").await;
+    bot.assert_screen_contains("Настройки › Уведомления › Напоминания › Просроченные");
+    bot.press("Вкл").await;
+    bot.press("4 ч").await;
+    bot.press("2 повтора").await;
+    bot.press("Срочные").await;
+    let settings = notification_settings(&db.pool, bot.chat).await;
+    assert!(settings.overdue_repeat_enabled);
+    assert_eq!(settings.overdue_repeat_hours, 4);
+    assert_eq!(settings.overdue_repeat_max, 2);
+    assert_eq!(settings.overdue_min_priority, ReminderMinPriority::Urgent);
+
+    // 4. DigestSettings + DigestViewPicker (независимая вечерняя сводка + фильтрация видов).
+    bot.press("Назад").await;
+    bot.press("Назад").await;
+    bot.press("Настроить сводки").await;
+    bot.assert_screen_contains("Настройки › Уведомления › Сводки");
+    bot.press("Пропускать пустую: Вкл").await;
+    bot.press("Вид сводки").await;
+    bot.assert_screen_contains("Настройки › Уведомления › Сводки › Вид сводки");
+    bot.assert_has_button(&compat_view.name);
+    assert!(bot.find_button(&shopping_view.name).is_none());
+    assert!(bot.find_button(&checklist_view.name).is_none());
+    assert!(bot.find_button(&done_view.name).is_none());
+
+    bot.press(&compat_view.name).await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .digest_view_id,
+        Some(compat_view.id)
+    );
+    bot.press("Вид сводки").await;
+    bot.press("Стандартная сводка").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .digest_view_id,
+        None
+    );
+
+    // Выключаем утреннюю сводку и включаем вечернюю независимо.
+    bot.press_after("🌅 Утренняя сводка", "Выкл").await;
+    bot.press("Вечерняя: Вкл").await;
+    bot.press("Время вечерней: 20:00").await;
+    bot.text("21:15").await;
+    let settings = notification_settings(&db.pool, bot.chat).await;
+    assert!(!settings.digest_enabled);
+    assert!(settings.evening_digest_enabled);
+    assert_eq!(settings.evening_digest_time, "21:15");
+    assert!(settings.digest_skip_empty);
+
+    // 5. Screen::LeadTime алиас открывает смещения задач.
+    let (message_id, _) = bot.active();
+    let lead_alias = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        Action::Go {
+            to: Screen::LeadTime,
+        },
+    )
+    .await;
+    bot.press_data(&lead_alias, message_id).await;
+    bot.assert_screen_contains("Смещения задач");
+
+    // 6. TextRoute::General на подэкранах: свободный текст открывает быстрое добавление.
+    bot.text("Купить батарейки").await;
+    bot.assert_screen_contains("Купить батарейки");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_more_clears_open_conversation_form() {
+    use tasklerq::domain::search::{FilterSpec, SavedViewScope};
+    use tasklerq::storage::repositories::saved_views;
+
+    let db = db().await;
+    let mut bot = onboarded_named(&db.pool, "Alice").await;
+    let household = household_for(&db.pool, bot.chat).await;
+
+    let view = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        saved_views::create(
+            &mut conn,
+            household.household_id,
+            SavedViewScope::Household,
+            None,
+            "Рабочие",
+            FilterSpec::default(),
+            bot.now,
+        )
+        .await
+        .expect("view")
+    };
+
+    // Открываем форму поиска (пишет запись в conversation_states).
+    bot.press("Поиск").await;
+    let open_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_states WHERE chat_id = $1")
+            .bind(bot.chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("conversation count");
+    assert_eq!(open_before, 1);
+
+    // Нажимаем Action::DigestMore — форма должна быть очищена.
+    let (message_id, _) = bot.active();
+    let token = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        Action::DigestMore {
+            view_id: view.id,
+            fallback: Box::new(Screen::Mine { page: 0 }),
+        },
+    )
+    .await;
+    bot.press_data(&token, message_id).await;
+
+    let open_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM conversation_states WHERE chat_id = $1")
+            .bind(bot.chat)
+            .fetch_one(&db.pool)
+            .await
+            .expect("conversation count after");
+    assert_eq!(
+        open_after, 0,
+        "DigestMore must clear open conversation form"
+    );
+    bot.assert_screen_contains("Рабочие");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_reminder_offsets_can_be_toggled_off_and_all_day_line_has_no_duplicate() {
+    let db = db().await;
+    let mut bot = onboarded_named(&db.pool, "Alice").await;
+
+    bot.press("Настройки").await;
+    bot.press("Уведомления").await;
+    bot.press("Настроить напоминания").await;
+    bot.assert_screen_contains("Задачи без времени: в 09:00");
+    assert!(!bot.screen().contains("без времени: без времени"));
+    bot.assert_has_button("без времени — в 09:00");
+
+    // Добавляем 3 не-пресетных смещения для задач: 45, 90, 120.
+    bot.press("Смещения задач").await;
+    bot.press("Своё").await;
+    bot.text("45").await;
+    bot.press("15 мин").await;
+    bot.press("Своё").await;
+    bot.text("90").await;
+    bot.press("Своё").await;
+    bot.text("120").await;
+
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 90, 45]
+    );
+    bot.assert_has_button("✓ 2 ч");
+    bot.assert_has_button("✓ 1 ч 30 мин");
+    bot.assert_has_button("✓ 45 мин");
+
+    // Снимаем одно не-пресетное смещение — экран разблокирован, можно добавить пресет или новое «Своё…».
+    bot.press("✓ 1 ч 30 мин").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 45]
+    );
+    assert!(bot.find_button("✓ 1 ч 30 мин").is_none());
+    bot.assert_has_button("✓ 2 ч");
+    bot.assert_has_button("✓ 45 мин");
+
+    bot.press("30 мин").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 45, 30]
+    );
+    bot.press("30 мин").await;
+    bot.press("Своё").await;
+    bot.text("25").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .effective_task_offsets(),
+        vec![120, 45, 25]
+    );
+    bot.assert_has_button("✓ 25 мин");
+
+    // То же для не-пресетного смещения событий.
+    bot.press("Назад").await;
+    bot.press("Смещения событий").await;
+    bot.press("Своё").await;
+    bot.text("45").await;
+    assert_eq!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .event_reminder_offsets,
+        vec![45]
+    );
+    bot.assert_has_button("✓ 45 мин");
+
+    bot.press("✓ 45 мин").await;
+    assert!(
+        notification_settings(&db.pool, bot.chat)
+            .await
+            .event_reminder_offsets
+            .is_empty()
+    );
+    assert!(bot.find_button("✓ 45 мин").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_and_event_cards_show_non_default_reminders_and_hide_default() {
+    use chrono::Duration;
+    use tasklerq::domain::models::{Actor, ItemReminderMode, NewItem, UserRole};
+    use tasklerq::domain::validation::validate_new_item;
+    use tasklerq::storage::repositories::items;
+
+    let db = db().await;
+    let mut bot = onboarded_named(&db.pool, "Alice").await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let tasks_list = household.tasks_list_id;
+    let events_list = household.events_list_id;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+    let remind_at = bot.now + Duration::hours(26);
+    let event_start = bot.now + Duration::hours(48);
+    let today = bot
+        .now
+        .with_timezone(&chrono_tz::Europe::Moscow)
+        .date_naive();
+
+    let create = |list_id: Uuid,
+                  kind: ListKind,
+                  title: &str,
+                  due_at: Option<DateTime<Utc>>,
+                  mode: Option<ItemReminderMode>,
+                  offsets: Option<Vec<u16>>,
+                  at: Option<DateTime<Utc>>| {
+        let pool = db.pool.clone();
+        let actor = actor.clone();
+        let title = title.to_owned();
+        let now = bot.now;
+        async move {
+            let mut conn = pool.acquire().await.expect("conn");
+            let validated = validate_new_item(
+                kind,
+                "Europe/Moscow",
+                NewItem {
+                    list_id,
+                    title,
+                    notes: None,
+                    priority: tasklerq::domain::models::ItemPriority::Normal,
+                    due_at,
+                    due_date: None,
+                    end_at: None,
+                    end_date: None,
+                    assignee_user_id: None,
+                    source: tasklerq::domain::models::ItemSource::Telegram,
+                    quantity: None,
+                    unit: None,
+                    tags: Vec::new(),
+                    subtasks: Vec::new(),
+                    recurrence: None,
+                    category_id: tasklerq::domain::models::Field::Missing,
+                    reminder_mode: mode,
+                    reminder_offsets: offsets,
+                    remind_at: at,
+                },
+                today,
+            )
+            .expect("validate");
+            items::create(
+                &mut conn,
+                household.household_id,
+                &actor,
+                list_id,
+                validated,
+                None,
+                now,
+            )
+            .await
+            .expect("create")
+        }
+    };
+
+    let task_default = create(
+        tasks_list,
+        ListKind::Tasks,
+        "Обычная задача",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let task_mute = create(
+        tasks_list,
+        ListKind::Tasks,
+        "Тихая задача",
+        None,
+        Some(ItemReminderMode::Mute),
+        None,
+        None,
+    )
+    .await;
+    let task_custom = create(
+        tasks_list,
+        ListKind::Tasks,
+        "Свои пороги задача",
+        Some(event_start),
+        Some(ItemReminderMode::Custom),
+        Some(vec![1440, 60]),
+        Some(remind_at),
+    )
+    .await;
+    let event_default = create(
+        events_list,
+        ListKind::Events,
+        "Обычное событие",
+        Some(event_start),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let event_custom = create(
+        events_list,
+        ListKind::Events,
+        "Событие с напоминанием",
+        Some(event_start),
+        Some(ItemReminderMode::Custom),
+        Some(vec![60]),
+        Some(remind_at),
+    )
+    .await;
+
+    let open_card = |item_id: Uuid| Action::Go {
+        to: Screen::Item {
+            item_id,
+            back: Box::new(Screen::Menu),
+            completion_id: None,
+        },
+    };
+
+    let (msg_id, _) = bot.active();
+    let cb = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        open_card(task_default.id),
+    )
+    .await;
+    bot.press_data(&cb, msg_id).await;
+    assert!(!bot.screen().contains("🔔 Напоминания"));
+
+    let (msg_id, _) = bot.active();
+    let cb = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        open_card(task_mute.id),
+    )
+    .await;
+    bot.press_data(&cb, msg_id).await;
+    bot.assert_screen_contains("🔔 Напоминания: выкл");
+
+    let (msg_id, _) = bot.active();
+    let cb = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        open_card(task_custom.id),
+    )
+    .await;
+    bot.press_data(&cb, msg_id).await;
+    bot.assert_screen_contains("🔔 Напоминания: за 1 дн, 1 ч · разовое:");
+
+    let (msg_id, _) = bot.active();
+    let cb = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        open_card(event_default.id),
+    )
+    .await;
+    bot.press_data(&cb, msg_id).await;
+    assert!(!bot.screen().contains("🔔 Напоминания"));
+
+    let (msg_id, _) = bot.active();
+    let cb = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        open_card(event_custom.id),
+    )
+    .await;
+    bot.press_data(&cb, msg_id).await;
+    bot.assert_screen_contains("🔔 Напоминания: за 1 ч · разовое:");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editor_creates_and_edits_task_and_event_reminders_and_resets_on_switch_to_shopping() {
+    use chrono::Timelike;
+    use tasklerq::domain::models::{Actor, ItemReminderMode, UserRole};
+    use tasklerq::domain::settings::{NotificationSettingsUpdate, ProfileUpdate};
+    use tasklerq::storage::repositories::{items, users};
+
+    let db = db().await;
+    let mut bot = onboarded_named(&db.pool, "Alice").await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let actor = Actor::user(household.owner_id, UserRole::Owner);
+    let tasks_list = household.tasks_list_id;
+    let events_list = household.events_list_id;
+    let shopping_list = household.shopping_list_id;
+
+    // Устанавливаем пользовательское время вседневных напоминаний 08:15.
+    {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        users::update_profile(
+            &mut conn,
+            household.household_id,
+            &actor,
+            ProfileUpdate {
+                notifications: Some(NotificationSettingsUpdate {
+                    all_day_time: Some("08:15".to_owned()),
+                    ..NotificationSettingsUpdate::default()
+                }),
+                ..ProfileUpdate::default()
+            },
+            bot.now,
+        )
+        .await
+        .expect("update all_day_time");
+    }
+
+    // 1. Создаём задачу без срока с Custom [60, 15] и remind_at датой без времени ("завтра" -> 08:15).
+    bot.press("Задачи").await;
+    bot.press("Добавить").await;
+    bot.text("Позвонить в банк").await;
+    bot.press("🔔 Напоминания").await;
+    bot.press("Свои пороги").await;
+    // Пустой Custom отклоняется при нажатии «Применить».
+    bot.press("Применить").await;
+    bot.assert_screen_contains("Выберите хотя бы один порог");
+    bot.press("1 ч").await;
+    bot.press("15 мин").await;
+    bot.press("⏰ Точное время").await;
+    // Некорректный ввод оставляет редактор открытым.
+    bot.text("когда-нибудь").await;
+    bot.assert_screen_contains("Не понял дату и время");
+    // Дата без времени подставляет all_day_time (08:15).
+    bot.text("завтра").await;
+    bot.assert_screen_contains("08:15");
+    bot.press("Применить").await;
+    bot.press("Сохранить").await;
+
+    let created_task = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        items::list_by_list(&mut conn, household.household_id, tasks_list)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|item| item.title == "Позвонить в банк")
+            .expect("created task")
+    };
+    assert_eq!(created_task.due_at, None);
+    assert_eq!(created_task.due_date, None);
+    assert_eq!(created_task.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(created_task.reminder_offsets, Some(vec![60, 15]));
+    let remind_at = created_task.remind_at.expect("remind_at saved");
+    let local = remind_at.with_timezone(&chrono_tz::Europe::Moscow);
+    assert_eq!((local.hour(), local.minute()), (8, 15));
+
+    // 2. Редактируем задачу: смена на Mute скрывает «Точное время» и очищает remind_at.
+    bot.press("Позвонить в банк").await;
+    bot.assert_screen_contains("🔔 Напоминания: за 1 ч, 15 мин · разовое:");
+    bot.press("Править").await;
+    bot.press("🔔 Напоминания").await;
+    bot.press("Без напоминаний").await;
+    assert!(bot.find_button("⏰ Точное время").is_none());
+    bot.press("Применить").await;
+    bot.press("Сохранить").await;
+    bot.assert_screen_contains("🔔 Напоминания: выкл");
+
+    let muted_task = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        items::get(&mut conn, household.household_id, created_task.id)
+            .await
+            .expect("get task")
+    };
+    assert_eq!(muted_task.reminder_mode, ItemReminderMode::Mute);
+    assert_eq!(muted_task.reminder_offsets, None);
+    assert_eq!(muted_task.remind_at, None);
+
+    // 3. Создаём событие с Custom [60, 15].
+    let (msg_id, _) = bot.active();
+    let add_event = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        Action::Add {
+            list_id: Some(events_list),
+            kind: ListKind::Events,
+            back: Some(Screen::Menu),
+        },
+    )
+    .await;
+    bot.press_data(&add_event, msg_id).await;
+    bot.text("Визит к врачу").await;
+    bot.press("Начало").await;
+    bot.press("Завтра").await;
+    bot.press("🔔 Напоминания").await;
+    bot.press("Свои пороги").await;
+    bot.press("1 ч").await;
+    bot.press("15 мин").await;
+    bot.press("Применить").await;
+    bot.press("Сохранить").await;
+
+    let created_event = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        items::list_by_list(&mut conn, household.household_id, events_list)
+            .await
+            .expect("events")
+            .into_iter()
+            .find(|item| item.title == "Визит к врачу")
+            .expect("created event")
+    };
+    assert_eq!(created_event.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(created_event.reminder_offsets, Some(vec![60, 15]));
+
+    // 4. Новый элемент: настраиваем напоминания в Tasks, затем переключаем список на Shopping -> сохраняется без 422.
+    let (msg_id, _) = bot.active();
+    let add_task = action_callback(
+        &db.pool,
+        bot.chat,
+        household.household_id,
+        Action::Add {
+            list_id: Some(tasks_list),
+            kind: ListKind::Tasks,
+            back: Some(Screen::Menu),
+        },
+    )
+    .await;
+    bot.press_data(&add_task, msg_id).await;
+    bot.text("Купить хлеб").await;
+    bot.press("🔔 Напоминания").await;
+    bot.press("Свои пороги").await;
+    bot.press("1 ч").await;
+    bot.press("Применить").await;
+    bot.press("📋 Список").await;
+    bot.press("Покупки").await;
+    assert!(bot.find_button("🔔 Напоминания").is_none());
+    bot.press("Сохранить").await;
+
+    let shopping_item = {
+        let mut conn = db.pool.acquire().await.expect("conn");
+        items::list_by_list(&mut conn, household.household_id, shopping_list)
+            .await
+            .expect("shopping")
+            .into_iter()
+            .find(|item| item.title == "Купить хлеб")
+            .expect("created shopping item")
+    };
+    assert_eq!(shopping_item.reminder_mode, ItemReminderMode::Default);
+    assert_eq!(shopping_item.reminder_offsets, None);
+    assert_eq!(shopping_item.remind_at, None);
 }

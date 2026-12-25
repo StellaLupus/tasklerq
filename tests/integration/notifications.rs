@@ -27,7 +27,8 @@ use tasklerq::domain::settings::{DigestScope, NotificationSettingsUpdate, Profil
 use tasklerq::jobs::digest::{DigestSection, DigestSnapshotItem, request_manual};
 use tasklerq::jobs::domain::DomainTicker;
 use tasklerq::jobs::scheduler::{
-    Scheduler, TickStats, all_day_occurrence_key, occurrence_key, snooze_origin,
+    Scheduler, TickStats, all_day_in_day_occurrence_key, all_day_occurrence_key, occurrence_key,
+    snooze_origin, timed_offset_occurrence_key,
 };
 use tasklerq::storage::repositories::notifications::{self, NewDelivery, NotificationKind};
 use tasklerq::storage::repositories::{items, lists, members, users};
@@ -768,7 +769,7 @@ async fn delivered_reminder(db: &TestDb, title: &str) -> (Harness, TestHousehold
 /// Нажать «Отложить на час» в напоминании и вернуть срок snooze-доставки.
 async fn snooze_reminder(bot: &mut Harness, pool: &PgPool, item_id: Uuid) -> DateTime<Utc> {
     let (message_id, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), message_id)
+    bot.press_data(&button_of(&html, "😴 1 ч"), message_id)
         .await;
     sqlx::query_scalar(
         "SELECT scheduled_at FROM notification_deliveries
@@ -818,7 +819,7 @@ async fn timed_reminder_fires_exactly_at_lead_time() {
     let rows = delivery_rows(&db.pool, item.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "sent");
-    assert_eq!(rows[0].1, occurrence_key(due));
+    assert_eq!(rows[0].1, timed_offset_occurrence_key(due, 15));
     assert!(rows[0].2.is_some());
 }
 
@@ -906,7 +907,7 @@ async fn timed_event_reminder_goes_to_its_participant_at_lead_time() {
     let rows = delivery_rows(&db.pool, event.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "sent");
-    assert_eq!(rows[0].1, occurrence_key(due));
+    assert_eq!(rows[0].1, timed_offset_occurrence_key(due, 15));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -944,7 +945,7 @@ async fn a_multiday_all_day_event_reminds_only_on_its_first_day() {
     assert_eq!(messages(&db.pool, chat).await.len(), 1);
     let rows = delivery_rows(&db.pool, event.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].1, all_day_occurrence_key(first));
+    assert_eq!(rows[0].1, all_day_in_day_occurrence_key(first));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1005,8 +1006,8 @@ async fn each_recurring_event_occurrence_gets_its_own_reminder() {
     );
     let rows = delivery_rows(&db.pool, event.id).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].1, occurrence_key(start));
-    assert_eq!(rows[1].1, occurrence_key(next_start));
+    assert_eq!(rows[0].1, timed_offset_occurrence_key(start, 15));
+    assert_eq!(rows[1].1, timed_offset_occurrence_key(next_start, 15));
     assert_eq!(messages(&db.pool, chat).await.len(), 2);
 }
 
@@ -1094,7 +1095,7 @@ async fn a_changed_occurrence_cancels_the_reminder_of_the_old_one() {
     let rows = delivery_rows(&db.pool, event.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "cancelled");
-    assert_eq!(rows[0].1, occurrence_key(start));
+    assert_eq!(rows[0].1, timed_offset_occurrence_key(start, 15));
 
     let mut conn = db.pool.acquire().await.expect("conn");
     let current = items::get(&mut conn, household.household_id, event.id)
@@ -1217,7 +1218,7 @@ async fn restart_does_not_duplicate_and_next_occurrence_gets_its_own_delivery() 
     let rows = delivery_rows(&db.pool, item.id).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_ne!(rows[0].1, rows[1].1);
-    assert_eq!(rows[1].1, occurrence_key(next_due));
+    assert_eq!(rows[1].1, timed_offset_occurrence_key(next_due, 15));
     assert_eq!(messages(&db.pool, chat).await.len(), 2);
 }
 
@@ -1871,7 +1872,7 @@ async fn all_day_reminder_fires_at_user_local_nine_and_only_on_due_day() {
     let rows = delivery_rows(&db.pool, item.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "sent");
-    assert_eq!(rows[0].1, all_day_occurrence_key(due_date));
+    assert_eq!(rows[0].1, all_day_in_day_occurrence_key(due_date));
 
     let next_day = local_utc(vladivostok, due_date + Duration::days(1), 9, 0);
     assert_eq!(
@@ -2293,7 +2294,7 @@ async fn rescheduling_an_occurrence_moves_the_pending_reminder() {
     );
     assert!(
         rows.iter()
-            .any(|row| { row.0 == "sent" && row.1 == occurrence_key(new_due) })
+            .any(|row| { row.0 == "sent" && row.1 == timed_offset_occurrence_key(new_due, 15) })
     );
 }
 
@@ -2436,7 +2437,7 @@ async fn cancelled_delivery_is_revived_when_the_same_due_becomes_relevant_again(
         household.household_id,
         household.owner_id,
         Some(item.id),
-        &occurrence_key(due),
+        &timed_offset_occurrence_key(due, 15),
         "pending",
         due - Duration::minutes(15),
     )
@@ -8750,7 +8751,7 @@ async fn sync_returns_copy_when_completion_undone_before_delete() {
     sync_tick(&mut stand, at + Duration::minutes(5)).await;
 
     let html = message_html(&stand.bot, stand.bot_msg);
-    assert!(html.contains("⏰ Пора"), "{html}");
+    assert!(html.contains("⏰ Через 10 мин"), "{html}");
     assert!(html.contains("✓ Выполнено"), "{html}");
     assert!(
         buttons(&html).len() > 1,
@@ -8798,7 +8799,7 @@ async fn sync_returns_copy_when_completion_removed_by_reopen() {
     sync_tick(&mut stand, at + Duration::minutes(5)).await;
 
     let html = message_html(&stand.bot, stand.bot_msg);
-    assert!(html.contains("⏰ Пора"), "{html}");
+    assert!(html.contains("⏰ Через 10 мин"), "{html}");
     assert!(
         buttons(&html).len() > 1,
         "action buttons must return: {html}"
@@ -8915,7 +8916,7 @@ async fn sync_closes_delivered_snooze_copy() {
     .await;
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (msg, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), msg).await;
+    bot.press_data(&button_of(&html, "😴 1 ч"), msg).await;
     let snooze_at = at + Duration::hours(1);
     bot.advance(Duration::hours(1));
     scheduler(&db.pool)
@@ -9013,7 +9014,7 @@ async fn sync_redraws_snoozed_message_before_snooze_delivery() {
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (msg, html) = bot.latest();
     // «😴 Напомню …»: snooze-доставка ещё не доставлена.
-    bot.press_data(&button_of(&html, "на час"), msg).await;
+    bot.press_data(&button_of(&html, "😴 1 ч"), msg).await;
     assert!(
         message_html(&bot, msg).contains("😴 Напомню"),
         "{}",
@@ -9338,7 +9339,7 @@ async fn sync_returns_copy_when_assignee_removed_within_window() {
     sync_tick(&mut stand, at + Duration::minutes(4)).await;
 
     let html = message_html(&stand.bot, stand.bot_msg);
-    assert!(html.contains("⏰ Пора"), "{html}");
+    assert!(html.contains("⏰ Через 11 мин"), "{html}");
     assert!(
         buttons(&html).len() > 1,
         "action buttons must return: {html}"
@@ -9382,7 +9383,7 @@ async fn sync_returns_petya_copy_when_reassigned_to_petya() {
     sync_tick(&mut stand, at + Duration::minutes(4)).await;
 
     let html = message_html(&stand.bot, stand.bot_msg);
-    assert!(html.contains("⏰ Пора"), "{html}");
+    assert!(html.contains("⏰ Через 11 мин"), "{html}");
     assert!(
         buttons(&html).len() > 1,
         "action buttons must return: {html}"
@@ -9739,7 +9740,7 @@ async fn sync_does_not_close_snooze_copy_of_a_different_occurrence() {
     .await;
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (msg, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), msg).await;
+    bot.press_data(&button_of(&html, "😴 1 ч"), msg).await;
     let snooze_at = at + Duration::hours(1);
     bot.advance(Duration::hours(1));
     scheduler(&db.pool)
@@ -11557,7 +11558,7 @@ async fn sync_does_not_close_reminder_or_snooze_when_assignee_removed() {
         .find(|(_, html)| html.contains("Snooze Пети"))
         .cloned()
         .expect("snooze source message");
-    bot.press_data(&button_of(&snooze_src_html, "на час"), snooze_src_msg)
+    bot.press_data(&button_of(&snooze_src_html, "😴 1 ч"), snooze_src_msg)
         .await;
     let snooze_at = at + Duration::hours(1);
     tick_and_deliver(&mut bot, &db.pool, snooze_at).await;
@@ -11723,4 +11724,1264 @@ async fn sync_completed_or_deleted_task_with_cleared_assignee_not_marked_unassig
             .as_deref(),
         Some("assigned")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_offset_picks_nearest_triggered_and_fires_next_offset() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    set_notifications_without_digest(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "task_reminder_offsets": [1440, 60, 15],
+            "lead_minutes": 15
+        }),
+    )
+    .await;
+    let due = rounded_now() + Duration::hours(3);
+    let item = create_task(
+        &db,
+        &household,
+        "Сдать отчёт",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let scheduler = scheduler(&db.pool);
+
+    // Задача создана за 30 минут до срока: уже наступили 1440 и 60, но планируется
+    // только одно ближайшее к сроку смещение (#m60), а не два сразу.
+    let first = scheduler
+        .tick(due - Duration::minutes(30))
+        .await
+        .expect("tick at -30m");
+    assert_eq!(first.planned, 1);
+    assert_eq!(first.delivered, 1);
+    let rows = delivery_rows(&db.pool, item.id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, timed_offset_occurrence_key(due, 60));
+
+    // Повторный тик через минуту не должен допланировать #m1440.
+    let repeat = scheduler
+        .tick(due - Duration::minutes(29))
+        .await
+        .expect("tick at -29m");
+    assert_eq!(repeat.planned, 0);
+    assert_eq!(repeat.delivered, 0);
+
+    // За 15 минут наступает следующее смещение (#m15).
+    let second = scheduler
+        .tick(due - Duration::minutes(15))
+        .await
+        .expect("tick at -15m");
+    assert_eq!(second.planned, 1);
+    assert_eq!(second.delivered, 1);
+    let sent = messages(&db.pool, chat).await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].contains("⏰ Через 30 мин"), "{sent:?}");
+    assert!(sent[1].contains("⏰ Через 15 мин"), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_day_eve_and_priority_threshold_with_custom_override() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    set_notifications_without_digest(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "all_day_eve_enabled": true,
+            "all_day_eve_time": "20:00",
+            "all_day_time": "09:00",
+            "reminder_min_priority": "high"
+        }),
+    )
+    .await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let due_date = NaiveDate::from_ymd_opt(2026, 11, 10).expect("date");
+    let normal_task = create_all_day_task(
+        &db,
+        &household,
+        "Обычная задача",
+        due_date,
+        Some(household.owner_id),
+    )
+    .await;
+    let custom_task = create_all_day_task(
+        &db,
+        &household,
+        "Свои пороги",
+        due_date,
+        Some(household.owner_id),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE items SET reminder_mode = 'custom', reminder_offsets = ARRAY[1440] WHERE id = $1",
+    )
+    .bind(custom_task.id)
+    .execute(&db.pool)
+    .await
+    .expect("custom offsets");
+
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let scheduler = scheduler(&db.pool);
+
+    // Накануне в 20:00: обычная задача отфильтрована по reminder_min_priority = high,
+    // а custom (>= 1440) перекрывает порог и получает #d1 («⏰ Завтра»).
+    let eve = scheduler
+        .tick(local_utc(moscow, due_date - Duration::days(1), 20, 0))
+        .await
+        .expect("eve tick");
+    assert_eq!(eve.planned, 1);
+    assert_eq!(eve.delivered, 1);
+    assert!(delivery_rows(&db.pool, normal_task.id).await.is_empty());
+    let sent = messages(&db.pool, chat).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("⏰ Завтра"), "{sent:?}");
+    assert!(sent[0].contains("Свои пороги"), "{sent:?}");
+
+    // В день срока в 09:00 custom получает #d0 («⏰ Сегодня»).
+    let day = scheduler
+        .tick(local_utc(moscow, due_date, 9, 0))
+        .await
+        .expect("day tick");
+    assert_eq!(day.planned, 1);
+    assert_eq!(day.delivered, 1);
+    let sent = messages(&db.pool, chat).await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("⏰ Сегодня"), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remind_at_fires_for_dateless_and_all_day_and_skips_past_event() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    set_notifications_without_digest(
+        &db.pool,
+        household.owner_id,
+        json!({"reminder_min_priority": "urgent"}),
+    )
+    .await;
+    let now = rounded_now() + Duration::hours(2);
+
+    // 1. Задача без срока с remind_at перекрывает reminder_min_priority.
+    let dateless = create_task(
+        &db,
+        &household,
+        "Без срока",
+        None,
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE items SET remind_at = $2 WHERE id = $1")
+        .bind(dateless.id)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .expect("set remind_at");
+
+    // 2. Вседневная задача с due_date в другой день + remind_at: in_window() не отменяет at:.
+    let other_day = now.date_naive() + Duration::days(3);
+    let all_day = create_all_day_task(
+        &db,
+        &household,
+        "На другой день",
+        other_day,
+        Some(household.owner_id),
+    )
+    .await;
+    sqlx::query("UPDATE items SET remind_at = $2 WHERE id = $1")
+        .bind(all_day.id)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .expect("set remind_at");
+
+    // 3. Прошедшее событие с remind_at не должно планироваться (без цикла pending <-> cancelled).
+    let past_event = create_event(
+        &db,
+        &household,
+        "Прошедшее событие",
+        now - Duration::hours(2),
+        now - Duration::hours(1),
+    )
+    .await;
+    assign_without_notice(&db.pool, past_event.id, household.owner_id).await;
+    sqlx::query("UPDATE items SET remind_at = $2 WHERE id = $1")
+        .bind(past_event.id)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .expect("set event remind_at");
+
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let stats = scheduler(&db.pool).tick(now).await.expect("tick");
+    assert_eq!(stats.planned, 2);
+    assert_eq!(stats.delivered, 2);
+    assert!(delivery_rows(&db.pool, past_event.id).await.is_empty());
+    let sent = messages(&db.pool, chat).await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent.iter().all(|m| m.contains("⏰ Напоминание")),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mute_cancels_pending_snooze_and_blocks_reminders() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    let due = rounded_now() + Duration::hours(3);
+    let item = create_task(
+        &db,
+        &household,
+        "Тихая задача",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    let snooze_at = due - Duration::minutes(10);
+    insert_snooze_with_origin(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        item.id,
+        &notifications::snooze_key(snooze_at),
+        Some(&occurrence_key(due)),
+        snooze_at,
+    )
+    .await
+    .expect("pending snooze");
+    sqlx::query("UPDATE items SET reminder_mode = 'mute' WHERE id = $1")
+        .bind(item.id)
+        .execute(&db.pool)
+        .await
+        .expect("mute item");
+
+    let stats = scheduler(&db.pool)
+        .tick(due - Duration::minutes(15))
+        .await
+        .expect("tick");
+    assert_eq!(stats.cancelled, 1);
+    assert_eq!(stats.planned, 0);
+    assert_eq!(stats.delivered, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overdue_repeat_anti_storm_and_snooze_cooldown() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    set_notifications_without_digest(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "overdue_repeat_enabled": true,
+            "overdue_repeat_hours": 4,
+            "overdue_repeat_max": 2
+        }),
+    )
+    .await;
+    let due = rounded_now() - Duration::days(3);
+    let item = create_task(
+        &db,
+        &household,
+        "Давно просрочена",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let scheduler = scheduler(&db.pool);
+
+    // 1. Задача просрочена 3 дня назад, но при первом тике планируется ровно один
+    // повтор (#overdue:1), а не все сразу (anti-storm).
+    let t0 = rounded_now();
+    let s1 = scheduler.tick(t0).await.expect("first overdue tick");
+    assert_eq!(s1.planned, 1);
+    assert_eq!(s1.delivered, 1);
+    let sent = messages(&db.pool, chat).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("⏰ Просрочено"), "{sent:?}");
+
+    // 2. Через 2 часа cooldown (4 ч) ещё не прошёл.
+    let s2 = scheduler
+        .tick(t0 + Duration::hours(2))
+        .await
+        .expect("cooldown tick");
+    assert_eq!(s2.planned, 0);
+    assert_eq!(s2.delivered, 0);
+
+    // 3. Активный pending snooze подавляет #overdue:2 даже спустя 4 часа.
+    let snooze_at = t0 + Duration::hours(5);
+    insert_snooze_with_origin(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        item.id,
+        &notifications::snooze_key(snooze_at),
+        Some(&occurrence_key(due)),
+        snooze_at,
+    )
+    .await
+    .expect("pending snooze");
+    let suppressed = scheduler
+        .tick(t0 + Duration::hours(4))
+        .await
+        .expect("suppressed by pending snooze");
+    assert_eq!(suppressed.planned, 0);
+    assert_eq!(suppressed.delivered, 0);
+
+    // 4. В t0 + 5h уходит snooze; после него cooldown 4 ч отсчитывается от отправки snooze.
+    let snooze_tick = scheduler.tick(snooze_at).await.expect("deliver snooze");
+    assert_eq!(snooze_tick.delivered, 1);
+    assert_eq!(snooze_tick.planned, 0);
+
+    // Спустя 3 часа после snooze (t0 + 8h) повтор ещё не должен планироваться.
+    let too_soon = scheduler
+        .tick(snooze_at + Duration::hours(3))
+        .await
+        .expect("before snooze cooldown");
+    assert_eq!(too_soon.planned, 0);
+    assert_eq!(too_soon.delivered, 0);
+
+    // Спустя 4 часа после snooze (t0 + 9h) уходит #overdue:2.
+    let s3 = scheduler
+        .tick(snooze_at + Duration::hours(4))
+        .await
+        .expect("second overdue tick");
+    assert_eq!(s3.planned, 1);
+    assert_eq!(s3.delivered, 1);
+
+    // Спустя ещё 4 часа лимит max = 2 исчерпан.
+    let s4 = scheduler
+        .tick(snooze_at + Duration::hours(8))
+        .await
+        .expect("limit tick");
+    assert_eq!(s4.planned, 0);
+    assert_eq!(s4.delivered, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_0032_keys_deduplicate_pending_and_sent_but_not_cancelled() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    set_notifications_without_digest(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "task_reminder_offsets": [60, 15],
+            "lead_minutes": 15,
+            "all_day_time": "09:00"
+        }),
+    )
+    .await;
+    // Детерминированные дата и время: due = 12:00 MSK, так что тики в due - 60m (11:00)
+    // и due - 15m (11:45) гарантированно позже all_day_time (09:00) в тот же день.
+    let moscow = chrono_tz::Europe::Moscow;
+    let today = NaiveDate::from_ymd_opt(2026, 11, 10).expect("day");
+    let due = local_utc(moscow, today, 12, 0);
+    let scheduler = scheduler(&db.pool);
+
+    // 1. Legacy `pending` блокирует создание новых `#m<offset>` того же вхождения.
+    let pending_item = create_task(
+        &db,
+        &household,
+        "Legacy pending",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    insert_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(pending_item.id),
+        &occurrence_key(due),
+        "pending",
+        due - Duration::minutes(15),
+    )
+    .await
+    .expect("legacy pending");
+
+    // 2. Legacy `sent` (отправлено в due - 60m) подавляет `#m60`, но позволяет `#m15`.
+    let sent_item = create_task(
+        &db,
+        &household,
+        "Legacy sent",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    insert_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(sent_item.id),
+        &occurrence_key(due),
+        "sent",
+        due - Duration::minutes(60),
+    )
+    .await
+    .expect("legacy sent");
+
+    // 3. Legacy `cancelled` НЕ блокирует создание `#m60`.
+    let cancelled_item = create_task(
+        &db,
+        &household,
+        "Legacy cancelled",
+        Some(due),
+        Some(household.owner_id),
+        None,
+    )
+    .await;
+    insert_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(cancelled_item.id),
+        &occurrence_key(due),
+        "cancelled",
+        due - Duration::minutes(60),
+    )
+    .await
+    .expect("legacy cancelled");
+
+    // 4. Вседневный legacy `sent` (`date:YYYY-MM-DD`) подавляет `#d0`, а
+    // контрольный вседневный legacy `cancelled` в тот же тик (11:00 >= 09:00)
+    // получает `#d0`.
+    let all_day_item = create_all_day_task(
+        &db,
+        &household,
+        "Legacy all-day sent",
+        today,
+        Some(household.owner_id),
+    )
+    .await;
+    insert_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(all_day_item.id),
+        &all_day_occurrence_key(today),
+        "sent",
+        local_utc(moscow, today, 9, 0),
+    )
+    .await
+    .expect("legacy all-day sent");
+
+    let all_day_cancelled_item = create_all_day_task(
+        &db,
+        &household,
+        "Legacy all-day cancelled",
+        today,
+        Some(household.owner_id),
+    )
+    .await;
+    insert_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        Some(all_day_cancelled_item.id),
+        &all_day_occurrence_key(today),
+        "cancelled",
+        local_utc(moscow, today, 9, 0),
+    )
+    .await
+    .expect("legacy all-day cancelled");
+
+    // В due - 60m (11:00 MSK >= 09:00 MSK):
+    // - pending_item не получает #m60 (живёт legacy pending);
+    // - sent_item не получает #m60 (подавлено legacy sent);
+    // - cancelled_item получает #m60 (cancelled не блокирует);
+    // - all_day_item не получает #d0 (подавлено legacy sent);
+    // - all_day_cancelled_item получает #d0 (контроль: окно 09:00 уже наступило).
+    let at_60 = scheduler
+        .tick(due - Duration::minutes(60))
+        .await
+        .expect("tick -60m");
+    assert_eq!(at_60.planned, 2);
+    assert_eq!(delivery_rows(&db.pool, pending_item.id).await.len(), 1);
+    assert_eq!(delivery_rows(&db.pool, sent_item.id).await.len(), 1);
+    assert!(
+        delivery_rows(&db.pool, cancelled_item.id)
+            .await
+            .iter()
+            .any(|r| r.0 == "sent" && r.1 == timed_offset_occurrence_key(due, 60))
+    );
+    assert_eq!(delivery_rows(&db.pool, all_day_item.id).await.len(), 1);
+    assert!(
+        delivery_rows(&db.pool, all_day_cancelled_item.id)
+            .await
+            .iter()
+            .any(|r| r.0 == "sent" && r.1 == all_day_in_day_occurrence_key(today))
+    );
+
+    // В due - 15m (11:45 MSK):
+    // - pending_item доставляет существующий legacy pending без создания #m15;
+    // - sent_item получает #m15 (scheduled_at > legacy_sent_at);
+    // - cancelled_item получает #m15;
+    // - all_day_item по-прежнему не получает #d0.
+    let at_15 = scheduler
+        .tick(due - Duration::minutes(15))
+        .await
+        .expect("tick -15m");
+    let pending_rows = delivery_rows(&db.pool, pending_item.id).await;
+    assert_eq!(pending_rows.len(), 1, "{pending_rows:?}");
+    assert_eq!(pending_rows[0].0, "sent");
+    assert_eq!(pending_rows[0].1, occurrence_key(due));
+    assert!(
+        delivery_rows(&db.pool, sent_item.id)
+            .await
+            .iter()
+            .any(|r| r.0 == "sent" && r.1 == timed_offset_occurrence_key(due, 15))
+    );
+    assert_eq!(delivery_rows(&db.pool, all_day_item.id).await.len(), 1);
+    assert_eq!(at_15.delivered, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evening_digest_plans_independently_renders_tomorrow_and_overdue_and_cancels_deferred_separately()
+ {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 11, 20).expect("day");
+    let tomorrow = day + Duration::days(1);
+    set_household_timezone(&db.pool, household.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db.pool, household.owner_id, "Europe/Moscow").await;
+
+    // Утренняя выключена, вечерняя включена на 20:00 (для второго участника
+    // напоминания тоже выключены, чтобы tick считал только вечернюю сводку).
+    set_notifications(
+        &db.pool,
+        household.member_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": false,
+            "evening_digest_enabled": false,
+        }),
+    )
+    .await;
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": false,
+            "evening_digest_enabled": true,
+            "evening_digest_time": "20:00",
+            "quiet_hours_enabled": false,
+        }),
+    )
+    .await;
+
+    // 1. Задачи на завтра (timed + all-day).
+    create_task(
+        &db,
+        &household,
+        "Позвонить врачу",
+        Some(local_utc(moscow, tomorrow, 14, 0)),
+        None,
+        None,
+    )
+    .await;
+    create_all_day_task(&db, &household, "Купить билеты", tomorrow, None).await;
+    // 2. Сегодняшняя вседневная задача НЕ должна попадать в вечернюю сводку.
+    create_all_day_task(&db, &household, "Сегодняшняя вседневная", day, None).await;
+    // 3. Просроченные: вчерашняя вседневная и сегодняшняя timed в прошлом.
+    create_all_day_task(
+        &db,
+        &household,
+        "Вчерашняя просроченная",
+        day - Duration::days(1),
+        None,
+    )
+    .await;
+    create_task(
+        &db,
+        &household,
+        "Утренняя просроченная",
+        Some(local_utc(moscow, day, 10, 0)),
+        None,
+        None,
+    )
+    .await;
+    // 4. Событие «сегодня — завтра»: должно быть подписано «сегодня — завтра»
+    // (относительно дня доставки `day`), а не «вчера — сегодня».
+    create_all_day_event(&db, &household, "Поездка", day, Some(tomorrow)).await;
+
+    let scheduler = scheduler(&db.pool);
+    let at_evening = local_utc(moscow, day, 20, 0);
+    let stats = scheduler.tick(at_evening).await.expect("evening tick");
+    assert_eq!(stats.planned, 1, "{stats:?}");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+
+    let rows = digest_rows(&db.pool, household.owner_id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, format!("digest:{day}#evening"));
+    assert_eq!(rows[0].1, "sent");
+
+    let digest_view_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT digest_view_id FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'digest' AND occurrence_key = $2",
+    )
+    .bind(household.owner_id)
+    .bind(format!("digest:{day}#evening"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("digest_view_id");
+    assert_eq!(digest_view_id, None);
+
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let htmls = messages(&db.pool, chat).await;
+    assert_eq!(htmls.len(), 1, "{htmls:?}");
+    let html = &htmls[0];
+    assert!(html.contains("🌙 На завтра ·"), "{html}");
+    assert!(html.contains("<b>Завтра</b>"), "{html}");
+    assert!(html.contains("<b>Просрочено</b>"), "{html}");
+    assert!(!html.contains("<b>Сегодня</b>"), "{html}");
+    assert!(html.contains("Позвонить врачу · 14:00"), "{html}");
+    assert!(html.contains("Купить билеты · весь день"), "{html}");
+    assert!(html.contains("Вчерашняя просроченная · вчера"), "{html}");
+    assert!(
+        html.contains("Утренняя просроченная · сегодня, 10:00"),
+        "{html}"
+    );
+    assert!(html.contains("🗓 Поездка · сегодня — завтра"), "{html}");
+    assert!(!html.contains("Сегодняшняя вседневная"), "{html}");
+
+    // Проверка раздельной отмены отложенных Morning vs Evening в один день:
+    // при тихих часах 22:00–08:00 отложенная утренняя и отложенная вечерняя
+    // прошлого дня стоят на утро `day + 2`. Планирование вечерней на `day + 2`
+    // (со сдвигом в тихие часы → на утро `day + 3`? Нет, ставим время вечерней
+    // 07:00 → попадёт в тихие → delivery_date = `day + 2`!) должно отменить
+    // только отложенную вечернюю, не затрагивая отложенную утреннюю!
+    let day2 = day + Duration::days(2);
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": false,
+            "evening_digest_enabled": true,
+            "evening_digest_time": "07:00",
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00",
+        }),
+    )
+    .await;
+    let deferred_at = local_utc(moscow, day2, 8, 0);
+    let old_morning_key = format!("digest:{}", day2 - Duration::days(1));
+    let old_evening_key = format!("digest:{}#evening", day2 - Duration::days(1));
+    for key in [&old_morning_key, &old_evening_key] {
+        sqlx::query(
+            "INSERT INTO notification_deliveries (
+                 id, household_id, user_id, item_id, occurrence_key, kind, status,
+                 scheduled_at, deferred, created_at, updated_at
+             )
+             VALUES ($1, $2, $3, NULL, $4, 'digest', 'pending', $5, true, $5, $5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(household.household_id)
+        .bind(household.owner_id)
+        .bind(key)
+        .bind(deferred_at)
+        .execute(&db.pool)
+        .await
+        .expect("deferred digest");
+    }
+
+    let before_morning = local_utc(moscow, day2, 6, 30);
+    tasklerq::jobs::digest::plan(&db.pool, before_morning)
+        .await
+        .expect("plan evening");
+
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT occurrence_key, status::text FROM notification_deliveries
+         WHERE user_id = $1 AND occurrence_key = ANY($2)
+         ORDER BY occurrence_key",
+    )
+    .bind(household.owner_id)
+    .bind(vec![old_morning_key.clone(), old_evening_key.clone()])
+    .fetch_all(&db.pool)
+    .await
+    .expect("statuses");
+    assert_eq!(
+        statuses,
+        vec![
+            (old_morning_key.clone(), "pending".to_owned()),
+            (old_evening_key, "cancelled".to_owned()),
+        ],
+        "planning evening digest must cancel only deferred evening digest, not morning"
+    );
+
+    // Симметричная проверка: планирование утренней сводки отменяет только
+    // отложенную утреннюю, не затрагивая отложенную вечернюю.
+    let old_evening_key_2 = format!("digest:{}#evening", day2 - Duration::days(3));
+    sqlx::query(
+        "INSERT INTO notification_deliveries (
+             id, household_id, user_id, item_id, occurrence_key, kind, status,
+             scheduled_at, deferred, created_at, updated_at
+         )
+         VALUES ($1, $2, $3, NULL, $4, 'digest', 'pending', $5, true, $5, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(household.household_id)
+    .bind(household.owner_id)
+    .bind(&old_evening_key_2)
+    .bind(deferred_at)
+    .execute(&db.pool)
+    .await
+    .expect("deferred evening digest 2");
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": true,
+            "digest_time": "07:00",
+            "evening_digest_enabled": false,
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00",
+        }),
+    )
+    .await;
+    tasklerq::jobs::digest::plan(&db.pool, before_morning)
+        .await
+        .expect("plan morning");
+    let sym_statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT occurrence_key, status::text FROM notification_deliveries
+         WHERE user_id = $1 AND occurrence_key = ANY($2)
+         ORDER BY occurrence_key",
+    )
+    .bind(household.owner_id)
+    .bind(vec![old_morning_key.clone(), old_evening_key_2.clone()])
+    .fetch_all(&db.pool)
+    .await
+    .expect("sym statuses");
+    assert_eq!(
+        sym_statuses,
+        vec![
+            (old_evening_key_2, "pending".to_owned()),
+            (old_morning_key, "cancelled".to_owned()),
+        ],
+        "planning morning digest must cancel only deferred morning digest, not evening"
+    );
+
+    // Вечерняя сводка, перенесённая тихими часами через полночь (F1):
+    // в пт 23:00 при тихих 22:00–08:00 создаётся `digest:day3#evening` и
+    // доставляется в сб 08:00 (`day3 + 1`). И заголовок, и состав, и подписи
+    // сроков должны быть согласованы с днём доставки (`day3 + 1`, `target_day = day3 + 2`).
+    let day3 = NaiveDate::from_ymd_opt(2026, 12, 4).expect("day3");
+    let delivery_day = day3 + Duration::days(1); // сб, 5 дек
+    let target_day = delivery_day + Duration::days(1); // вс, 6 дек
+    let db2 = support::isolated_db().await;
+    let h2 = household_without_digest(&db2).await;
+    set_household_timezone(&db2.pool, h2.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db2.pool, h2.owner_id, "Europe/Moscow").await;
+    set_notifications(
+        &db2.pool,
+        h2.member_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": false,
+            "evening_digest_enabled": false,
+        }),
+    )
+    .await;
+    set_notifications(
+        &db2.pool,
+        h2.owner_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": false,
+            "evening_digest_enabled": true,
+            "evening_digest_time": "23:00",
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00",
+        }),
+    )
+    .await;
+    create_all_day_task(&db2, &h2, "Задача на воскресенье", target_day, None).await;
+    create_all_day_task(&db2, &h2, "Пятничная просрочка", day3, None).await;
+    create_all_day_event(&db2, &h2, "Выходные", delivery_day, Some(target_day)).await;
+
+    let sched2 = self::scheduler(&db2.pool);
+    sched2
+        .tick(local_utc(moscow, day3, 23, 0))
+        .await
+        .expect("plan deferred evening");
+    let delivered = sched2
+        .tick(local_utc(moscow, delivery_day, 8, 0))
+        .await
+        .expect("deliver deferred evening");
+    assert_eq!(delivered.delivered, 1, "{delivered:?}");
+
+    let chat2 = chat_id(&db2.pool, h2.owner_id).await;
+    let payload = latest_digest_payload(&db2.pool, chat2).await;
+    let html = payload["html"].as_str().expect("deferred evening html");
+    assert!(
+        html.contains("🌙 На завтра · вс, 6 дек"),
+        "heading must reflect delivery_day + 1 (Sun 6 Dec): {html}"
+    );
+    assert!(
+        html.contains("Задача на воскресенье · весь день"),
+        "target_day task must shorten to 'весь день': {html}"
+    );
+    assert!(
+        html.contains("Пятничная просрочка · вчера"),
+        "friday task must be labeled 'вчера' relative to saturday delivery_day: {html}"
+    );
+    assert!(
+        html.contains("🗓 Выходные · сегодня — завтра"),
+        "sat-sun event must be labeled 'сегодня — завтра' relative to delivery_day: {html}"
+    );
+
+    // Повторное чтение через `digest_view` (как при digest_sync / касании)
+    // должно давать тот же `day` и тот же отпечаток `digest_hash`.
+    let delivery_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'digest' AND occurrence_key = $2",
+    )
+    .bind(h2.owner_id)
+    .bind(format!("digest:{day3}#evening"))
+    .fetch_one(&db2.pool)
+    .await
+    .expect("deferred evening id");
+    let mut conn2 = db2.pool.acquire().await.expect("conn2");
+    let view = tasklerq::jobs::digest::digest_view(&mut conn2, delivery_id)
+        .await
+        .expect("digest_view after delivery");
+    assert_eq!(view.day, delivery_day);
+    assert_eq!(view.target_day, target_day);
+    drop(conn2);
+    assert_digest_hash_matches_render(&db2.pool, h2.owner_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_saved_view_renders_over_20_items_without_sections_and_falls_back_on_delete() {
+    use tasklerq::domain::search::{FilterSpec, SavedViewScope, SearchSort, StatusQuery};
+    use tasklerq::storage::repositories::saved_views;
+
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 11, 20).expect("day");
+    set_household_timezone(&db.pool, household.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db.pool, household.owner_id, "Europe/Moscow").await;
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Срочные",
+        FilterSpec {
+            status: StatusQuery::All,
+            sort: SearchSort::CreatedDesc,
+            ..FilterSpec::default()
+        },
+        local_utc(moscow, day, 7, 0),
+    )
+    .await
+    .expect("saved view");
+    drop(conn);
+
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": true,
+            "digest_time": "08:30",
+            "digest_scope": "mine",
+            "digest_view_id": view.id,
+            "quiet_hours_enabled": false,
+        }),
+    )
+    .await;
+
+    // 22 открытые задачи (больше LIMIT 20) с чередованием Overdue (чётные) и
+    // Today (нечётные). При `SearchSort::CreatedDesc` порядок создания
+    // обратный (`Задача 22`, `Задача 21`, `Задача 20`, ...), поэтому Overdue
+    // и Today перемешаны — проверяем, что порядок сортировки вида сохранён без
+    // перегруппировки в секции.
+    for idx in 1..=22 {
+        let due_date = if idx % 2 == 0 {
+            day - Duration::days(1)
+        } else {
+            day
+        };
+        let assignee = if idx == 21 {
+            Some(household.member_id)
+        } else {
+            None
+        };
+        create_all_day_task(
+            &db,
+            &household,
+            &format!("Задача {idx:02}"),
+            due_date,
+            assignee,
+        )
+        .await;
+    }
+    // Прошедшее событие (не должно попасть) и будущее событие (должно попасть).
+    create_event(
+        &db,
+        &household,
+        "Прошедшая встреча",
+        local_utc(moscow, day, 6, 0),
+        local_utc(moscow, day, 7, 0),
+    )
+    .await;
+    create_event(
+        &db,
+        &household,
+        "Будущая встреча",
+        local_utc(moscow, day, 15, 0),
+        local_utc(moscow, day, 16, 0),
+    )
+    .await;
+
+    let scheduler = scheduler(&db.pool);
+    let morning = local_utc(moscow, day, 8, 30);
+    let stats = scheduler.tick(morning).await.expect("morning tick");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+
+    let stored_view_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT digest_view_id FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'digest' AND occurrence_key = $2",
+    )
+    .bind(household.owner_id)
+    .bind(format!("digest:{day}"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("stored digest_view_id");
+    assert_eq!(stored_view_id, Some(view.id));
+
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let htmls = messages(&db.pool, chat).await;
+    let html = htmls.last().expect("digest html");
+    assert!(html.contains("☀️ Доброе утро! ·"), "{html}");
+    assert!(html.contains(" · Срочные"), "{html}");
+    assert!(!html.contains("<b>Сегодня</b>"), "{html}");
+    assert!(!html.contains("<b>Просрочено</b>"), "{html}");
+    assert!(!html.contains("Прошедшая встреча"), "{html}");
+    assert!(html.contains("22 задачи · 1 событие"), "{html}");
+    assert!(html.contains("…и ещё 3"), "{html}");
+    assert!(
+        html.contains("Задача 21") && html.contains("👤 "),
+        "other member assignee label must be shown even when digest_scope=mine: {html}"
+    );
+    // При CreatedDesc: Будущая встреча (создана последней), затем Задача 22 (Overdue),
+    // затем Задача 21 (Today), затем Задача 20 (Overdue) — порядок вида сохранён!
+    let pos_event = html.find("Будущая встреча").expect("event in top 20");
+    let pos_22 = html.find("Задача 22").expect("task 22");
+    let pos_21 = html.find("Задача 21").expect("task 21");
+    let pos_20 = html.find("Задача 20").expect("task 20");
+    assert!(
+        pos_event < pos_22 && pos_22 < pos_21 && pos_21 < pos_20,
+        "saved view sort order (interleaved Overdue/Today) must be preserved: {html}"
+    );
+
+    // Ручная сводка также использует digest_view_id.
+    let manual_id = tasklerq::jobs::digest::request_manual(
+        &db.pool,
+        household.owner_id,
+        morning + Duration::minutes(10),
+    )
+    .await
+    .expect("manual")
+    .expect("manual id");
+    let manual_view_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT digest_view_id FROM notification_deliveries WHERE id = $1")
+            .bind(manual_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("manual digest_view_id");
+    assert_eq!(manual_view_id, Some(view.id));
+    let payload = latest_digest_payload(&db.pool, chat).await;
+    let manual_html = payload["html"].as_str().expect("manual html");
+    assert!(manual_html.contains("☀️ На сегодня ·"), "{manual_html}");
+    assert!(manual_html.contains(" · Срочные"), "{manual_html}");
+
+    // Удаление вида → мягкий откат к стандартной сводке на следующий день.
+    let mut conn = db.pool.acquire().await.expect("conn");
+    saved_views::delete(&mut conn, household.household_id, view.id, None)
+        .await
+        .expect("delete view");
+    drop(conn);
+
+    let next_day = day + Duration::days(1);
+    let stats = scheduler
+        .tick(local_utc(moscow, next_day, 8, 30))
+        .await
+        .expect("next morning tick");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+    let fallback_view_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT digest_view_id FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'digest' AND occurrence_key = $2",
+    )
+    .bind(household.owner_id)
+    .bind(format!("digest:{next_day}"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("fallback digest_view_id");
+    assert_eq!(fallback_view_id, None);
+    let payload = latest_digest_payload(&db.pool, chat).await;
+    let fallback_html = payload["html"].as_str().expect("fallback html");
+    assert!(!fallback_html.contains(" · Срочные"), "{fallback_html}");
+    assert!(
+        fallback_html.contains("<b>Просрочено</b>"),
+        "{fallback_html}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_skip_empty_preserves_previous_digest_and_sync_while_manual_ignores_it() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 11, 20).expect("day");
+    set_household_timezone(&db.pool, household.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db.pool, household.owner_id, "Europe/Moscow").await;
+
+    set_notifications(
+        &db.pool,
+        household.member_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": false,
+            "evening_digest_enabled": false,
+        }),
+    )
+    .await;
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "reminders_enabled": false,
+            "digest_enabled": true,
+            "digest_time": "08:30",
+            "evening_digest_enabled": true,
+            "evening_digest_time": "20:00",
+            "digest_skip_empty": true,
+            "quiet_hours_enabled": false,
+        }),
+    )
+    .await;
+
+    // Задача на сегодня (попадёт в утреннюю, но не в вечернюю на завтра) и покупки.
+    let task = create_all_day_task(&db, &household, "Полить цветы", day, None).await;
+    create_shopping(&db, &household, "Молоко").await;
+
+    let scheduler = scheduler(&db.pool);
+    let morning = local_utc(moscow, day, 8, 30);
+    let stats = scheduler.tick(morning).await.expect("morning tick");
+    assert_eq!(stats.delivered, 1, "{stats:?}");
+
+    // Имитируем реальную отправку утренней сводки воркером outbox (message_id + sent_at).
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let (morning_id, morning_seq): (Uuid, i64) = sqlx::query_as(
+        "SELECT id, outbox_seq FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'digest' AND occurrence_key = $2",
+    )
+    .bind(household.owner_id)
+    .bind(format!("digest:{day}"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("morning delivery");
+    sqlx::query("UPDATE outbox SET status = 'sent', message_id = 777, sent_at = $2 WHERE seq = $1")
+        .bind(morning_seq)
+        .bind(morning + Duration::seconds(5))
+        .execute(&db.pool)
+        .await
+        .expect("mark outbox sent");
+
+    // Вечерняя сводка в 20:00: на завтра 0 задач и 0 событий (есть только покупки).
+    // С digest_skip_empty = true она должна быть пропущена без отправки и без удаления утренней!
+    let evening = local_utc(moscow, day, 20, 0);
+    let stats = scheduler.tick(evening).await.expect("evening tick");
+    assert_eq!(stats.planned, 1, "{stats:?}");
+    assert_eq!(stats.delivered, 0, "{stats:?}");
+
+    #[derive(sqlx::FromRow)]
+    struct SkippedDigestRow {
+        status: String,
+        outbox_seq: Option<i64>,
+        dismissed_at: Option<DateTime<Utc>>,
+        digest_items: Option<serde_json::Value>,
+        digest_view_id: Option<Uuid>,
+    }
+    let ev: SkippedDigestRow = sqlx::query_as(
+        "SELECT status::text AS status, outbox_seq, dismissed_at, digest_items, digest_view_id
+         FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'digest' AND occurrence_key = $2",
+    )
+    .bind(household.owner_id)
+    .bind(format!("digest:{day}#evening"))
+    .fetch_one(&db.pool)
+    .await
+    .expect("evening delivery row");
+    assert_eq!(ev.status, "sent");
+    assert_eq!(ev.outbox_seq, None);
+    assert!(ev.dismissed_at.is_some());
+    assert!(ev.digest_items.is_none());
+    assert!(ev.digest_view_id.is_none());
+
+    // Утренняя сводка НЕ убрана и не поставлена на удаление.
+    let morning_dismissed: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT dismissed_at FROM notification_deliveries WHERE id = $1")
+            .bind(morning_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("morning dismissed_at");
+    assert!(morning_dismissed.is_none());
+    assert_eq!(messages(&db.pool, chat).await.len(), 1);
+
+    // Завершаем задачу из утренней сводки — `digest_sync` ДОЛЖЕН продолжить
+    // обновлять утреннюю сводку несмотря на пропущенную вечернюю!
+    let mut conn = db.pool.acquire().await.expect("conn");
+    items::complete(
+        &mut conn,
+        household.household_id,
+        &household.owner(),
+        task.id,
+        Some(task.version),
+        "Europe/Moscow",
+        evening + Duration::minutes(1),
+    )
+    .await
+    .expect("complete task");
+    drop(conn);
+
+    let sync_stats = scheduler
+        .tick(evening + Duration::minutes(2))
+        .await
+        .expect("sync tick");
+    assert_eq!(
+        sync_stats.synced, 1,
+        "skipped empty digest must not stop digest_sync for previous digest: {sync_stats:?}"
+    );
+
+    // Ручная сводка игнорирует `digest_skip_empty` даже при 0 задач и событий.
+    let manual_id = tasklerq::jobs::digest::request_manual(
+        &db.pool,
+        household.owner_id,
+        evening + Duration::minutes(5),
+    )
+    .await
+    .expect("manual digest")
+    .expect("manual digest id");
+    assert_ne!(manual_id, morning_id);
+    let htmls = messages(&db.pool, chat).await;
+    let manual_html = htmls.last().expect("manual html");
+    assert!(manual_html.contains("☀️ На сегодня ·"), "{manual_html}");
+    assert!(manual_html.contains("День свободен."), "{manual_html}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_day_reminders_deferred_past_midnight_adjust_heading() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 11, 20).expect("day");
+    let next_day = day + Duration::days(1);
+    set_household_timezone(&db.pool, household.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db.pool, household.owner_id, "Europe/Moscow").await;
+
+    // 1. `#d0` на `day` в 23:00 (внутри тихих часов 22:00–08:00) → уходит
+    //    на следующий день в 08:00 с заголовком «⏰ Пора» (а не «⏰ Сегодня»).
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "reminders_enabled": true,
+            "all_day_time": "23:00",
+            "all_day_eve_enabled": false,
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00",
+            "digest_enabled": false,
+        }),
+    )
+    .await;
+    let d0_task = create_all_day_task(&db, &household, "Вчерашняя задача", day, None).await;
+    let sched1 = scheduler(&db.pool);
+    sched1
+        .tick(local_utc(moscow, day, 23, 5))
+        .await
+        .expect("plan d0 in quiet hours");
+    sched1
+        .tick(local_utc(moscow, next_day, 8, 0))
+        .await
+        .expect("deliver deferred d0");
+
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let htmls = messages(&db.pool, chat).await;
+    assert_eq!(htmls.len(), 1, "{htmls:?}");
+    assert!(htmls[0].contains("Вчерашняя задача"), "{}", htmls[0]);
+    assert!(
+        htmls[0].contains("⏰ Пора"),
+        "deferred #d0 after midnight must say ⏰ Пора, not ⏰ Сегодня: {}",
+        htmls[0]
+    );
+    assert!(!htmls[0].contains("⏰ Сегодня"), "{}", htmls[0]);
+    let _ = d0_task;
+
+    // 2. `#d1` (накануне) для `next_day` в 23:00 (тихие часы 22:00–08:00) →
+    //    уходит в `next_day` 08:00 с заголовком «⏰ Сегодня» (а не «⏰ Завтра»).
+    let db2 = support::isolated_db().await;
+    let h2 = household_without_digest(&db2).await;
+    set_household_timezone(&db2.pool, h2.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db2.pool, h2.owner_id, "Europe/Moscow").await;
+    set_notifications(
+        &db2.pool,
+        h2.owner_id,
+        json!({
+            "reminders_enabled": true,
+            "all_day_time": "12:00",
+            "all_day_eve_enabled": true,
+            "all_day_eve_time": "23:00",
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00",
+            "digest_enabled": false,
+        }),
+    )
+    .await;
+    create_all_day_task(&db2, &h2, "Сегодняшняя задача", next_day, None).await;
+    let sched2 = scheduler(&db2.pool);
+    sched2
+        .tick(local_utc(moscow, day, 23, 5))
+        .await
+        .expect("plan d1 in quiet hours");
+    sched2
+        .tick(local_utc(moscow, next_day, 8, 0))
+        .await
+        .expect("deliver deferred d1");
+
+    let chat2 = chat_id(&db2.pool, h2.owner_id).await;
+    let htmls2 = messages(&db2.pool, chat2).await;
+    assert_eq!(htmls2.len(), 1, "{htmls2:?}");
+    assert!(htmls2[0].contains("Сегодняшняя задача"), "{}", htmls2[0]);
+    assert!(
+        htmls2[0].contains("⏰ Сегодня"),
+        "deferred #d1 after midnight on due_date must say ⏰ Сегодня, not ⏰ Завтра: {}",
+        htmls2[0]
+    );
+    assert!(!htmls2[0].contains("⏰ Завтра"), "{}", htmls2[0]);
 }

@@ -35,6 +35,10 @@ enum ReleaseMode {
     /// Ручной выпуск из настроек: только отложенные тихими часами. Групповой
     /// snooze и ещё не наступивший срок самого snooze не ускоряются.
     Manual,
+    /// Выпуск срочных уведомлений при включении `urgent_bypass_quiet_hours`
+    /// во время тихих часов: только `deferred` с `bypasses_quiet_hours`,
+    /// без сводок; будущий срочный snooze возвращает свой собственный срок.
+    UrgentBypass,
 }
 
 /// Отложенная доставка и её блок сводного сообщения.
@@ -94,11 +98,11 @@ pub(crate) async fn deliver_batches(pool: &PgPool, now: DateTime<Utc>) -> Result
 fn deferred_row_sql(mode: ReleaseMode) -> String {
     let due = match mode {
         ReleaseMode::Tick => "AND d.scheduled_at <= $2",
-        ReleaseMode::Manual => "",
+        ReleaseMode::Manual | ReleaseMode::UrgentBypass => "",
     };
     let scope = match mode {
         ReleaseMode::Tick => "AND (d.deferred OR d.batched)",
-        ReleaseMode::Manual => "AND d.deferred",
+        ReleaseMode::Manual | ReleaseMode::UrgentBypass => "AND d.deferred",
     };
     format!(
         "SELECT {NOTICE_ROW_COLUMNS}
@@ -156,6 +160,7 @@ impl PreparedBatch {
 /// Подготовленный ручной выпуск отложенных тихими часами уведомлений.
 pub(crate) struct PreparedRelease {
     user_id: Uuid,
+    mode: ReleaseMode,
     prepared: PreparedBatch,
 }
 
@@ -163,11 +168,6 @@ impl PreparedRelease {
     /// Фактическое число уведомлений для баннера, без утренней сводки.
     pub fn notifications(&self) -> usize {
         self.prepared.notifications()
-    }
-
-    /// Выпускать нечего.
-    pub fn is_empty(&self) -> bool {
-        self.notifications() == 0
     }
 }
 
@@ -213,14 +213,19 @@ async fn prepare_deferred_batch(
     let mut identity: Option<BatchIdentity> = None;
     let mut candidates = Vec::new();
     for row in rows {
+        // При UrgentBypass оставляем несрочные и не-bypass доставки
+        // нетронутыми в `deferred`, в том числе до `restore_snooze_time`.
+        if mode == ReleaseMode::UrgentBypass && !row.bypasses_quiet_hours(&row.settings()) {
+            continue;
+        }
         if cancel_if_stale(&mut *conn, &row, now).await? {
             continue;
         }
-        // Ручной выпуск не ускоряет snooze: если его собственный срок ещё
-        // впереди, а тихие часы успели перенести запись на их конец, возвращаем
-        // записи собственный срок и снимаем признак отложенности. Дальше она
-        // идёт общим путём и уходит не раньше своего срока.
-        if matches!(mode, ReleaseMode::Manual)
+        // Ручной выпуск и UrgentBypass не ускоряют snooze: если его собственный
+        // срок ещё впереди, а тихие часы успели перенести запись на их конец,
+        // возвращаем записи собственный срок и снимаем признак отложенности.
+        // Дальше она идёт общим путём и уходит не раньше своего срока.
+        if matches!(mode, ReleaseMode::Manual | ReleaseMode::UrgentBypass)
             && row.is_snooze()
             && let Some(at) = notifications::snooze_key_time(&row.occurrence_key)
             && at > now
@@ -275,9 +280,9 @@ async fn prepare_deferred_batch(
     }
 
     if candidates.len() < 2 {
-        // Ручной выпуск одного уведомления: обычное сообщение сразу, а не в
-        // зафиксированное время.
-        if matches!(mode, ReleaseMode::Manual)
+        // Ручной выпуск или UrgentBypass одного уведомления: обычное сообщение
+        // сразу, а не в зафиксированное время.
+        if matches!(mode, ReleaseMode::Manual | ReleaseMode::UrgentBypass)
             && let Some(candidate) = candidates.pop()
         {
             return Ok(PreparedBatch::Single { candidate });
@@ -507,10 +512,31 @@ pub(crate) async fn prepare_release(
     now: DateTime<Utc>,
 ) -> Result<PreparedRelease, sqlx::Error> {
     let prepared = prepare_deferred_batch(&mut *conn, user_id, now, ReleaseMode::Manual).await?;
-    Ok(PreparedRelease { user_id, prepared })
+    Ok(PreparedRelease {
+        user_id,
+        mode: ReleaseMode::Manual,
+        prepared,
+    })
 }
 
-/// Выпустить подготовленные уведомления, затем отложенную утреннюю сводку.
+/// Отобрать только срочные отложенные уведомления для выпуска при включении
+/// `urgent_bypass_quiet_hours` в тихие часы (без сводок).
+pub(crate) async fn prepare_urgent_bypass_release(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<PreparedRelease, sqlx::Error> {
+    let prepared =
+        prepare_deferred_batch(&mut *conn, user_id, now, ReleaseMode::UrgentBypass).await?;
+    Ok(PreparedRelease {
+        user_id,
+        mode: ReleaseMode::UrgentBypass,
+        prepared,
+    })
+}
+
+/// Выпустить подготовленные уведомления, затем отложенную сводку (только для
+/// `ReleaseMode::Manual`; `UrgentBypass` сводки не выпускает).
 ///
 /// Вызывается после показа экрана в той же транзакции: так экран оказывается
 /// в outbox раньше сводного и сводки.
@@ -520,7 +546,9 @@ pub(crate) async fn commit_release(
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     commit_prepared_batch(&mut *conn, release.prepared, release.user_id, now).await?;
-    digest::release_deferred(&mut *conn, release.user_id, now).await?;
+    if release.mode == ReleaseMode::Manual {
+        digest::release_deferred(&mut *conn, release.user_id, now).await?;
+    }
     Ok(())
 }
 

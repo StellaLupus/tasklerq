@@ -6,10 +6,11 @@ use uuid::Uuid;
 use super::error::DomainError;
 use super::events::MAX_EVENT_DAYS;
 use super::models::{
-    Field, ItemPriority, ItemSource, ListKind, MonthRule, NewItem, Recurrence, RecurrenceFreq,
-    RecurrenceInput, SubtaskInput,
+    Field, ItemPriority, ItemReminderMode, ItemSource, ListKind, MonthRule, NewItem, Recurrence,
+    RecurrenceFreq, RecurrenceInput, SubtaskInput,
 };
 use super::recurrence::{Due, last_day_of_month, parse_timezone, resolve_local};
+pub use super::settings::normalize_reminder_offsets;
 
 /// Максимальная длина названия.
 pub const MAX_TITLE: usize = 200;
@@ -55,6 +56,12 @@ pub struct ValidatedItem {
     pub source: ItemSource,
     /// Категория покупки (только для списков покупок).
     pub category_id: Field<Uuid>,
+    /// Режим напоминаний элемента.
+    pub reminder_mode: Option<ItemReminderMode>,
+    /// Индивидуальные смещения напоминаний в минутах (канонически по убыванию).
+    pub reminder_offsets: Option<Vec<u16>>,
+    /// Разовое напоминание в точное время UTC.
+    pub remind_at: Option<DateTime<Utc>>,
 }
 
 /// Проверить и нормализовать новый элемент.
@@ -87,7 +94,16 @@ pub fn validate_new_item(
         item.unit.is_some(),
         !item.subtasks.is_empty(),
         matches!(item.category_id, Field::Value(_)),
+        item.reminder_mode.unwrap_or_default(),
+        item.reminder_offsets.as_deref(),
+        item.remind_at,
     )?;
+
+    let reminder_offsets = item
+        .reminder_offsets
+        .as_deref()
+        .map(|offsets| normalize_reminder_offsets(offsets, "reminder_offsets"))
+        .transpose()?;
 
     // У события нет полей покупки: количество и единица не поддерживаются.
     let (quantity, unit) = match list_kind {
@@ -143,6 +159,9 @@ pub fn validate_new_item(
         recurrence,
         source: item.source,
         category_id: item.category_id,
+        reminder_mode: item.reminder_mode,
+        reminder_offsets,
+        remind_at: item.remind_at,
     })
 }
 
@@ -164,12 +183,18 @@ pub fn validate_fields_for_kind(
     unit_supplied: bool,
     has_subtasks: bool,
     has_category: bool,
+    reminder_mode: ItemReminderMode,
+    reminder_offsets: Option<&[u16]>,
+    remind_at: Option<DateTime<Utc>>,
 ) -> Result<(), DomainError> {
     if list_kind != ListKind::Shopping && has_category {
         return Err(DomainError::Validation(
             "category_id is only allowed for shopping lists".into(),
         ));
     }
+
+    validate_reminder_fields(list_kind, reminder_mode, reminder_offsets, remind_at)?;
+
     if list_kind != ListKind::Events {
         if end_at.is_some() || end_date.is_some() {
             return Err(DomainError::Validation(
@@ -237,6 +262,55 @@ pub fn validate_fields_for_kind(
         return Err(DomainError::Validation(
             "subtasks are not supported for events".into(),
         ));
+    }
+
+    Ok(())
+}
+
+fn validate_reminder_fields(
+    list_kind: ListKind,
+    reminder_mode: ItemReminderMode,
+    reminder_offsets: Option<&[u16]>,
+    remind_at: Option<DateTime<Utc>>,
+) -> Result<(), DomainError> {
+    if !matches!(list_kind, ListKind::Tasks | ListKind::Events) {
+        if reminder_mode != ItemReminderMode::Default
+            || reminder_offsets.is_some()
+            || remind_at.is_some()
+        {
+            return Err(DomainError::Validation(
+                "reminders are only allowed for task and event lists".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    match reminder_mode {
+        ItemReminderMode::Default => {
+            if reminder_offsets.is_some() {
+                return Err(DomainError::Validation(
+                    "reminder_offsets is only allowed when reminder_mode is custom".into(),
+                ));
+            }
+        }
+        ItemReminderMode::Mute => {
+            if reminder_offsets.is_some() || remind_at.is_some() {
+                return Err(DomainError::Validation(
+                    "reminder_offsets and remind_at are not allowed when reminder_mode is mute"
+                        .into(),
+                ));
+            }
+        }
+        ItemReminderMode::Custom => match reminder_offsets {
+            Some(offsets) => {
+                normalize_reminder_offsets(offsets, "reminder_offsets")?;
+            }
+            None => {
+                return Err(DomainError::Validation(
+                    "reminder_offsets is required when reminder_mode is custom".into(),
+                ));
+            }
+        },
     }
 
     Ok(())
@@ -458,6 +532,9 @@ mod tests {
             subtasks: Vec::new(),
             recurrence: None,
             category_id: Field::Missing,
+            reminder_mode: None,
+            reminder_offsets: None,
+            remind_at: None,
         }
     }
 
@@ -655,5 +732,132 @@ mod tests {
                 assert_eq!(validated.category_id, allowed);
             }
         }
+    }
+
+    #[test]
+    fn shopping_and_checklist_reject_reminder_fields() {
+        use crate::domain::models::ItemReminderMode;
+
+        for kind in [ListKind::Shopping, ListKind::Checklist] {
+            let mut default_ok = new_item(None, None);
+            default_ok.reminder_mode = Some(ItemReminderMode::Default);
+            let validated = validate(kind, default_ok).expect("default mode without fields is ok");
+            assert_eq!(validated.reminder_mode, Some(ItemReminderMode::Default));
+            assert_eq!(validated.reminder_offsets, None);
+            assert_eq!(validated.remind_at, None);
+
+            let mut mute = new_item(None, None);
+            mute.reminder_mode = Some(ItemReminderMode::Mute);
+            assert_rejected(kind, mute);
+
+            let mut custom = new_item(None, None);
+            custom.reminder_mode = Some(ItemReminderMode::Custom);
+            custom.reminder_offsets = Some(vec![15]);
+            assert_rejected(kind, custom);
+
+            let mut offsets_only = new_item(None, None);
+            offsets_only.reminder_offsets = Some(vec![15]);
+            assert_rejected(kind, offsets_only);
+
+            let mut remind_at = new_item(None, None);
+            remind_at.remind_at = Some(utc(2026, 11, 12, 10, 0));
+            assert_rejected(kind, remind_at);
+        }
+    }
+
+    #[test]
+    fn custom_reminder_mode_validates_and_sorts_offsets_descending() {
+        use crate::domain::models::ItemReminderMode;
+
+        let start = utc(2026, 11, 12, 14, 0);
+        for kind in [ListKind::Tasks, ListKind::Events] {
+            let mut valid = new_item(Some(start), None);
+            valid.reminder_mode = Some(ItemReminderMode::Custom);
+            valid.reminder_offsets = Some(vec![15, 10_080, 60]);
+            let validated = validate(kind, valid).expect("valid custom offsets");
+            assert_eq!(validated.reminder_mode, Some(ItemReminderMode::Custom));
+            assert_eq!(validated.reminder_offsets, Some(vec![10_080, 60, 15]));
+
+            let mut missing_offsets = new_item(Some(start), None);
+            missing_offsets.reminder_mode = Some(ItemReminderMode::Custom);
+            assert_rejected(kind, missing_offsets);
+
+            for bad in [
+                vec![],
+                vec![4],
+                vec![10_081],
+                vec![60, 60],
+                vec![15, 30, 60, 120],
+            ] {
+                let mut item = new_item(Some(start), None);
+                item.reminder_mode = Some(ItemReminderMode::Custom);
+                item.reminder_offsets = Some(bad);
+                assert_rejected(kind, item);
+            }
+        }
+    }
+
+    #[test]
+    fn mute_reminder_mode_rejects_offsets_and_remind_at() {
+        use crate::domain::models::ItemReminderMode;
+
+        let start = utc(2026, 11, 12, 14, 0);
+        for kind in [ListKind::Tasks, ListKind::Events] {
+            let mut mute_ok = new_item(Some(start), None);
+            mute_ok.reminder_mode = Some(ItemReminderMode::Mute);
+            let validated = validate(kind, mute_ok).expect("plain mute is ok");
+            assert_eq!(validated.reminder_mode, Some(ItemReminderMode::Mute));
+            assert_eq!(validated.reminder_offsets, None);
+            assert_eq!(validated.remind_at, None);
+
+            let mut mute_offsets = new_item(Some(start), None);
+            mute_offsets.reminder_mode = Some(ItemReminderMode::Mute);
+            mute_offsets.reminder_offsets = Some(vec![15]);
+            assert_rejected(kind, mute_offsets);
+
+            let mut mute_remind_at = new_item(Some(start), None);
+            mute_remind_at.reminder_mode = Some(ItemReminderMode::Mute);
+            mute_remind_at.remind_at = Some(utc(2026, 11, 12, 12, 0));
+            assert_rejected(kind, mute_remind_at);
+        }
+    }
+
+    #[test]
+    fn default_reminder_mode_rejects_offsets() {
+        use crate::domain::models::ItemReminderMode;
+
+        let start = utc(2026, 11, 12, 14, 0);
+        for mode in [None, Some(ItemReminderMode::Default)] {
+            let mut item = new_item(Some(start), None);
+            item.reminder_mode = mode;
+            item.reminder_offsets = Some(vec![15]);
+            assert_rejected(ListKind::Tasks, item);
+        }
+    }
+
+    #[test]
+    fn task_without_due_accepts_remind_at_and_event_accepts_custom_with_remind_at() {
+        use crate::domain::models::ItemReminderMode;
+
+        let at = utc(2026, 11, 15, 9, 30);
+        let mut task = new_item(None, None);
+        task.remind_at = Some(at);
+        let validated_task = validate(ListKind::Tasks, task).expect("task without due + remind_at");
+        assert_eq!(validated_task.remind_at, Some(at));
+        assert_eq!(validated_task.reminder_mode, None);
+        assert_eq!(validated_task.reminder_offsets, None);
+
+        let mut event = new_item(Some(utc(2026, 11, 16, 14, 0)), None);
+        event.reminder_mode = Some(ItemReminderMode::Custom);
+        event.reminder_offsets = Some(vec![60, 1440]);
+        event.remind_at = Some(at);
+        let validated_event =
+            validate(ListKind::Events, event).expect("event with custom + remind_at");
+        assert_eq!(
+            validated_event.reminder_mode,
+            Some(ItemReminderMode::Custom)
+        );
+        assert_eq!(validated_event.reminder_offsets, Some(vec![1440, 60]));
+        assert_eq!(validated_event.remind_at, Some(at));
     }
 }

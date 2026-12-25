@@ -6,7 +6,6 @@
 //! часов под блокировкой, outbox и смена статуса — общее.
 
 use chrono::{DateTime, Duration, Utc};
-use chrono_tz::Tz;
 use sqlx::{Acquire, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -80,40 +79,55 @@ pub(crate) async fn reschedule_pending(
     let mut conn = pool.acquire().await?;
     let mut rescheduled = 0;
     for row in rows {
+        let settings = row.settings();
+        let bypass = row.bypasses_quiet_hours(&settings);
         // Момент выпуска отложенного тихими часами уведомления фиксируется при
-        // переносе. Последующие тики не пересчитывают его: выключение или
-        // смена границ тихих часов не ускоряет уже отложенную доставку.
-        if row.deferred {
+        // переносе. Последующие тики не пересчитывают его, кроме случая, когда
+        // доставка получила право обходить тихие часы (например, приоритет
+        // задачи повысили до Urgent при включённом urgent_bypass_quiet_hours).
+        if row.deferred && !bypass {
             continue;
         }
         let Some(base) = intended(&row) else {
             continue;
         };
-        let desired = desired_schedule(base, now, row.timezone(), &row.settings());
-        let deferred = desired != base;
-        rescheduled += reschedule_if_changed(&mut conn, row.id, desired, deferred, now).await?;
+        let (desired, deferred) = if bypass {
+            (base, false)
+        } else {
+            let desired = desired_schedule(base, now, row.timezone(), &settings);
+            (desired, desired != base)
+        };
+        rescheduled +=
+            reschedule_if_changed(&mut conn, row.id, desired, deferred, bypass, now).await?;
     }
     Ok(rescheduled)
 }
 
 /// Обновить `scheduled_at`, только если время или флаг переноса изменились.
+///
+/// При `allow_clear_deferred = false` условие `AND ($5 OR NOT deferred)` не
+/// позволяет перетереть `deferred = true`, если конкурентная транзакция
+/// `postpone_for_quiet` успела отложить доставку после выборки `pending_rows`.
 async fn reschedule_if_changed(
     conn: &mut PgConnection,
     id: Uuid,
     desired: DateTime<Utc>,
     deferred: bool,
+    allow_clear_deferred: bool,
     now: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
         "UPDATE notification_deliveries
-         SET scheduled_at = $2, deferred = deferred OR $3, updated_at = $4
+         SET scheduled_at = $2, deferred = $3, updated_at = $4
          WHERE id = $1 AND status = 'pending'
-           AND (scheduled_at <> $2 OR ($3 AND NOT deferred))",
+           AND ($5 OR NOT deferred)
+           AND (scheduled_at <> $2 OR deferred IS DISTINCT FROM $3)",
     )
     .bind(id)
     .bind(desired)
     .bind(deferred)
     .bind(now)
+    .bind(allow_clear_deferred)
     .execute(&mut *conn)
     .await?
     .rows_affected())
@@ -422,11 +436,13 @@ pub(crate) async fn ready_target(
     now: DateTime<Utc>,
 ) -> Result<Option<(i64, i64)>, sqlx::Error> {
     // Границы могли сдвинуть после переноса: в момент выпуска тихие часы
-    // проверяются ещё раз и доставка снова фиксируется на их конце.
-    if let Some(settings) = row.recipient_settings.as_ref()
-        && postpone_for_quiet(&mut *conn, row.id, settings, row.timezone(), now).await?
-    {
-        return Ok(None);
+    // проверяются ещё раз и доставка снова фиксируется на их конце (если она
+    // не обходит тихие часы).
+    if let Some(raw_settings) = row.recipient_settings.as_ref() {
+        let settings = NotificationSettings::from_settings(raw_settings);
+        if postpone_for_quiet(&mut *conn, row, &settings, now).await? {
+            return Ok(None);
+        }
     }
     // `is_stale` уже проверил эти поля; явная проверка не даёт отправить
     // сообщение в чат 0 при будущих изменениях схемы.
@@ -531,16 +547,17 @@ pub(crate) async fn mark_sent(
 ///
 /// Вызывается под `FOR UPDATE`: даже если другой экземпляр планировщика успел
 /// поставить `scheduled_at <= now`, доставка не произойдёт внутри тихого
-/// интервала.
+/// интервала, если она не обходит тихие часы по `urgent_bypass_quiet_hours`.
 pub(crate) async fn postpone_for_quiet(
     conn: &mut PgConnection,
-    id: Uuid,
-    settings: &serde_json::Value,
-    timezone: Tz,
+    row: &NoticeRow,
+    settings: &NotificationSettings,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
-    let settings = NotificationSettings::from_settings(settings);
-    let Some(end) = quiet_end_at(now, timezone, &settings) else {
+    if row.bypasses_quiet_hours(settings) {
+        return Ok(false);
+    }
+    let Some(end) = quiet_end_at(now, row.timezone(), settings) else {
         return Ok(false);
     };
     sqlx::query(
@@ -548,7 +565,7 @@ pub(crate) async fn postpone_for_quiet(
          SET scheduled_at = $2, deferred = true, updated_at = $3
          WHERE id = $1 AND status = 'pending'",
     )
-    .bind(id)
+    .bind(row.id)
     .bind(end)
     .bind(now)
     .execute(&mut *conn)

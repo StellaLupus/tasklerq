@@ -543,3 +543,47 @@ async fn the_scheduler_tick_no_longer_advances_events() {
     assert_eq!(current.end_at, Some(end));
     assert_eq!(current.version, event.version);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recurring_event_advance_preserves_custom_reminders_and_clears_remind_at() {
+    use tasklerq::domain::models::ItemReminderMode;
+
+    let db = support::isolated_db().await;
+    let household = support::create_household(&db.pool).await;
+    let start = utc(2026, 11, 10, 15);
+    let end = utc(2026, 11, 10, 16);
+    let remind_at = start - Duration::minutes(45);
+
+    let mut input = support::new_item(household.events_list_id, "Тренировка");
+    input.due_at = Some(start);
+    input.end_at = Some(end);
+    input.recurrence = Some(support::recurrence(RecurrenceFreq::Weekly, vec![2]));
+    input.reminder_mode = Some(ItemReminderMode::Custom);
+    input.reminder_offsets = Some(vec![1440, 30]);
+    input.remind_at = Some(remind_at);
+    let event = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &household.owner(),
+        input,
+    )
+    .await;
+    assert_eq!(event.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(event.reminder_offsets, Some(vec![1440, 30]));
+    assert_eq!(event.remind_at, Some(remind_at));
+
+    ticker(&db.pool)
+        .tick(end)
+        .await
+        .expect("tick advances event");
+
+    let current = reload(&db.pool, &household, event.id).await;
+    assert_eq!(current.due_at, Some(start + Duration::days(7)));
+    assert_eq!(current.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(current.reminder_offsets, Some(vec![1440, 30]));
+    assert_eq!(
+        current.remind_at, None,
+        "remind_at must be cleared when recurring event advances"
+    );
+}

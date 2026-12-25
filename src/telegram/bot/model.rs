@@ -17,13 +17,14 @@ use crate::domain::error::DomainError;
 use crate::domain::events::end_day;
 use crate::domain::first_contact::FirstContact;
 use crate::domain::models::{
-    Field, Item, ItemPatch, ItemPriority, ItemStatus, ListKind, MonthRule, NewItem, Recurrence,
-    RecurrenceFreq, RecurrenceInput, SubtaskInput,
+    Field, Item, ItemPatch, ItemPriority, ItemReminderMode, ItemStatus, ListKind, MonthRule,
+    NewItem, Recurrence, RecurrenceFreq, RecurrenceInput, SubtaskInput,
 };
 use crate::domain::recurrence::resolve_local;
 use crate::domain::search::{
     AssigneeFilter, BuiltInPreset, DuePreset, FilterSpec, SavedViewScope, SearchSort, StatusQuery,
 };
+use crate::domain::settings::ReminderMinPriority;
 use crate::domain::shopping::ShoppingSortMode;
 use crate::domain::validation::MAX_INPUT_QUANTITY;
 use crate::telegram::rich::{Button, View, button};
@@ -309,7 +310,26 @@ pub enum Screen {
     Danger,
     /// Настройки уведомлений.
     Notifications,
-    /// Выбор за сколько напоминать о сроке.
+    /// Настройки напоминаний о сроках (глубина 4).
+    ReminderSettings,
+    /// Выбор смещений напоминаний для задач или событий (глубина 5).
+    ReminderOffsets {
+        /// Цель: задачи или события.
+        target: ReminderOffsetTarget,
+    },
+    /// Настройки повторов просроченных задач (глубина 5).
+    OverdueSettings,
+    /// Настройки утренней и вечерней сводок (глубина 4).
+    DigestSettings,
+    /// Выбор сохранённого вида для сводки (глубина 5).
+    DigestViewPicker {
+        /// Страница с нуля.
+        #[serde(default)]
+        page: usize,
+    },
+    /// Настройки тихих часов (глубина 4).
+    QuietSettings,
+    /// Выбор за сколько напоминать о сроке (алиас для открытых сессий).
     LeadTime,
     /// Выбор часового пояса.
     Timezones,
@@ -487,9 +507,17 @@ impl Screen {
             | Self::Family
             | Self::Integrations { .. }
             | Self::Journal { .. } => 3,
-            Self::LeadTime | Self::Timezones | Self::ConfirmLeave => 4,
+            Self::LeadTime
+            | Self::ReminderSettings
+            | Self::DigestSettings
+            | Self::QuietSettings
+            | Self::Timezones
+            | Self::ConfirmLeave => 4,
             Self::Member { .. } | Self::Invites | Self::ConfirmRevokeToken { .. } => 4,
-            Self::ConfirmRemove { .. }
+            Self::ReminderOffsets { .. }
+            | Self::OverdueSettings
+            | Self::DigestViewPicker { .. }
+            | Self::ConfirmRemove { .. }
             | Self::ConfirmTransfer { .. }
             | Self::InviteCreated { .. } => 5,
         }
@@ -532,6 +560,17 @@ impl Screen {
             Self::Profile => "Профиль",
             Self::Danger => "Опасное",
             Self::Notifications => "Уведомления",
+            Self::ReminderSettings => "Напоминания",
+            Self::ReminderOffsets {
+                target: ReminderOffsetTarget::Tasks,
+            } => "Смещения задач",
+            Self::ReminderOffsets {
+                target: ReminderOffsetTarget::Events,
+            } => "Смещения событий",
+            Self::OverdueSettings => "Просроченные",
+            Self::DigestSettings => "Сводки",
+            Self::DigestViewPicker { .. } => "Вид сводки",
+            Self::QuietSettings => "Тихие часы",
             Self::LeadTime => "Время напоминания",
             Self::Timezones => "Часовой пояс",
             Self::Family => "Семья",
@@ -624,7 +663,14 @@ impl Screen {
             | Self::Journal { .. }
             | Self::Profile
             | Self::Danger => vec!["Настройки"],
-            Self::LeadTime => vec!["Настройки", "Уведомления"],
+            Self::LeadTime
+            | Self::ReminderSettings
+            | Self::DigestSettings
+            | Self::QuietSettings => vec!["Настройки", "Уведомления"],
+            Self::ReminderOffsets { .. } | Self::OverdueSettings => {
+                vec!["Настройки", "Уведомления", "Напоминания"]
+            }
+            Self::DigestViewPicker { .. } => vec!["Настройки", "Уведомления", "Сводки"],
             Self::Timezones => vec!["Настройки", "Профиль"],
             Self::ConfirmLeave => vec!["Настройки", "Опасное"],
             Self::Member { .. } | Self::Invites => vec!["Настройки", "Семья"],
@@ -753,6 +799,10 @@ pub enum Step {
     Unit,
     /// Отдел покупки.
     Category,
+    /// Напоминания элемента.
+    Reminder,
+    /// Ввод точного времени напоминания текстом.
+    RemindAtText,
     /// Заметка.
     Notes,
 }
@@ -770,6 +820,7 @@ impl Step {
                 | Self::Interval
                 | Self::Quantity
                 | Self::Unit
+                | Self::RemindAtText
                 | Self::Notes
         )
     }
@@ -809,6 +860,8 @@ pub enum EditorField {
     Unit,
     /// Отдел покупки.
     Category,
+    /// Напоминания элемента.
+    Reminder,
 }
 
 impl EditorField {
@@ -830,6 +883,7 @@ impl EditorField {
             Step::Quantity => Some(Self::Quantity),
             Step::Unit => Some(Self::Unit),
             Step::Category => Some(Self::Category),
+            Step::Reminder | Step::RemindAtText => Some(Self::Reminder),
         }
     }
 
@@ -849,6 +903,7 @@ impl EditorField {
             Self::Quantity => Step::Quantity,
             Self::Unit => Step::Unit,
             Self::Category => Step::Category,
+            Self::Reminder => Step::Reminder,
         }
     }
 }
@@ -889,6 +944,15 @@ pub struct ItemSnapshot {
     /// Отдел покупки.
     #[serde(default)]
     pub category_id: Option<Uuid>,
+    /// Режим индивидуальных напоминаний.
+    #[serde(default)]
+    pub reminder_mode: ItemReminderMode,
+    /// Пользовательские смещения напоминаний (минуты).
+    #[serde(default)]
+    pub reminder_offsets: Option<Vec<u16>>,
+    /// Точное время разового напоминания.
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
 }
 
 impl ItemSnapshot {
@@ -917,6 +981,9 @@ impl ItemSnapshot {
             quantity: item.quantity,
             unit: item.unit.clone(),
             category_id: item.category_id,
+            reminder_mode: item.reminder_mode,
+            reminder_offsets: item.reminder_offsets.clone(),
+            remind_at: item.remind_at,
         }
     }
 }
@@ -994,6 +1061,12 @@ pub enum Choice {
     Unit(String),
     /// Отдел покупки (`None` — «Без категории»).
     Category(Option<Uuid>),
+    /// Режим напоминаний элемента (`default` / `mute` / `custom`).
+    ReminderMode(ItemReminderMode),
+    /// Переключить пресет смещения напоминаний элемента (минуты).
+    ReminderOffsetToggle(u16),
+    /// Убрать точное время напоминания (`remind_at = None`).
+    RemindAtClear,
 }
 
 /// Управление формой.
@@ -1479,7 +1552,11 @@ pub enum Action {
     /// Открыть форму переименования профиля.
     RenameStart,
     /// Открыть форму ввода времени напоминания.
-    LeadStart,
+    LeadStart {
+        /// Цель: задачи или события (по умолчанию задачи для старых токенов).
+        #[serde(default)]
+        target: ReminderOffsetTarget,
+    },
     /// Открыть форму ввода времени настройки уведомлений.
     TimeStart {
         /// Какое время редактируется.
@@ -1494,11 +1571,48 @@ pub enum Action {
     Toggle {
         /// Настройка.
         setting: Setting,
+        /// Экран возврата (по умолчанию выбирается по настройке).
+        #[serde(default)]
+        back: Option<Box<Screen>>,
     },
-    /// Выбрать время напоминания.
+    /// Выбрать время напоминания (устаревший токен открытой сессии).
     SetLead {
         /// Минут до срока.
         minutes: u16,
+    },
+    /// Переключить пресет смещения напоминаний для задач или событий.
+    ToggleReminderOffset {
+        /// Цель: задачи или события.
+        target: ReminderOffsetTarget,
+        /// Смещение в минутах.
+        minutes: u16,
+    },
+    /// Сбросить смещения событий к наследованию от задач (`[]`).
+    ResetEventOffsets,
+    /// Задать минимальный приоритет задач для напоминаний.
+    SetReminderMinPriority {
+        /// Порог приоритета.
+        priority: ReminderMinPriority,
+    },
+    /// Задать интервал повтора просроченных задач (часы).
+    SetOverdueRepeatHours {
+        /// Интервал в часах (`4 | 12 | 24`).
+        hours: u16,
+    },
+    /// Задать максимальное число повторов просроченных задач (`1..=3`).
+    SetOverdueRepeatMax {
+        /// Максимум повторов.
+        max: u8,
+    },
+    /// Задать минимальный приоритет задач для повторов просроченных.
+    SetOverdueMinPriority {
+        /// Порог приоритета.
+        priority: ReminderMinPriority,
+    },
+    /// Выбрать сохранённый вид для сводки (`None` — стандартная сводка).
+    SetDigestView {
+        /// Идентификатор сохранённого вида.
+        view_id: Option<Uuid>,
     },
     /// Создать приглашение.
     InviteCreate,
@@ -1591,6 +1705,14 @@ pub enum Action {
         item_id: Uuid,
         /// Версия задачи на момент отрисовки.
         version: i32,
+    },
+    /// «Показать ещё» в сводке по сохранённому виду: проверяет видимость вида в
+    /// момент клика и открывает `Screen::SavedView` либо `fallback` без ошибки.
+    DigestMore {
+        /// Сохранённый вид, по которому собрана сводка.
+        view_id: Uuid,
+        /// Запасной экран, если вид к моменту клика удалён или скрыт.
+        fallback: Box<Screen>,
     },
     /// Перелистнуть сводное сообщение после тихих часов.
     BatchPage {
@@ -1820,20 +1942,41 @@ pub enum ShoppingTextTarget {
     RenameStore(Uuid),
 }
 
+/// Цель настройки смещений напоминаний (задачи или события).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderOffsetTarget {
+    /// Смещения для задач.
+    #[default]
+    Tasks,
+    /// Смещения для событий.
+    Events,
+}
+
 /// Настройка, которую можно переключить.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Setting {
     /// Напоминания.
     Reminders,
+    /// Напоминание накануне для вседневных задач и событий.
+    AllDayEve,
+    /// Повторные напоминания по просроченным задачам.
+    OverdueRepeat,
     /// Утренняя сводка.
     Digest,
     /// Состав утренней сводки.
     DigestScope,
+    /// Пропускать пустую сводку.
+    DigestSkipEmpty,
+    /// Вечерняя сводка на завтра.
+    EveningDigest,
     /// Уведомления о назначении.
     Assignment,
     /// Тихие часы.
     QuietHours,
+    /// Срочные задачи обходят тихие часы.
+    UrgentBypassQuietHours,
 }
 
 /// Время настройки уведомлений, которое вводится текстом.
@@ -1842,8 +1985,12 @@ pub enum Setting {
 pub enum TimeField {
     /// Время утренней сводки.
     Digest,
+    /// Время вечерней сводки.
+    EveningDigest,
     /// Время вседневного напоминания.
     AllDay,
+    /// Время напоминания накануне для вседневных задач/событий.
+    AllDayEve,
     /// Начало тихих часов.
     QuietStart,
     /// Конец тихих часов.
@@ -1854,9 +2001,13 @@ pub enum TimeField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnoozeUntil {
+    /// На 15 минут.
+    FifteenMinutes,
     /// На час.
     OneHour,
-    /// До завтра, 09:00.
+    /// На 3 часа.
+    ThreeHours,
+    /// До завтра в пользовательское время вседневных напоминаний.
     TomorrowMorning,
 }
 
@@ -1950,6 +2101,15 @@ pub struct ItemDraft {
     /// Отдел покупки (`Missing` — автокатегоризация, `Null` — без категории).
     #[serde(default, skip_serializing_if = "Field::is_missing")]
     pub category_id: Field<Uuid>,
+    /// Режим индивидуальных напоминаний.
+    #[serde(default)]
+    pub reminder_mode: ItemReminderMode,
+    /// Пользовательские смещения напоминаний для режима `Custom` (минуты).
+    #[serde(default)]
+    pub reminder_offsets: Vec<u16>,
+    /// Точное время разового напоминания.
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
 }
 
 impl ItemDraft {
@@ -1989,6 +2149,9 @@ impl ItemDraft {
             end_date,
             end_time,
             category_id: snapshot.category_id.map_or(Field::Null, Field::Value),
+            reminder_mode: snapshot.reminder_mode,
+            reminder_offsets: snapshot.reminder_offsets.clone().unwrap_or_default(),
+            remind_at: snapshot.remind_at,
         }
     }
 
@@ -2051,6 +2214,15 @@ impl ItemDraft {
         let (end_at, end_date) = self.end(timezone)?;
         // У события нет количества и единицы: это поля покупки.
         let shopping = !matches!(kind, ListKind::Tasks | ListKind::Events);
+        let supports_reminders = matches!(kind, ListKind::Tasks | ListKind::Events);
+        let reminder_mode = (supports_reminders && self.reminder_mode != ItemReminderMode::Default)
+            .then_some(self.reminder_mode);
+        let reminder_offsets = (supports_reminders
+            && self.reminder_mode == ItemReminderMode::Custom)
+            .then(|| self.reminder_offsets.clone());
+        let remind_at = (supports_reminders && self.reminder_mode != ItemReminderMode::Mute)
+            .then_some(self.remind_at)
+            .flatten();
         Ok(NewItem {
             list_id,
             title: self.title.clone(),
@@ -2072,6 +2244,9 @@ impl ItemDraft {
             } else {
                 Field::Missing
             },
+            reminder_mode,
+            reminder_offsets,
+            remind_at,
         })
     }
 
@@ -2131,6 +2306,23 @@ impl ItemDraft {
             Step::Quantity => patch.quantity = self.quantity.map_or(Field::Null, Field::Value),
             Step::Unit => patch.unit = self.unit.clone().map_or(Field::Null, Field::Value),
             Step::Category => patch.category_id = self.category_id.clone(),
+            Step::Reminder | Step::RemindAtText => {
+                patch.reminder_mode = Field::Value(self.reminder_mode);
+                match self.reminder_mode {
+                    ItemReminderMode::Mute => {
+                        patch.reminder_offsets = Field::Missing;
+                        patch.remind_at = Field::Missing;
+                    }
+                    ItemReminderMode::Default => {
+                        patch.reminder_offsets = Field::Missing;
+                        patch.remind_at = self.remind_at.map_or(Field::Null, Field::Value);
+                    }
+                    ItemReminderMode::Custom => {
+                        patch.reminder_offsets = Field::Value(self.reminder_offsets.clone());
+                        patch.remind_at = self.remind_at.map_or(Field::Null, Field::Value);
+                    }
+                }
+            }
             Step::Notes => patch.notes = self.notes.clone().map_or(Field::Null, Field::Value),
             Step::List => {}
         }
@@ -2206,7 +2398,11 @@ pub enum Form {
     /// Подтверждение удаления household названием.
     DeleteHousehold,
     /// Своё время напоминания в минутах.
-    Lead,
+    Lead {
+        /// Цель: задачи или события (`Tasks` по умолчанию для старых `conversation_states`).
+        #[serde(default)]
+        target: ReminderOffsetTarget,
+    },
     /// Время настройки уведомлений в формате `HH:MM`.
     Time {
         /// Какое время редактируется.
@@ -2569,7 +2765,7 @@ impl Form {
             Self::BulkSelect(_) => "bulk_select",
             Self::Rename => "rename",
             Self::DeleteHousehold => "delete_household",
-            Self::Lead => "lead",
+            Self::Lead { .. } => "lead",
             Self::Time { .. } => "time",
             Self::DraftTime { .. } => "draft_time",
             Self::DraftDue { .. } => "draft_due",
@@ -2694,14 +2890,24 @@ mod tests {
 
     #[test]
     fn snooze_actions_carry_the_rendered_version() {
-        let snooze = Action::Snooze {
-            item_id: Uuid::nil(),
-            until: SnoozeUntil::TomorrowMorning,
-            version: Some(7),
-        };
-        let payload = serde_json::to_value(&snooze).expect("snooze payload");
-        assert_eq!(payload["version"], json!(7));
-        assert_eq!(snooze.version(), Some(7));
+        for (until, expected) in [
+            (SnoozeUntil::FifteenMinutes, "fifteen_minutes"),
+            (SnoozeUntil::OneHour, "one_hour"),
+            (SnoozeUntil::ThreeHours, "three_hours"),
+            (SnoozeUntil::TomorrowMorning, "tomorrow_morning"),
+        ] {
+            let snooze = Action::Snooze {
+                item_id: Uuid::nil(),
+                until,
+                version: Some(7),
+            };
+            let payload = serde_json::to_value(&snooze).expect("snooze payload");
+            assert_eq!(payload["until"], json!(expected));
+            assert_eq!(payload["version"], json!(7));
+            assert_eq!(snooze.version(), Some(7));
+            let roundtrip: Action = serde_json::from_value(payload).expect("snooze roundtrip");
+            assert_eq!(roundtrip, snooze);
+        }
 
         let batch = Action::BatchSnooze {
             batch_id: Uuid::nil(),
@@ -2711,6 +2917,25 @@ mod tests {
         let payload = serde_json::to_value(&batch).expect("batch snooze payload");
         assert_eq!(payload["version"], json!(9));
         assert_eq!(batch.version(), Some(9));
+    }
+
+    #[test]
+    fn digest_more_serializes_and_names_correctly() {
+        let view_id = Uuid::now_v7();
+        let action = Action::DigestMore {
+            view_id,
+            fallback: Box::new(Screen::Agenda {
+                list: None,
+                page: 0,
+            }),
+        };
+        assert_eq!(action.name(), "digest_more");
+        assert_eq!(action.version(), None);
+        let payload = serde_json::to_value(&action).expect("digest_more payload");
+        assert_eq!(payload["a"], json!("digest_more"));
+        assert_eq!(payload["view_id"], json!(view_id));
+        let roundtrip: Action = serde_json::from_value(payload).expect("digest_more roundtrip");
+        assert_eq!(roundtrip, action);
     }
 
     #[test]
@@ -3038,6 +3263,17 @@ mod tests {
                 from_lists: false,
             },
             Screen::Notifications,
+            Screen::ReminderSettings,
+            Screen::ReminderOffsets {
+                target: ReminderOffsetTarget::Tasks,
+            },
+            Screen::ReminderOffsets {
+                target: ReminderOffsetTarget::Events,
+            },
+            Screen::OverdueSettings,
+            Screen::DigestSettings,
+            Screen::DigestViewPicker { page: 0 },
+            Screen::QuietSettings,
             Screen::LeadTime,
             Screen::Profile,
             Screen::Danger,
@@ -3084,6 +3320,73 @@ mod tests {
                 "each deep level needs a parent: {screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn old_onboarding_and_lead_forms_deserialize_with_defaults() {
+        let form: Form = serde_json::from_value(json!({"form": "lead"})).expect("legacy lead form");
+        assert_eq!(
+            form,
+            Form::Lead {
+                target: ReminderOffsetTarget::Tasks
+            }
+        );
+
+        let lead_start: Action =
+            serde_json::from_value(json!({"a": "lead_start"})).expect("legacy lead_start action");
+        assert_eq!(
+            lead_start,
+            Action::LeadStart {
+                target: ReminderOffsetTarget::Tasks
+            }
+        );
+
+        let toggle: Action =
+            serde_json::from_value(json!({"a": "toggle", "setting": "quiet_hours"}))
+                .expect("legacy toggle action");
+        assert_eq!(
+            toggle,
+            Action::Toggle {
+                setting: Setting::QuietHours,
+                back: None,
+            }
+        );
+    }
+
+    #[test]
+    fn notification_subscreens_have_expected_depth_and_parents() {
+        assert_eq!(Screen::ReminderSettings.depth(), 4);
+        assert_eq!(
+            Screen::ReminderSettings.parents(),
+            vec!["Настройки", "Уведомления"]
+        );
+        assert_eq!(Screen::DigestSettings.depth(), 4);
+        assert_eq!(
+            Screen::DigestSettings.parents(),
+            vec!["Настройки", "Уведомления"]
+        );
+        assert_eq!(Screen::QuietSettings.depth(), 4);
+        assert_eq!(
+            Screen::QuietSettings.parents(),
+            vec!["Настройки", "Уведомления"]
+        );
+
+        let tasks_offsets = Screen::ReminderOffsets {
+            target: ReminderOffsetTarget::Tasks,
+        };
+        assert_eq!(tasks_offsets.depth(), 5);
+        assert_eq!(
+            tasks_offsets.parents(),
+            vec!["Настройки", "Уведомления", "Напоминания"]
+        );
+        assert_eq!(Screen::OverdueSettings.depth(), 5);
+        assert_eq!(
+            Screen::OverdueSettings.parents(),
+            vec!["Настройки", "Уведомления", "Напоминания"]
+        );
+        let picker = Screen::DigestViewPicker { page: 0 };
+        assert_eq!(picker.depth(), 5);
+        assert_eq!(picker.parents(), vec!["Настройки", "Уведомления", "Сводки"]);
     }
 
     #[test]
@@ -3715,5 +4018,140 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&action).expect("ser")).expect("de");
             assert_eq!(rt, action);
         }
+    }
+
+    #[test]
+    fn reminder_step_snapshot_draft_and_choices_round_trip() {
+        assert!(!Step::Reminder.expects_text());
+        assert!(Step::RemindAtText.expects_text());
+        assert_eq!(
+            EditorField::from_step(Step::Reminder),
+            Some(EditorField::Reminder)
+        );
+        assert_eq!(
+            EditorField::from_step(Step::RemindAtText),
+            Some(EditorField::Reminder)
+        );
+        assert_eq!(EditorField::Reminder.step(), Step::Reminder);
+
+        for choice in [
+            Choice::ReminderMode(ItemReminderMode::Default),
+            Choice::ReminderMode(ItemReminderMode::Mute),
+            Choice::ReminderMode(ItemReminderMode::Custom),
+            Choice::ReminderOffsetToggle(60),
+            Choice::RemindAtClear,
+        ] {
+            let action = Action::Form {
+                act: FormAct::Choose(choice),
+            };
+            assert_eq!(action.name(), "form");
+            let rt: Action =
+                serde_json::from_value(serde_json::to_value(&action).expect("ser")).expect("de");
+            assert_eq!(rt, action);
+        }
+
+        let list_id = Uuid::now_v7();
+        let tz = chrono_tz::Europe::Moscow;
+        let remind_at = chrono::DateTime::parse_from_rfc3339("2026-11-15T12:00:00Z")
+            .expect("dt")
+            .with_timezone(&Utc);
+
+        // Legacy ItemSnapshot without reminder fields deserializes with defaults.
+        let legacy_snap: ItemSnapshot = serde_json::from_value(json!({
+            "list_id": list_id,
+            "title": "Позвонить",
+            "notes": null,
+            "due_at": null,
+            "due_date": null,
+            "priority": "normal",
+            "assignee": null,
+            "tags": [],
+            "subtasks": [],
+            "recurrence": null,
+            "quantity": null,
+            "unit": null
+        }))
+        .expect("legacy snapshot");
+        assert_eq!(legacy_snap.reminder_mode, ItemReminderMode::Default);
+        assert_eq!(legacy_snap.reminder_offsets, None);
+        assert_eq!(legacy_snap.remind_at, None);
+
+        // Legacy ItemDraft without reminder fields deserializes with defaults.
+        let legacy_draft: ItemDraft = serde_json::from_value(json!({
+            "title": "Позвонить",
+            "notes": null,
+            "date": null,
+            "time": null,
+            "priority": "normal",
+            "assignee": null,
+            "tags": [],
+            "subtasks": [],
+            "recurrence": null,
+            "quantity": null,
+            "unit": null
+        }))
+        .expect("legacy draft");
+        assert_eq!(legacy_draft.reminder_mode, ItemReminderMode::Default);
+        assert!(legacy_draft.reminder_offsets.is_empty());
+        assert_eq!(legacy_draft.remind_at, None);
+
+        // to_new_item propagates reminders only for Tasks and Events.
+        let custom_draft = ItemDraft {
+            title: "Оплатить".into(),
+            reminder_mode: ItemReminderMode::Custom,
+            reminder_offsets: vec![60, 15],
+            remind_at: Some(remind_at),
+            ..ItemDraft::default()
+        };
+        for kind in [ListKind::Tasks, ListKind::Events] {
+            let new_item = custom_draft.to_new_item(list_id, tz, kind).expect("new");
+            assert_eq!(new_item.reminder_mode, Some(ItemReminderMode::Custom));
+            assert_eq!(new_item.reminder_offsets, Some(vec![60, 15]));
+            assert_eq!(new_item.remind_at, Some(remind_at));
+        }
+        for kind in [ListKind::Shopping, ListKind::Checklist] {
+            let new_item = custom_draft.to_new_item(list_id, tz, kind).expect("new");
+            assert_eq!(new_item.reminder_mode, None);
+            assert_eq!(new_item.reminder_offsets, None);
+            assert_eq!(new_item.remind_at, None);
+        }
+
+        // patch_for(Step::Reminder) builds valid patches for Mute, Default, Custom.
+        let mute_patch = ItemDraft {
+            reminder_mode: ItemReminderMode::Mute,
+            ..ItemDraft::default()
+        }
+        .patch_for(Step::Reminder, tz)
+        .expect("mute patch");
+        assert_eq!(
+            mute_patch.reminder_mode,
+            Field::Value(ItemReminderMode::Mute)
+        );
+        assert_eq!(mute_patch.reminder_offsets, Field::Missing);
+        assert_eq!(mute_patch.remind_at, Field::Missing);
+
+        let default_clear_patch = ItemDraft {
+            reminder_mode: ItemReminderMode::Default,
+            remind_at: None,
+            ..ItemDraft::default()
+        }
+        .patch_for(Step::Reminder, tz)
+        .expect("default patch");
+        assert_eq!(
+            default_clear_patch.reminder_mode,
+            Field::Value(ItemReminderMode::Default)
+        );
+        assert_eq!(default_clear_patch.reminder_offsets, Field::Missing);
+        assert_eq!(default_clear_patch.remind_at, Field::Null);
+
+        let custom_patch = custom_draft
+            .patch_for(Step::Reminder, tz)
+            .expect("custom patch");
+        assert_eq!(
+            custom_patch.reminder_mode,
+            Field::Value(ItemReminderMode::Custom)
+        );
+        assert_eq!(custom_patch.reminder_offsets, Field::Value(vec![60, 15]));
+        assert_eq!(custom_patch.remind_at, Field::Value(remind_at));
     }
 }

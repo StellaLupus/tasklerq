@@ -828,7 +828,7 @@ async fn reminders_for(
         "SELECT item_id, kind::text AS kind, occurrence_key,
                 status::text AS status, scheduled_at, deferred
          FROM notification_deliveries
-         WHERE household_id = $1
+         WHERE household_id = $1 AND item_id IS NOT NULL
          ORDER BY scheduled_at, id",
     )
     .bind(household_id)

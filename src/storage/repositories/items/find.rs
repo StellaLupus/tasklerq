@@ -63,6 +63,7 @@ struct FilterContext<'a> {
     now: DateTime<Utc>,
     spec: FilterSpec,
     viewer_user_id: Option<Uuid>,
+    digest_mode: bool,
 }
 
 impl<'a> FilterContext<'a> {
@@ -90,6 +91,7 @@ impl<'a> FilterContext<'a> {
             now,
             spec,
             viewer_user_id,
+            digest_mode: false,
         })
     }
 
@@ -258,6 +260,19 @@ fn push_from_and_where<'a>(qb: &mut QueryBuilder<'a, Postgres>, ctx: &'a FilterC
             .push_bind(ctx.viewer_timezone)
             .push(")) < ")
             .push_bind(due_to);
+    }
+
+    if ctx.digest_mode {
+        let household_today = ctx.now.with_timezone(&ctx.household_tz).date_naive();
+        qb.push(" AND l.kind IN (")
+            .push_bind(ListKind::Tasks)
+            .push(", ")
+            .push_bind(ListKind::Events)
+            .push(") AND (l.kind <> ")
+            .push_bind(ListKind::Events)
+            .push(" OR ");
+        push_event_not_past(qb, ctx.now, household_today);
+        qb.push(")");
     }
 }
 
@@ -746,6 +761,96 @@ pub async fn matching_ids(
     }
 
     Ok(ids)
+}
+
+/// Проверить совместимость `FilterSpec` со сводкой без обращения к БД.
+///
+/// Несовместимы виды со статусом `Done` или явным `list_kind` покупок/чек-листа.
+pub fn is_digest_compatible_filter(spec: &FilterSpec) -> bool {
+    spec.status != StatusQuery::Done
+        && !matches!(
+            spec.list_kind,
+            Some(ListKind::Shopping | ListKind::Checklist)
+        )
+}
+
+/// Проверить совместимость `FilterSpec` со сводкой с проверкой типа списка
+/// по `spec.list_id` в БД.
+pub async fn is_digest_compatible_view(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    spec: &FilterSpec,
+) -> Result<bool, DomainError> {
+    if !is_digest_compatible_filter(spec) {
+        return Ok(false);
+    }
+    if let Some(list_id) = spec.list_id {
+        let kind: Option<ListKind> = sqlx::query_scalar(
+            "SELECT kind FROM lists
+             WHERE id = $1 AND household_id = $2",
+        )
+        .bind(list_id)
+        .bind(household_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if matches!(kind, Some(ListKind::Shopping | ListKind::Checklist)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Убедиться, что `FilterSpec` вида совместим со сводкой; иначе вернуть `422`.
+pub async fn ensure_digest_compatible_view(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    spec: &FilterSpec,
+) -> Result<(), DomainError> {
+    if !is_digest_compatible_view(conn, household_id, spec).await? {
+        return Err(DomainError::Validation(
+            "saved view filter is not compatible with digest".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Полная выборка открытых задач и непрошедших событий для сводки по
+/// сохранённому виду (без `LIMIT 20`, с сохранением `spec.sort`).
+#[allow(clippy::too_many_arguments)]
+pub async fn list_for_digest_view(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    viewer_timezone: &str,
+    household_timezone: &str,
+    now: DateTime<Utc>,
+    spec: &FilterSpec,
+    viewer_user_id: Option<Uuid>,
+) -> Result<Vec<SearchHit>, DomainError> {
+    ensure_digest_compatible_view(conn, household_id, spec).await?;
+
+    let mut effective_spec = spec.clone();
+    effective_spec.status = StatusQuery::Open;
+
+    let mut ctx = FilterContext::new(
+        household_id,
+        viewer_timezone,
+        household_timezone,
+        now,
+        &effective_spec,
+        viewer_user_id,
+    )?;
+    ctx.digest_mode = true;
+
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new("");
+    push_candidates_cte(&mut qb, &ctx);
+    push_matched_subquery(&mut qb, &ctx);
+    push_order_by(&mut qb, ctx.spec.sort, ctx.has_query());
+
+    let rows = qb
+        .build_query_as::<SearchRow>()
+        .fetch_all(&mut *conn)
+        .await?;
+    hydrate_hits(conn, household_id, rows).await
 }
 
 #[cfg(test)]

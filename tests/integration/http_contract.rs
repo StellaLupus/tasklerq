@@ -191,6 +191,9 @@ fn item_object_exposes_event_end_fields() {
         position: 0,
         version: 1,
         recurrence: None,
+        reminder_mode: tasklerq::domain::models::ItemReminderMode::Default,
+        reminder_offsets: None,
+        remind_at: None,
         created_at: now,
         updated_at: now,
         deleted_at: None,
@@ -496,6 +499,12 @@ async fn write_auth_rejects_missing_scope_before_api_json() {
         (
             "PATCH",
             "/api/v1/items/not-a-uuid".to_owned(),
+            "application/json",
+            "{bad",
+        ),
+        (
+            "PATCH",
+            "/api/v1/members/not-a-uuid/notifications".to_owned(),
             "application/json",
             "{bad",
         ),
