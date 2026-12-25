@@ -166,6 +166,9 @@ pub async fn create(
         subtasks: request.subtasks,
         recurrence: request.recurrence,
         category_id: request.category_id,
+        reminder_mode: None,
+        reminder_offsets: None,
+        remind_at: None,
     };
     let validated = validate_new_item(list.kind, &household.timezone, new_item, today)?;
 

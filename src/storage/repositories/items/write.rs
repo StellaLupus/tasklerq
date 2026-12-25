@@ -58,6 +58,9 @@ pub async fn create(
         recurrence,
         source,
         category_id,
+        reminder_mode: _,
+        reminder_offsets: _,
+        remind_at: _,
     } = item;
 
     let (resolved_category_id, remember_cat_id) = if list.kind != ListKind::Shopping {
@@ -651,6 +654,9 @@ async fn update_inner(
         unit_supplied,
         !subtask_inputs.is_empty(),
         category_id.is_some(),
+        current.reminder_mode,
+        current.reminder_offsets.as_deref(),
+        current.remind_at,
     )?;
 
     if target_list.kind == ListKind::Shopping {

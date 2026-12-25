@@ -1327,9 +1327,21 @@ fn merge(target: &mut ItemPatch, source: ItemPatch) {
         recurrence,
         list_id,
         category_id,
+        reminder_mode,
+        reminder_offsets,
+        remind_at,
     } = source;
     if !category_id.is_missing() {
         target.category_id = category_id;
+    }
+    if !reminder_mode.is_missing() {
+        target.reminder_mode = reminder_mode;
+    }
+    if !reminder_offsets.is_missing() {
+        target.reminder_offsets = reminder_offsets;
+    }
+    if !remind_at.is_missing() {
+        target.remind_at = remind_at;
     }
     if title.is_some() {
         target.title = title;
@@ -2039,6 +2051,9 @@ mod tests {
             position: 0,
             version: 1,
             recurrence: None,
+            reminder_mode: crate::domain::models::ItemReminderMode::Default,
+            reminder_offsets: None,
+            remind_at: None,
             created_at: chrono::DateTime::UNIX_EPOCH,
             updated_at: chrono::DateTime::UNIX_EPOCH,
             deleted_at: None,

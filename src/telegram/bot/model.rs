@@ -2072,6 +2072,9 @@ impl ItemDraft {
             } else {
                 Field::Missing
             },
+            reminder_mode: None,
+            reminder_offsets: None,
+            remind_at: None,
         })
     }
 

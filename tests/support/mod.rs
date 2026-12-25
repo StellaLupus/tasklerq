@@ -464,6 +464,9 @@ pub fn new_item(list_id: Uuid, title: &str) -> NewItem {
         subtasks: Vec::new(),
         recurrence: None,
         category_id: Field::Missing,
+        reminder_mode: None,
+        reminder_offsets: None,
+        remind_at: None,
     }
 }
 
