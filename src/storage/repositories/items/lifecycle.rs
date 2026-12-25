@@ -7,7 +7,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::completions;
-use super::row::{hydrate_one, load_item, load_item_any, row_by_id};
+use super::row::{
+    hydrate_one, load_item, load_item_any, reminder_mode_to_db, reminder_offsets_to_db, row_by_id,
+};
 use super::{
     UNDO_WINDOW_EXPIRED, UNDO_WINDOW_MINUTES, local_today, recurrence_values, version_conflict,
 };
@@ -93,6 +95,7 @@ pub(crate) async fn complete_with_event(
                          due_at = $5, due_date = $6,
                          recurrence_occurrence_date = NULL,
                          recurrence_occurrence_time = NULL,
+                         remind_at = NULL,
                          version = version + 1, updated_at = $3
                      WHERE id = $1 AND household_id = $2",
                 )
@@ -268,14 +271,33 @@ async fn restore_snapshot(
     undo_of: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<Item, DomainError> {
-    let (due_at, due_date, completed_at, completed_by_user_id) = match snapshot {
+    let (
+        due_at,
+        due_date,
+        completed_at,
+        completed_by_user_id,
+        reminder_mode,
+        reminder_offsets,
+        remind_at,
+    ) = match snapshot {
         Some(before) => (
             before.due_at,
             before.due_date,
             before.completed_at,
             before.completed_by_user_id,
+            before.reminder_mode,
+            before.reminder_offsets.as_deref(),
+            before.remind_at,
         ),
-        None => (current.due_at, current.due_date, None, None),
+        None => (
+            current.due_at,
+            current.due_date,
+            None,
+            None,
+            current.reminder_mode,
+            current.reminder_offsets.as_deref(),
+            current.remind_at,
+        ),
     };
     // Слот относится к конкретному правилу. Если после выполнения правило
     // сняли или изменили, старый слот к новому правилу не подходит — иначе
@@ -291,12 +313,16 @@ async fn restore_snapshot(
         _ => (None, None),
     };
 
+    let reminder_mode_db = reminder_mode_to_db(reminder_mode);
+    let reminder_offsets_db = reminder_offsets_to_db(reminder_offsets);
+
     sqlx::query(
         "UPDATE items
          SET status = 'open', due_at = $3, due_date = $4, completed_at = $5,
              completed_by_user_id = $6, recurrence_occurrence_date = $7,
              recurrence_occurrence_time = $8,
-             version = version + 1, updated_at = $9
+             reminder_mode = $9, reminder_offsets = $10, remind_at = $11,
+             version = version + 1, updated_at = $12
          WHERE id = $1 AND household_id = $2",
     )
     .bind(item_id)
@@ -307,6 +333,9 @@ async fn restore_snapshot(
     .bind(completed_by_user_id)
     .bind(occurrence_date)
     .bind(occurrence_time)
+    .bind(reminder_mode_db)
+    .bind(reminder_offsets_db)
+    .bind(remind_at)
     .bind(now)
     .execute(&mut *conn)
     .await?;
@@ -544,6 +573,9 @@ pub(crate) async fn restore_from_snapshot(
         recurrence_occurrence_time,
     ) = recurrence_values(before.recurrence.as_ref());
 
+    let reminder_mode_db = reminder_mode_to_db(before.reminder_mode);
+    let reminder_offsets_db = reminder_offsets_to_db(before.reminder_offsets.as_deref());
+
     sqlx::query(
         "UPDATE items
          SET list_id = $3, title = $4, notes = $5, status = $6, priority = $7,
@@ -556,7 +588,8 @@ pub(crate) async fn restore_from_snapshot(
              recurrence_timezone = $26, recurrence_anchor_date = $27,
              recurrence_month_rule = $28, recurrence_occurrence_date = $29,
              recurrence_occurrence_time = $30,
-             deleted_at = $31, version = $32, updated_at = $33
+             reminder_mode = $31, reminder_offsets = $32, remind_at = $33,
+             deleted_at = $34, version = $35, updated_at = $36
          WHERE id = $1 AND household_id = $2",
     )
     .bind(item_id)
@@ -589,6 +622,9 @@ pub(crate) async fn restore_from_snapshot(
     .bind(recurrence_month_rule)
     .bind(recurrence_occurrence_date)
     .bind(recurrence_occurrence_time)
+    .bind(reminder_mode_db)
+    .bind(reminder_offsets_db)
+    .bind(before.remind_at)
     .bind(before.deleted_at)
     .bind(current.version + 1)
     .bind(now)

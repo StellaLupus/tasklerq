@@ -3313,3 +3313,556 @@ async fn list_by_list_sorted_orders_default_category_and_store_with_flat_done() 
         ]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_reminders_create_read_and_partial_update() {
+    use tasklerq::domain::models::{ItemPatch, ItemReminderMode};
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc
+        .with_ymd_and_hms(2026, 11, 10, 9, 0, 0)
+        .single()
+        .expect("now");
+    let remind_t1 = now + Duration::hours(2);
+    let remind_t2 = now + Duration::hours(4);
+
+    // 1. create с Custom (несортированные смещения) и remind_at → сохраняется по убыванию.
+    let mut input = support::new_item(household.tasks_list_id, "Оплатить счета");
+    input.reminder_mode = Some(ItemReminderMode::Custom);
+    input.reminder_offsets = Some(vec![15, 1440]);
+    input.remind_at = Some(remind_t1);
+    let created =
+        support::create_item(&db.pool, &household, household.tasks_list_id, &actor, input).await;
+    assert_eq!(created.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(created.reminder_offsets, Some(vec![1440, 15]));
+    assert_eq!(created.remind_at, Some(remind_t1));
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let loaded = items::get(&mut conn, household.household_id, created.id)
+        .await
+        .expect("get created");
+    assert_eq!(loaded.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(loaded.reminder_offsets, Some(vec![1440, 15]));
+    assert_eq!(loaded.remind_at, Some(remind_t1));
+
+    // 2. Повторный PATCH с теми же значениями (даже несортированными offsets) → unchanged (версия не растёт).
+    let same = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        loaded.id,
+        loaded.version,
+        ItemPatch {
+            reminder_mode: Field::Value(ItemReminderMode::Custom),
+            reminder_offsets: Field::Value(vec![15, 1440]),
+            remind_at: Field::Value(remind_t1),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("unchanged patch");
+    assert_eq!(same.version, loaded.version);
+
+    // 3. Field::Null на reminder_mode + конфликтующий reminder_offsets = Value → 422.
+    let err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        loaded.id,
+        loaded.version,
+        ItemPatch {
+            reminder_mode: Field::Null,
+            reminder_offsets: Field::Value(vec![30]),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("null mode + value offsets must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // 4. Field::Null на reminder_mode с Missing offsets → сброс в Default, автоочистка offsets, сохранение remind_at.
+    let reset_default = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        loaded.id,
+        loaded.version,
+        ItemPatch {
+            reminder_mode: Field::Null,
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("reset to default");
+    assert_eq!(reset_default.version, loaded.version + 1);
+    assert_eq!(reset_default.reminder_mode, ItemReminderMode::Default);
+    assert_eq!(reset_default.reminder_offsets, None);
+    assert_eq!(reset_default.remind_at, Some(remind_t1));
+
+    // 5. Default → Custom с валидными смещениями.
+    let custom_again = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        reset_default.id,
+        reset_default.version,
+        ItemPatch {
+            reminder_mode: Field::Value(ItemReminderMode::Custom),
+            reminder_offsets: Field::Value(vec![30, 60]),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("back to custom");
+    assert_eq!(custom_again.reminder_mode, ItemReminderMode::Custom);
+    assert_eq!(custom_again.reminder_offsets, Some(vec![60, 30]));
+    assert_eq!(custom_again.remind_at, Some(remind_t1));
+
+    // 6. Custom → Mute с конфликтующим remind_at = Value → 422.
+    let err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        custom_again.id,
+        custom_again.version,
+        ItemPatch {
+            reminder_mode: Field::Value(ItemReminderMode::Mute),
+            remind_at: Field::Value(remind_t2),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("mute + remind_at must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // 7. Custom → Mute с Missing offsets и remind_at → автоочистка обоих.
+    let muted = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        custom_again.id,
+        custom_again.version,
+        ItemPatch {
+            reminder_mode: Field::Value(ItemReminderMode::Mute),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("mute with auto-clear");
+    assert_eq!(muted.reminder_mode, ItemReminderMode::Mute);
+    assert_eq!(muted.reminder_offsets, None);
+    assert_eq!(muted.remind_at, None);
+
+    // 8. Уже Mute: PATCH с reminder_mode = Missing и remind_at = Value (или offsets = Value) → 422.
+    let err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        muted.id,
+        muted.version,
+        ItemPatch {
+            remind_at: Field::Value(remind_t2),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("already muted + remind_at must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    let err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        muted.id,
+        muted.version,
+        ItemPatch {
+            reminder_offsets: Field::Value(vec![15]),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("already muted + offsets must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    // 9. Shopping и Checklist отклоняют поля напоминаний в update → 422.
+    let shop_item = support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        support::new_item(household.shopping_list_id, "Молоко"),
+    )
+    .await;
+    let err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        shop_item.id,
+        shop_item.version,
+        ItemPatch {
+            reminder_mode: Field::Value(ItemReminderMode::Mute),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("shopping mute must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+
+    let checklist = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Checklist,
+        "Чек-лист",
+        now,
+    )
+    .await
+    .expect("checklist");
+    let check_item = support::create_item(
+        &db.pool,
+        &household,
+        checklist.id,
+        &actor,
+        support::new_item(checklist.id, "Паспорт"),
+    )
+    .await;
+    let err = items::update(
+        &mut conn,
+        household.household_id,
+        &actor,
+        check_item.id,
+        check_item.version,
+        ItemPatch {
+            remind_at: Field::Value(remind_t2),
+            ..ItemPatch::default()
+        },
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect_err("checklist remind_at must fail");
+    assert!(matches!(err, DomainError::Validation(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_for_digest_view_filters_and_has_no_limit_20() {
+    use tasklerq::domain::search::{FilterSpec, StatusQuery};
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc
+        .with_ymd_and_hms(2026, 11, 10, 10, 0, 0)
+        .single()
+        .expect("now");
+
+    // 25 открытых задач (больше LIMIT 20).
+    for idx in 1..=25 {
+        let mut input = support::new_item(household.tasks_list_id, &format!("Задача {idx:02}"));
+        input.due_at = Some(now + Duration::hours(idx));
+        support::create_item(&db.pool, &household, household.tasks_list_id, &actor, input).await;
+    }
+
+    // 1 выполненная задача (не должна попасть, даже при StatusQuery::All).
+    let done_task = support::create_item(
+        &db.pool,
+        &household,
+        household.tasks_list_id,
+        &actor,
+        support::new_item(household.tasks_list_id, "Выполненная"),
+    )
+    .await;
+    let mut conn = db.pool.acquire().await.expect("connection");
+    items::complete(
+        &mut conn,
+        household.household_id,
+        &actor,
+        done_task.id,
+        Some(done_task.version),
+        "Europe/Moscow",
+        now,
+    )
+    .await
+    .expect("complete");
+
+    // 1 покупка (не должна попасть).
+    support::create_item(
+        &db.pool,
+        &household,
+        household.shopping_list_id,
+        &actor,
+        support::new_item(household.shopping_list_id, "Хлеб"),
+    )
+    .await;
+
+    // 1 прошедшее событие (не должно попасть при due = None).
+    let mut past_ev = support::new_item(household.events_list_id, "Вчерашнее событие");
+    past_ev.due_at = Some(now - Duration::hours(3));
+    past_ev.end_at = Some(now - Duration::hours(2));
+    support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &actor,
+        past_ev,
+    )
+    .await;
+
+    // 1 будущее событие (должно попасть).
+    let mut future_ev = support::new_item(household.events_list_id, "Будущее событие");
+    future_ev.due_at = Some(now + Duration::hours(30));
+    future_ev.end_at = Some(now + Duration::hours(31));
+    let future_ev = support::create_item(
+        &db.pool,
+        &household,
+        household.events_list_id,
+        &actor,
+        future_ev,
+    )
+    .await;
+
+    let spec = FilterSpec {
+        status: StatusQuery::All,
+        ..FilterSpec::default()
+    };
+    let hits = items::list_for_digest_view(
+        &mut conn,
+        household.household_id,
+        "Europe/Moscow",
+        "Europe/Moscow",
+        now,
+        &spec,
+        Some(household.owner_id),
+    )
+    .await
+    .expect("list_for_digest_view");
+    assert_eq!(
+        hits.len(),
+        26,
+        "25 open tasks + 1 future event, no LIMIT 20"
+    );
+    assert!(hits.iter().all(|h| h.item.status == ItemStatus::Open));
+    assert!(
+        hits.iter()
+            .any(|h| h.item.id == future_ev.id && h.list_kind == ListKind::Events)
+    );
+    assert!(hits.iter().all(|h| h.item.title != "Вчерашнее событие"));
+    assert!(hits.iter().all(|h| h.item.title != "Хлеб"));
+
+    // Несовместимые FilterSpec отклоняются.
+    let checklist = lists::create(
+        &mut conn,
+        household.household_id,
+        ListKind::Checklist,
+        "Чек-лист",
+        now,
+    )
+    .await
+    .expect("checklist");
+
+    for bad_spec in [
+        FilterSpec {
+            status: StatusQuery::Done,
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            list_kind: Some(ListKind::Shopping),
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            list_kind: Some(ListKind::Checklist),
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            list_id: Some(household.shopping_list_id),
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            list_id: Some(checklist.id),
+            ..FilterSpec::default()
+        },
+    ] {
+        let err = items::list_for_digest_view(
+            &mut conn,
+            household.household_id,
+            "Europe/Moscow",
+            "Europe/Moscow",
+            now,
+            &bad_spec,
+            Some(household.owner_id),
+        )
+        .await
+        .expect_err("incompatible view must be rejected");
+        assert!(matches!(err, DomainError::Validation(_)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_member_notifications_preserves_other_settings_and_syncs_lead() {
+    use tasklerq::domain::settings::{NotificationSettings, NotificationSettingsUpdate};
+    use tasklerq::domain::shopping::{ShoppingSortMode, ShoppingUserSettings};
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc
+        .with_ymd_and_hms(2026, 11, 10, 10, 0, 0)
+        .single()
+        .expect("now");
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    users::set_shopping_mode(
+        &mut conn,
+        household.household_id,
+        household.member_id,
+        household.shopping_list_id,
+        ShoppingSortMode::Category,
+        now,
+    )
+    .await
+    .expect("set shopping mode");
+
+    let update = NotificationSettingsUpdate {
+        task_reminder_offsets: Some(vec![2880, 10_080]),
+        urgent_bypass_quiet_hours: Some(true),
+        digest_skip_empty: Some(true),
+        ..NotificationSettingsUpdate::default()
+    };
+    let (before, after) = users::update_member_notifications(
+        &mut conn,
+        household.household_id,
+        household.member_id,
+        update,
+        now + Duration::minutes(5),
+    )
+    .await
+    .expect("update_member_notifications");
+
+    let before_ns = NotificationSettings::from_settings(&before.settings);
+    let after_ns = NotificationSettings::from_settings(&after.settings);
+    assert!(!before_ns.urgent_bypass_quiet_hours);
+    assert!(after_ns.urgent_bypass_quiet_hours);
+    assert!(after_ns.digest_skip_empty);
+    assert_eq!(after_ns.task_reminder_offsets, vec![10_080, 2880]);
+    assert_eq!(
+        after_ns.lead_minutes, 1440,
+        "legacy lead_minutes clamped into 5..=1440"
+    );
+
+    // Другие ключи users.settings (shopping) сохранены.
+    let shopping = ShoppingUserSettings::from_user_settings(&after.settings);
+    assert_eq!(
+        shopping.mode_for(household.shopping_list_id),
+        ShoppingSortMode::Category
+    );
+
+    // Чужой household → NotFound.
+    let other_household = support::create_household(&db.pool).await;
+    let err = users::update_member_notifications(
+        &mut conn,
+        other_household.household_id,
+        household.member_id,
+        NotificationSettingsUpdate::default(),
+        now,
+    )
+    .await
+    .expect_err("foreign member must be NotFound");
+    assert!(matches!(err, DomainError::NotFound));
+
+    // Мягко удалённый участник → NotFound.
+    sqlx::query("UPDATE users SET deleted_at = $2 WHERE id = $1")
+        .bind(household.member_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .expect("soft delete member");
+    let err = users::update_member_notifications(
+        &mut conn,
+        household.household_id,
+        household.member_id,
+        NotificationSettingsUpdate::default(),
+        now,
+    )
+    .await
+    .expect_err("deleted member must be NotFound");
+    assert!(matches!(err, DomainError::NotFound));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notifications_digest_view_id_roundtrip() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let now = Utc
+        .with_ymd_and_hms(2026, 11, 10, 8, 30, 0)
+        .single()
+        .expect("now");
+    let view_id = Uuid::now_v7();
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    let delivery = notifications::NewDelivery {
+        household_id: household.household_id,
+        user_id: household.owner_id,
+        item_id: None,
+        kind: notifications::NotificationKind::Digest,
+        occurrence_key: "digest:2026-11-10",
+        origin_key: None,
+        replaces_message_id: None,
+        scheduled_at: now,
+    };
+    let inserted = notifications::insert_digest(&mut conn, &delivery, Some(view_id), now)
+        .await
+        .expect("insert_digest");
+    assert_eq!(inserted, 1);
+
+    let delivery_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM notification_deliveries
+         WHERE user_id = $1 AND kind = 'digest' AND occurrence_key = 'digest:2026-11-10'",
+    )
+    .bind(household.owner_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("delivery id");
+
+    assert_eq!(
+        notifications::get_digest_view_id(&mut conn, delivery_id)
+            .await
+            .expect("get_digest_view_id"),
+        Some(view_id)
+    );
+
+    notifications::set_digest_snapshot(
+        &mut conn,
+        delivery_id,
+        &serde_json::json!([]),
+        "hash-1",
+        None,
+        now + Duration::seconds(5),
+    )
+    .await
+    .expect("set_digest_snapshot");
+
+    assert_eq!(
+        notifications::get_digest_view_id(&mut conn, delivery_id)
+            .await
+            .expect("get_digest_view_id after clear"),
+        None
+    );
+}

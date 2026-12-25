@@ -2663,3 +2663,116 @@ async fn export_includes_shopping_categories_stores_memory_and_isolates_househol
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_handles_digest_deliveries_and_includes_item_reminders_and_member_settings() {
+    use chrono::Duration;
+    use tasklerq::config::TenancyMode;
+    use tasklerq::domain::models::ItemReminderMode;
+    use tasklerq::domain::settings::NotificationSettingsUpdate;
+    use tasklerq::storage::repositories::{notifications, users};
+
+    let db = cli_database().await;
+    let household = support::create_household(&db.pool).await;
+    let actor = household.owner();
+    let now = Utc::now();
+    let remind_at = now + Duration::hours(2);
+
+    // Задача с индивидуальными напоминаниями.
+    let mut input = support::new_item(household.tasks_list_id, "Задача с напоминаниями");
+    input.due_at = Some(now + Duration::hours(4));
+    input.reminder_mode = Some(ItemReminderMode::Custom);
+    input.reminder_offsets = Some(vec![60, 15]);
+    input.remind_at = Some(remind_at);
+    let task =
+        support::create_item(&db.pool, &household, household.tasks_list_id, &actor, input).await;
+
+    let mut conn = db.pool.acquire().await.expect("connection");
+    // Обновлённые настройки уведомлений участника.
+    users::update_member_notifications(
+        &mut conn,
+        household.household_id,
+        household.owner_id,
+        NotificationSettingsUpdate {
+            task_reminder_offsets: Some(vec![1440, 60]),
+            urgent_bypass_quiet_hours: Some(true),
+            digest_skip_empty: Some(true),
+            ..NotificationSettingsUpdate::default()
+        },
+        now,
+    )
+    .await
+    .expect("update member notifications");
+
+    // Запись сводки (item_id IS NULL) и напоминание по задаче в notification_deliveries.
+    notifications::insert(
+        &mut conn,
+        &notifications::NewDelivery {
+            household_id: household.household_id,
+            user_id: household.owner_id,
+            item_id: None,
+            kind: notifications::NotificationKind::Digest,
+            occurrence_key: "digest:2026-11-10",
+            origin_key: None,
+            replaces_message_id: None,
+            scheduled_at: now,
+        },
+        now,
+    )
+    .await
+    .expect("insert digest delivery");
+    notifications::insert(
+        &mut conn,
+        &notifications::NewDelivery {
+            household_id: household.household_id,
+            user_id: household.owner_id,
+            item_id: Some(task.id),
+            kind: notifications::NotificationKind::Reminder,
+            occurrence_key: "2026-11-10T12:00:00Z#m60",
+            origin_key: None,
+            replaces_message_id: None,
+            scheduled_at: now,
+        },
+        now,
+    )
+    .await
+    .expect("insert reminder delivery");
+    drop(conn);
+
+    let exported = tasklerq::admin::export(
+        &db.pool,
+        TenancyMode::Multi,
+        Some(household.household_id),
+        now,
+    )
+    .await
+    .expect("export must succeed with digest rows (item_id IS NULL)");
+
+    let json = serde_json::to_value(&exported).expect("serialize export");
+    let exported_items = json["items"].as_array().expect("items array");
+    let exported_task = exported_items
+        .iter()
+        .find(|i| i["id"] == task.id.to_string())
+        .expect("task exported");
+    assert_eq!(exported_task["reminder_mode"], "custom");
+    assert_eq!(
+        exported_task["reminder_offsets"],
+        serde_json::json!([60, 15])
+    );
+    assert!(exported_task["remind_at"].is_string());
+    let reminders = exported_task["reminders"]
+        .as_array()
+        .expect("reminders array");
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(reminders[0]["occurrence_key"], "2026-11-10T12:00:00Z#m60");
+
+    let exported_members = json["members"].as_array().expect("members array");
+    let exported_owner = exported_members
+        .iter()
+        .find(|m| m["id"] == household.owner_id.to_string())
+        .expect("owner exported");
+    let ns = &exported_owner["settings"]["notifications"];
+    assert_eq!(ns["urgent_bypass_quiet_hours"], true);
+    assert_eq!(ns["digest_skip_empty"], true);
+    assert_eq!(ns["task_reminder_offsets"], serde_json::json!([1440, 60]));
+}

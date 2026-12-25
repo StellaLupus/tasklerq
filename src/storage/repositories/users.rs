@@ -10,8 +10,8 @@ use crate::domain::error::DomainError;
 use crate::domain::identity::{AuditEventType, NewMember};
 use crate::domain::models::{Actor, User, UserRole};
 use crate::domain::settings::{
-    NOTIFICATIONS_KEY, NotificationSettings, ProfileUpdate, normalize_display_name,
-    validate_timezone,
+    NOTIFICATIONS_KEY, NotificationSettings, NotificationSettingsUpdate, ProfileUpdate,
+    normalize_display_name, validate_timezone,
 };
 use crate::domain::shopping::{SHOPPING_SETTINGS_KEY, ShoppingSortMode, ShoppingUserSettings};
 
@@ -253,6 +253,55 @@ pub async fn update_profile(
     .await?;
 
     Ok(updated)
+}
+
+/// Изменить настройки уведомлений участника без требования `actor_user_id`
+/// (например, из HTTP API / Home Assistant).
+///
+/// Блокирует строку участника `FOR UPDATE`, сохраняет остальные ключи
+/// `users.settings` (включая `"shopping"`), синхронизирует legacy
+/// `lead_minutes` в `5..=1440` и возвращает пару `(before, after)` для
+/// последующего согласования отложенных уведомлений.
+pub async fn update_member_notifications(
+    conn: &mut PgConnection,
+    household_id: Uuid,
+    member_id: Uuid,
+    update: NotificationSettingsUpdate,
+    now: DateTime<Utc>,
+) -> Result<(User, User), DomainError> {
+    let current = sqlx::query_as::<_, User>(&format!(
+        "SELECT {COLUMNS} FROM users
+         WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL
+         FOR UPDATE"
+    ))
+    .bind(member_id)
+    .bind(household_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(DomainError::NotFound)?;
+
+    let next = update.apply(NotificationSettings::from_settings(&current.settings))?;
+    let mut settings = current.settings.clone();
+    if !settings.is_object() {
+        settings = json!({});
+    }
+    settings[NOTIFICATIONS_KEY] =
+        serde_json::to_value(next).map_err(|error| DomainError::Validation(error.to_string()))?;
+
+    let updated = sqlx::query_as::<_, User>(&format!(
+        "UPDATE users
+         SET settings = $3, updated_at = $4
+         WHERE id = $1 AND household_id = $2
+         RETURNING {COLUMNS}"
+    ))
+    .bind(member_id)
+    .bind(household_id)
+    .bind(&settings)
+    .bind(now)
+    .fetch_one(conn)
+    .await?;
+
+    Ok((current, updated))
 }
 
 /// Задать личный режим сортировки списка покупок в `users.settings["shopping"]`.

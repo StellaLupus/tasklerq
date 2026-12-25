@@ -101,6 +101,122 @@ pub async fn insert(
     Ok(insert_with_flags(conn, delivery, false, now).await?.0)
 }
 
+/// Вставить доставку сводки с опциональной привязкой к сохранённому виду
+/// (`notification_deliveries.digest_view_id`).
+pub async fn insert_digest(
+    conn: &mut PgConnection,
+    delivery: &NewDelivery<'_>,
+    digest_view_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let affected: Option<i64> = sqlx::query_scalar(
+        "WITH upsert AS (
+             INSERT INTO notification_deliveries (
+                 id, household_id, user_id, item_id, occurrence_key, origin_key, kind,
+                 status, scheduled_at, deferred, batched, replaces_message_id,
+                 digest_view_id, created_at, updated_at
+             )
+             SELECT $1, $2, $3, $4, $5, $6, $7, 'pending', $8, false, false, $9,
+                    $10, $11, $11
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM notification_deliveries d
+                 WHERE d.user_id = $3 AND d.item_id IS NOT DISTINCT FROM $4
+                   AND d.occurrence_key = $5 AND d.kind = $7
+                   AND d.origin_key IS NOT DISTINCT FROM $6
+                   AND d.status IN ('pending', 'sent')
+             )
+             ON CONFLICT ON CONSTRAINT notification_deliveries_key_unique
+             DO UPDATE SET
+                 status = 'pending',
+                 origin_key = EXCLUDED.origin_key,
+                 scheduled_at = EXCLUDED.scheduled_at,
+                 deferred = false,
+                 batched = false,
+                 replaces_message_id = EXCLUDED.replaces_message_id,
+                 digest_view_id = EXCLUDED.digest_view_id,
+                 outbox_seq = NULL,
+                 updated_at = EXCLUDED.updated_at
+             WHERE notification_deliveries.status = 'cancelled'
+                OR (notification_deliveries.status = 'pending'
+                    AND notification_deliveries.origin_key IS DISTINCT FROM EXCLUDED.origin_key)
+             RETURNING 1
+         )
+         SELECT count(*) FROM upsert",
+    )
+    .bind(Uuid::now_v7())
+    .bind(delivery.household_id)
+    .bind(delivery.user_id)
+    .bind(delivery.item_id)
+    .bind(delivery.occurrence_key)
+    .bind(delivery.origin_key)
+    .bind(delivery.kind)
+    .bind(delivery.scheduled_at)
+    .bind(delivery.replaces_message_id)
+    .bind(digest_view_id)
+    .bind(now)
+    .fetch_optional(conn)
+    .await?;
+    Ok(affected.unwrap_or(0) as u64)
+}
+
+/// Записать снимок строк сводки, её хеш и привязку к сохранённому виду
+/// (`digest_view_id`) для доставки.
+pub async fn set_digest_snapshot(
+    conn: &mut PgConnection,
+    delivery_id: Uuid,
+    digest_items: &serde_json::Value,
+    digest_hash: &str,
+    digest_view_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE notification_deliveries
+         SET digest_items = $2, digest_hash = $3, digest_view_id = $4, updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(delivery_id)
+    .bind(digest_items)
+    .bind(digest_hash)
+    .bind(digest_view_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Обновить `digest_view_id` доставки сводки.
+pub async fn set_digest_view_id(
+    conn: &mut PgConnection,
+    delivery_id: Uuid,
+    digest_view_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE notification_deliveries
+         SET digest_view_id = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(delivery_id)
+    .bind(digest_view_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Прочитать `digest_view_id` доставки сводки.
+pub async fn get_digest_view_id(
+    conn: &mut PgConnection,
+    delivery_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let row: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT digest_view_id FROM notification_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(row.flatten())
+}
+
 /// Вставить snooze-доставку; возвращает затёртый id сообщения «😴 Напомню …».
 ///
 /// Повторный snooze на то же время из другого сообщения при ожидающем snooze с

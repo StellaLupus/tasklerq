@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::models::{
-    Item, ItemPriority, ItemSource, ItemStatus, MonthRule, Recurrence, RecurrenceFreq, Subtask,
+    Item, ItemPriority, ItemReminderMode, ItemSource, ItemStatus, MonthRule, Recurrence,
+    RecurrenceFreq, Subtask,
 };
 use crate::domain::recurrence::Due;
 use crate::storage::repositories::{subtasks, tags};
@@ -18,7 +19,8 @@ pub(super) const ITEM_COLUMNS: &str = "i.id, i.household_id, i.list_id, i.title,
     i.version, i.recurrence_freq, i.recurrence_interval, i.recurrence_byweekday, \
     i.recurrence_until, i.recurrence_timezone, i.recurrence_anchor_date, \
     i.recurrence_month_rule, i.recurrence_occurrence_date, \
-    i.recurrence_occurrence_time, i.created_at, i.updated_at, i.deleted_at";
+    i.recurrence_occurrence_time, i.reminder_mode, i.reminder_offsets, i.remind_at, \
+    i.created_at, i.updated_at, i.deleted_at";
 
 #[derive(Debug, Clone, FromRow)]
 pub(super) struct ItemRow {
@@ -53,6 +55,9 @@ pub(super) struct ItemRow {
     pub(super) recurrence_month_rule: Option<MonthRule>,
     pub(super) recurrence_occurrence_date: Option<NaiveDate>,
     pub(super) recurrence_occurrence_time: Option<NaiveTime>,
+    pub(super) reminder_mode: Option<String>,
+    pub(super) reminder_offsets: Option<Vec<i32>>,
+    pub(super) remind_at: Option<DateTime<Utc>>,
     pub(super) created_at: DateTime<Utc>,
     pub(super) updated_at: DateTime<Utc>,
     pub(super) deleted_at: Option<DateTime<Utc>>,
@@ -174,12 +179,44 @@ pub(super) async fn hydrate_many(
         .collect())
 }
 
+pub(super) fn reminder_mode_from_db(raw: Option<&str>) -> ItemReminderMode {
+    match raw {
+        Some("mute") => ItemReminderMode::Mute,
+        Some("custom") => ItemReminderMode::Custom,
+        _ => ItemReminderMode::Default,
+    }
+}
+
+pub(super) fn reminder_mode_to_db(mode: ItemReminderMode) -> Option<&'static str> {
+    match mode {
+        ItemReminderMode::Default => None,
+        ItemReminderMode::Mute => Some("mute"),
+        ItemReminderMode::Custom => Some("custom"),
+    }
+}
+
+pub(super) fn reminder_offsets_from_db(raw: Option<Vec<i32>>) -> Option<Vec<u16>> {
+    raw.and_then(|values| {
+        let converted: Vec<u16> = values
+            .into_iter()
+            .filter_map(|v| u16::try_from(v).ok())
+            .collect();
+        (!converted.is_empty()).then_some(converted)
+    })
+}
+
+pub(super) fn reminder_offsets_to_db(offsets: Option<&[u16]>) -> Option<Vec<i32>> {
+    offsets.map(|values| values.iter().copied().map(i32::from).collect())
+}
+
 fn row_to_item(
     row: ItemRow,
     tags: Vec<crate::domain::models::Tag>,
     subtasks: Vec<Subtask>,
 ) -> Item {
     let recurrence = row.recurrence();
+    let reminder_mode = reminder_mode_from_db(row.reminder_mode.as_deref());
+    let reminder_offsets = reminder_offsets_from_db(row.reminder_offsets);
     Item {
         id: row.id,
         household_id: row.household_id,
@@ -204,13 +241,50 @@ fn row_to_item(
         position: row.position,
         version: row.version,
         recurrence,
-        reminder_mode: crate::domain::models::ItemReminderMode::Default,
-        reminder_offsets: None,
-        remind_at: None,
+        reminder_mode,
+        reminder_offsets,
+        remind_at: row.remind_at,
         created_at: row.created_at,
         updated_at: row.updated_at,
         deleted_at: row.deleted_at,
         tags,
         subtasks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminder_mode_from_db_handles_known_null_and_unknown() {
+        assert_eq!(reminder_mode_from_db(None), ItemReminderMode::Default);
+        assert_eq!(
+            reminder_mode_from_db(Some("default")),
+            ItemReminderMode::Default
+        );
+        assert_eq!(reminder_mode_from_db(Some("mute")), ItemReminderMode::Mute);
+        assert_eq!(
+            reminder_mode_from_db(Some("custom")),
+            ItemReminderMode::Custom
+        );
+        assert_eq!(
+            reminder_mode_from_db(Some("future_mode")),
+            ItemReminderMode::Default
+        );
+    }
+
+    #[test]
+    fn reminder_offsets_from_db_skips_out_of_range_without_panicking() {
+        assert_eq!(reminder_offsets_from_db(None), None);
+        assert_eq!(reminder_offsets_from_db(Some(vec![])), None);
+        assert_eq!(
+            reminder_offsets_from_db(Some(vec![1440, 15])),
+            Some(vec![1440, 15])
+        );
+        assert_eq!(
+            reminder_offsets_from_db(Some(vec![-5, 60, 100_000])),
+            Some(vec![60])
+        );
     }
 }
