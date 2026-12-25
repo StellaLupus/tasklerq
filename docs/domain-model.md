@@ -91,9 +91,25 @@ erDiagram
 | `username` | `text` | NULL, до 64. |
 | `role` | `user_role` | `owner`/`member`. |
 | `timezone` | `text` | NULL → используется timezone household. |
-| `settings` | `jsonb` | `{"notifications": {...}, "shopping": {"list_modes": {...}}}`: настройки уведомлений (напоминания, сводка, назначения, lead time 5..1440 мин, время сводки и напоминания о задачах на весь день, тихие часы) и личные режимы сортировки списков покупок (`default`/`category`/`store`). Отсутствующие поля принимают значения по умолчанию (для покупок — `category`). |
+| `settings` | `jsonb` | `{"notifications": {...}, "shopping": {"list_modes": {...}}}`: настройки уведомлений (`NotificationSettings`, см. ниже) и личные режимы сортировки списков покупок (`default`/`category`/`store`). Отсутствующие поля принимают значения по умолчанию (для покупок — `category`). |
 | `created_at`, `updated_at` | `timestamptz` | NOT NULL. |
 | `deleted_at` | `timestamptz` | NULL. |
+
+**`NotificationSettings` (`users.settings["notifications"]`):** все поля имеют
+`#[serde(default)]` (повреждённый JSON или невалидные значения при чтении
+сбрасываются в `Default`):
+
+- `reminders_enabled` (`true`) — мастер-выключатель всех напоминаний;
+- `digest_enabled` (`true`), `digest_time` (`"08:30"`), `digest_scope` (`all | mine`, по умолчанию `all`), `digest_skip_empty` (`false`), `digest_view_id` (`uuid | null`, по умолчанию `null`);
+- `evening_digest_enabled` (`false`), `evening_digest_time` (`"20:00"`);
+- `assignment_enabled` (`true`);
+- `lead_minutes` (`15`, `5..=1440`) — legacy-поле; при каждой записи синхронизируется с `min(effective_task_offsets()).clamp(5, 1440)` для rollback-совместимости на `0032`/`v0.3.2` (расхождение на чтении в `validate()` допустимо);
+- `task_reminder_offsets` (`[]` в legacy JSONB → эффективно `[lead_minutes]`; до `3` уникальных значений `5..=10080` мин по убыванию), `event_reminder_offsets` (`[]` — наследовать от задач; иначе до `3` уникальных значений `5..=10080` мин по убыванию);
+- `all_day_time` (`"09:00"`), `all_day_eve_enabled` (`false`), `all_day_eve_time` (`"20:00"`);
+- `reminder_min_priority` (`ReminderMinPriority`: `all | normal | high | urgent`, по умолчанию `all`; к событиям не применяется);
+- `urgent_bypass_quiet_hours` (`false`);
+- `overdue_repeat_enabled` (`false`), `overdue_repeat_hours` (`4 | 12 | 24`, по умолчанию `24`), `overdue_repeat_max` (`1..=3`, по умолчанию `3`), `overdue_min_priority` (`ReminderMinPriority`, по умолчанию `all`);
+- `quiet_hours_enabled` (`true`), `quiet_start` (`"22:00"`), `quiet_end` (`"08:00"`, должно отличаться от `quiet_start`).
 
 Один пользователь — один household. При удалении участника строка остаётся с
 `deleted_at`, чтобы сохранить авторство задач; его назначения снимаются
@@ -150,6 +166,9 @@ default-список событий; миграция `0017` добавляет 
 | `quantity` | `numeric(7,3)` | NULL или >0..9999.999. |
 | `unit` | `text` | NULL или 0..16. |
 | `category_id` | `uuid` | NULL; только для `lists.kind = 'shopping'`. Составной FK `(category_id, household_id) → shopping_categories(id, household_id) ON DELETE SET NULL (category_id)` (PG 15+, миграция `0032`). |
+| `reminder_mode` | `text` | NULL (в домене `ItemReminderMode::Default`); `CHECK (reminder_mode IS NULL OR reminder_mode IN ('default', 'mute', 'custom'))` (миграция `0033`). |
+| `reminder_offsets` | `integer[]` | NULL; не NULL только при `reminder_mode = 'custom'`, `1..=3` уникальных значения `5..=10080` мин по убыванию (миграция `0033`). |
+| `remind_at` | `timestamptz` | NULL; разовое напоминание в точное время UTC для `tasks` (вкл. без срока) и `events`, запрещено при `reminder_mode = 'mute'` (миграция `0033`). |
 | `position` | `integer` | Порядок в списке. |
 | `version` | `integer` | ≥1, увеличивается при изменении. |
 | `recurrence_freq` | `recurrence_freq` | NULL для не-повторяющихся. |
@@ -206,6 +225,17 @@ CHECK (recurrence_freq = 'monthly' OR recurrence_month_rule IS NULL)
 CHECK (recurrence_until IS NULL
        OR (recurrence_until >= recurrence_anchor_date
            AND recurrence_until <= (recurrence_anchor_date + INTERVAL '5 years')::date))
+-- 0033_flexible_reminders.sql:
+CHECK (reminder_mode IS NULL OR reminder_mode IN ('default', 'mute', 'custom'))
+-- items_reminder_offsets_chk:
+CHECK (
+  (reminder_mode IS DISTINCT FROM 'custom' AND reminder_offsets IS NULL)
+  OR (reminder_mode IS NOT DISTINCT FROM 'custom'
+      AND reminder_offsets IS NOT NULL
+      AND cardinality(reminder_offsets) BETWEEN 1 AND 3)
+)
+-- items_reminder_mute_remind_at_chk:
+CHECK (reminder_mode IS DISTINCT FROM 'mute' OR remind_at IS NULL)
 ```
 
 `items_end_exclusive` избыточно: оба конца одновременно требовали бы `due_at`
@@ -423,10 +453,27 @@ notice`, действие `notice_close`): выполняется и после 
 для сводки), `occurrence_key`, `origin_key`, `kind`, `status`, `scheduled_at`,
 `deferred`, `outbox_seq`, `batch_id`, `batch_version`, `batch_state`,
 `batch_snoozed_until`, `batched`, `dismissed_at`, `closed_at`, `closed_reason`,
-`closed_by_event`, `replaces_message_id`, `created_at`, `updated_at`; UNIQUE
+`closed_by_event`, `replaces_message_id`, `digest_view_id` (NULL, `uuid`, без
+FK на `saved_views` — миграция `0033`), `created_at`, `updated_at`; UNIQUE
 `(user_id, item_id, occurrence_key, kind)`.
 `kind` — `reminder`, `digest`, `assignment` или `snooze`; `status` —
-`pending`, `sent` или `cancelled`. `deferred` отмечает запись, хотя бы раз
+`pending`, `sent` или `cancelled`.
+
+**Форматы `occurrence_key` (`src/jobs/keys.rs`):**
+
+- `<rfc3339>#m<offset>` — timed-напоминание со смещением `5..=10080` мин (legacy `0032`: `<rfc3339>`);
+- `date:YYYY-MM-DD#d0` — вседневное напоминание в день срока (legacy `0032`: `date:YYYY-MM-DD`);
+- `date:YYYY-MM-DD#d1` — вседневное напоминание накануне;
+- `at:<rfc3339>` — разовое напоминание по `items.remind_at`;
+- `<base>#overdue:<1..=3>` — повтор по просроченной задаче (`<base>` — `<rfc3339>` или `date:YYYY-MM-DD`);
+- `digest:YYYY-MM-DD` — утренняя сводка; `digest:YYYY-MM-DD#evening` — вечерняя сводка на завтра; `digest:YYYY-MM-DD#manual:<unix_ms>` — ручная сводка.
+
+Все 5 точек обработки `occurrence_key` сохраняют совместимость с legacy-ключами
+`0032` (`<rfc3339>`, `date:YYYY-MM-DD`); при апгрейде `0032 → 0033` активные и
+отправленные legacy-строки (`status IN ('pending', 'sent')`) дедуплицируются
+без дублей.
+
+`deferred` отмечает запись, хотя бы раз
 отложенную тихими часами: перенесённая через полночь сводка или вседневное
 напоминание не отменяются только из-за смены локальной даты. `snooze` —
 отдельная доставка отложенного напоминания, её ключ включает время snooze.
@@ -470,9 +517,12 @@ notice`, действие `notice_close`): выполняется и после 
 не меньше 48 часов от этого момента), связанная `sent`-доставка не удаляется.
 После удаления строки `outbox` внешний ключ обнуляет `outbox_seq`, и
 устаревшая `sent`-доставка удаляется в том же проходе retention (а более свежая
-остаётся для аудита дедупликации). Завершённые доставки (`sent`,
-`cancelled`) хранятся 30 дней (`RETENTION_OUTBOX_DAYS`), но не меньше 48 часов
-при любом значении; `pending` не удаляются.
+остаётся для аудита дедупликации). Завершённые доставки (`sent`, `cancelled`) хранятся 30 дней
+(`RETENTION_OUTBOX_DAYS`), но не меньше 48 часов при любом значении, а для
+`kind = 'reminder'` — не меньше 9 дней (`reminder_cutoff = outbox_cutoff.min(now - 9 дней)`);
+строки `at:%` и `%#overdue:%` дополнительно защищены от удаления, пока задача
+открыта и не удалена (для событий — `at:%`, пока событие не удалено и ещё не
+прошло); `pending` не удаляются.
 
 `notification_batches`: `id`, `household_id`, `user_id`, `chat_id`, `page`
 (текущая страница сводного), `result_completed`, `result_changed`,
@@ -1050,7 +1100,7 @@ slot_time: time | null — время суток серии при заданн�
 | `llm_runs` | 90 дней | retention job. |
 | `item_events` | 365 дней | retention job. |
 | `outbox` sent, skipped, dead | 30 дней от `sent_at`/`dead_at` (для `skipped` — от `created_at`), не меньше 48 часов | retention job. |
-| `notification_deliveries` (sent, cancelled) | 30 дней (не меньше 48 часов; `sent` не удаляются, пока жива их строка `outbox`) | retention job. |
+| `notification_deliveries` (sent, cancelled) | 30 дней (не меньше 48 часов; для `kind = 'reminder'` — не меньше 9 дней; `sent` не удаляются, пока жива их строка `outbox`; `at:%`/`%#overdue:%` защищены для открытых задач и `at:%` для не прошедших событий) | retention job. |
 | `notification_batches` без доставок | 30 дней | retention job. |
 | `invites` (used, revoked, expired) | 365 дней | retention job. |
 | `audit_events` | 365 дней | retention job. |
@@ -1156,6 +1206,11 @@ CREATE INDEX shopping_category_memory_updated_idx
 CREATE INDEX items_shopping_category_idx
   ON items (household_id, list_id, category_id)
   WHERE deleted_at IS NULL;
+
+-- flexible reminders (0033)
+CREATE INDEX idx_items_remind_at_open
+  ON items (remind_at)
+  WHERE status = 'open' AND deleted_at IS NULL AND remind_at IS NOT NULL;
 ```
 
 ## 13. Миграции
@@ -1163,13 +1218,16 @@ CREATE INDEX items_shopping_category_idx
 - Инструмент: `sqlx migrate`.
 - Имена: `0001_init.sql`, `0002_indexes.sql`, `0003_identity.sql`, …,
   `0030_saved_views.sql`, `0031_bulk_operations.sql`,
-  `0032_shopping_categories.sql`.
+  `0032_shopping_categories.sql`, `0033_flexible_reminders.sql`.
 - Применяются при старте под `pg_advisory_lock` или командой `tasklerq migrate`.
 - Схема expand/contract: добавление → двойная запись/чтение → удаление в
-  следующем релизе. Например, `0030_saved_views.sql`, `0031_bulk_operations.sql`
-  и `0032_shopping_categories.sql` (PG 15+, `ON DELETE SET NULL (category_id)`
-  и `gen_random_uuid()`) строго аддитивны и позволяют откатить образ на
-  предыдущую схему (`MIGRATOR.set_ignore_missing(true)`).
+  следующем релизе. Например, `0030_saved_views.sql`, `0031_bulk_operations.sql`,
+  `0032_shopping_categories.sql` (PG 15+, `ON DELETE SET NULL (category_id)`
+  и `gen_random_uuid()`) и `0033_flexible_reminders.sql` (nullable-колонки
+  `items.{reminder_mode, reminder_offsets, remind_at}`, `CHECK`-ограничения,
+  `idx_items_remind_at_open` и `notification_deliveries.digest_view_id` без FK)
+  строго аддитивны и позволяют откатить образ на предыдущую схему
+  (`MIGRATOR.set_ignore_missing(true)`).
 - Откат приложения — на предыдущий образ; схема остаётся совместимой.
 - Разрушительные изменения не выполняются в одном релизе с кодом, который
   перестаёт использовать старые поля.

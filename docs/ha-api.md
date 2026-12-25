@@ -19,6 +19,8 @@
 | Метод | Путь | Scope | Назначение |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/household` | `ha:read` | Household, участники, timezone. |
+| `GET` | `/api/v1/members/{id}/notifications` | `ha:read` | Нормализованные настройки уведомлений участника. |
+| `PATCH` | `/api/v1/members/{id}/notifications` | `ha:write` | Частично обновить настройки уведомлений участника. |
 | `GET` | `/api/v1/lists` | `ha:read` | Все неудалённые списки. |
 | `POST` | `/api/v1/lists` | `ha:write` | Создать список. |
 | `PATCH` | `/api/v1/lists/{id}` | `ha:write` | Переименовать/архивировать. |
@@ -81,8 +83,8 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 | Scope | Что разрешает |
 | --- | --- |
-| `ha:read` | `GET /household`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`, `GET /search`, `GET /views`, `GET /views/{id}`, `GET /views/{id}/items`, `GET /shopping/categories`, `GET /shopping/stores`. |
-| `ha:write` | `POST/PATCH/DELETE` списков, позиций и сохранённых видов (`/views*`), `POST/PATCH/DELETE/PUT` категорий и магазинов покупок (`/shopping/*`), `POST /items/bulk*`, `complete`, `reopen`, `undo` позиции. |
+| `ha:read` | `GET /household`, `GET /members/{id}/notifications`, `GET /lists`, `GET /lists/{id}/items`, `GET /items/{id}`, `GET /snapshot`, `GET /calendar`, `GET /search`, `GET /views`, `GET /views/{id}`, `GET /views/{id}/items`, `GET /shopping/categories`, `GET /shopping/stores`. |
+| `ha:write` | `PATCH /members/{id}/notifications`, `POST/PATCH/DELETE` списков, позиций и сохранённых видов (`/views*`), `POST/PATCH/DELETE/PUT` категорий и магазинов покупок (`/shopping/*`), `POST /items/bulk*`, `complete`, `reopen`, `undo` позиции. |
 | `capture:write` | Все `/capture` и `/captures/*`. Не даёт доступа к спискам, позициям и видам. |
 
 Компоненту нужен токен со всеми тремя scope, если он использует capture;
@@ -93,7 +95,7 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | Заголовок | Где обязателен | Правила |
 | --- | --- | --- |
 | `Authorization` | Всегда | `Bearer <token>`. |
-| `Content-Type` | Тела с JSON (`POST /lists`, `PATCH /lists/{id}`, `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /items/bulk`, `POST /views`, `PATCH /views/{id}`, `POST/PATCH/PUT /shopping/*`, `POST /capture`), а также непустые тела `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`, `POST /items/bulk/{id}/undo`, `POST /captures/undo-last`) | Для обязательного JSON — `application/json` (параметры вроде `charset` допускаются axum). Для эндпоинтов с `OptionalApiJson`: пустое или состоящее только из ASCII-пробелов тело принимается при любом `Content-Type` или без него как отсутствие тела; непустое тело требует `application/json` или `application/<tchar>+json` (регистронезависимо, параметры вроде `charset` допустимы), иначе `415`. |
+| `Content-Type` | Тела с JSON (`PATCH /members/{id}/notifications`, `POST /lists`, `PATCH /lists/{id}`, `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /items/bulk`, `POST /views`, `PATCH /views/{id}`, `POST/PATCH/PUT /shopping/*`, `POST /capture`), а также непустые тела `OptionalApiJson` (`DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`, `POST /items/bulk/{id}/undo`, `POST /captures/undo-last`) | Для обязательного JSON — `application/json` (параметры вроде `charset` допускаются axum). Для эндпоинтов с `OptionalApiJson`: пустое или состоящее только из ASCII-пробелов тело принимается при любом `Content-Type` или без него как отсутствие тела; непустое тело требует `application/json` или `application/<tchar>+json` (регистронезависимо, параметры вроде `charset` допустимы), иначе `415`. |
 | `Idempotency-Key` | Нет; только `POST /capture` | 1..128 видимых ASCII-символов (`0x21..0x7E`, без пробелов). Пустой = без ключа. Несколько заголовков → `422`. |
 | `X-Request-Id` | Нет | 1..128 символов `[A-Za-z0-9._:-]`. Валидное значение возвращается в ответе; невалидное заменяется сгенерированным UUIDv7. |
 
@@ -169,32 +171,33 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
   пути → `400` с текстовым телом (axum `Path` rejection), без `error.code`;
 - битый JSON или неверные типы в теле `POST /lists` и `PATCH /lists/{id}` →
   `400`/`415`/`422` с текстовым телом axum (`Json` rejection), без конверта;
-- на `POST /capture`, `POST /views`, `PATCH /views/{id}`, `POST /items/bulk`,
-  `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST/PATCH/PUT /shopping/*`
-  (`ApiJson`) и на эндпоинтах с `OptionalApiJson` (`POST /captures/undo-last`,
+- на `POST /capture`, `PATCH /members/{id}/notifications`, `POST /views`,
+  `PATCH /views/{id}`, `POST /items/bulk`, `POST /lists/{id}/items`,
+  `PATCH /items/{id}`, `POST/PATCH/PUT /shopping/*` (`ApiJson`) и на
+  эндпоинтах с `OptionalApiJson` (`POST /captures/undo-last`,
   `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`,
   `POST /items/bulk/{id}/undo`) отказы тела перехвачены и всегда отдают единый
   JSON-конверт `{"error": ...}`:
   - битый JSON, невалидный тип/UUID или неизвестное поле (там, где включён
     `deny_unknown_fields`: `CaptureRequest`, `UndoLastRequest`,
-    `UpdateSavedViewRequest`, `BulkRequest`, `BulkOperationDto` и все DTO
-    `/api/v1/shopping/*`; на `CreateItemRequest` и `UpdateItemRequest`
-    `deny_unknown_fields` намеренно **не** включён для обратной совместимости)
-    → `422 validation_error`;
+    `UpdateMemberNotificationsRequest`, `UpdateSavedViewRequest`,
+    `BulkRequest`, `BulkOperationDto` и все DTO `/api/v1/shopping/*`; на
+    `CreateItemRequest` и `UpdateItemRequest` `deny_unknown_fields` намеренно
+    **не** включён для обратной совместимости) → `422 validation_error`;
   - непустое тело без `application/json` (или `application/<tchar>+json`
     для `OptionalApiJson`) → `415 unsupported_media_type`;
   - превышение лимита тела (`16 КиБ` на `POST /capture` и
     `POST /captures/undo-last`; стандартный лимит axum `2 МиБ` на
-    `/items/*`, `/lists/{id}/items`, `/views*` и `/shopping/*`) →
-    `413 payload_too_large`.
-- на маршрутах `/api/v1/views/{id}`, `/api/v1/views/{id}/items`,
-  `/api/v1/items/bulk/{id}/undo`, `GET/POST /api/v1/lists/{id}/items`,
-  `PATCH /api/v1/items/{id}` и `/api/v1/shopping/{categories,stores}/{id}*`
-  невалидный UUID в пути `{id}` разбирается вручную (`Path<String>` +
-  `parse_uuid`) и отдаёт JSON-конверт `422 validation_error`, а не `400` с
-  текстовым телом; проверка scope (`AuthContext` + `require_read` / `WriteAuth`)
-  на них выполняется **до** разбора пути, query-параметров и тела (`403` раньше
-  `422`/`415`/`413`).
+    `/members/{id}/notifications`, `/items/*`, `/lists/{id}/items`, `/views*`
+    и `/shopping/*`) → `413 payload_too_large`.
+- на маршрутах `/api/v1/members/{id}/notifications`, `/api/v1/views/{id}`,
+  `/api/v1/views/{id}/items`, `/api/v1/items/bulk/{id}/undo`,
+  `GET/POST /api/v1/lists/{id}/items`, `PATCH /api/v1/items/{id}` и
+  `/api/v1/shopping/{categories,stores}/{id}*` невалидный UUID в пути `{id}`
+  разбирается вручную (`Path<String>` + `parse_uuid`) и отдаёт JSON-конверт
+  `422 validation_error`, а не `400` с текстовым телом; проверка scope
+  (`AuthContext` + `require_read` / `WriteAuth`) на них выполняется **до**
+  разбора пути, query-параметров и тела (`403` раньше `422`/`415`/`413`).
 
 Клиенту стоит обрабатывать оба варианта: наличие `error.code` и «сырой»
 текст с 4xx.
@@ -228,7 +231,7 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 
 | Понятие | Формат |
 | --- | --- |
-| Момент времени (`due_at`, `end_at`, `completed_at`, `created_at`, `updated_at`, `server_time`, `next_since`, `expires_at`) | RFC 3339 в UTC: `2026-11-03T12:00:00Z`. На входе принимается и смещение (`2026-11-03T15:00:00+03:00`), сервер приводит к UTC. |
+| Момент времени (`due_at`, `end_at`, `remind_at`, `completed_at`, `created_at`, `updated_at`, `server_time`, `next_since`, `expires_at`) | RFC 3339 в UTC: `2026-11-03T12:00:00Z`. На входе принимается и смещение (`2026-11-03T15:00:00+03:00`), сервер приводит к UTC. |
 | Дата без времени (`due_date`, `end_date`, `until`, `anchor_date`, `start`/`end` all-day события) | `YYYY-MM-DD`. |
 | Параметры `start`/`end`/`calendar_end`/`since` | `start`/`end`/`calendar_end` — `YYYY-MM-DD`; `since` — RFC 3339. |
 
@@ -253,10 +256,10 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 - Все id — UUID в строковом виде (в коде генерируются UUIDv7). Регистр в
   ответах — нижний.
 - Невалидный UUID в пути даёт `422 validation_error` в JSON-конверте на
-  маршрутах с `Path<String>` + `parse_uuid` (`GET/POST /lists/{id}/items`,
-  `PATCH /items/{id}`, `/views/{id}*`, `/items/bulk/{id}/undo`,
-  `/shopping/{categories,stores}/{id}*`) и `400` (текстовое тело axum) на
-  остальных маршрутах, а не `404`.
+  маршрутах с `Path<String>` + `parse_uuid` (`GET/PATCH /members/{id}/notifications`,
+  `GET/POST /lists/{id}/items`, `PATCH /items/{id}`, `/views/{id}*`,
+  `/items/bulk/{id}/undo`, `/shopping/{categories,stores}/{id}*`) и `400`
+  (текстовое тело axum) на остальных маршрутах, а не `404`.
 - Невалидный UUID в теле `POST /capture`, `POST /captures/undo-last`,
   `POST /lists/{id}/items`, `PATCH /items/{id}`, `POST /items/bulk`,
   `PUT /shopping/*`, `DELETE /items/{id}`, `POST /items/{id}/{complete,reopen,undo}`
@@ -273,6 +276,9 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | `ItemSource` | `telegram`, `ha_todo`, `ha_voice`, `ha_automation`, `api`, `import` |
 | `RecurrenceFreq` | `daily`, `weekly`, `monthly`, `yearly` |
 | `MonthRule` | `anchor_day`, `last_day` |
+| `ItemReminderMode` | `default`, `mute`, `custom` |
+| `ReminderMinPriority` | `all`, `normal`, `high`, `urgent` |
+| `DigestScope` | `all`, `mine` |
 
 Ограничения текстовых полей (для `title`, `notes`, тегов, подзадач и названия
 списка считаются символы Unicode после `trim` и удаления управляющих символов,
@@ -290,13 +296,16 @@ Scopes не иерархичны: `ha:write` не даёт права на чт�
 | Списков в household | Не более 20 (включая списки по умолчанию и архивные). |
 | Название категории / магазина покупок | 1..64; уникально в household без учёта регистра. |
 | Категорий / магазинов покупок в household | Не более 50 категорий и не более 20 магазинов. |
+| Смещения напоминаний (`reminder_offsets`, `task_reminder_offsets`, `event_reminder_offsets`) | `5..=10080` мин (до 7 дней), до `3` уникальных значений (сортируются по убыванию); legacy `lead_minutes` — `5..=1440` мин. |
+| Повторы просроченных задач (`overdue_repeat_hours`, `overdue_repeat_max`) | Интервал `4 \| 12 \| 24` ч; макс. повторов `1..=3`. |
 | `text` capture | 1..`CAPTURE_MAX_TEXT_CHARS` (по умолчанию 2000; конфиг допускает 100..2000). |
 
 Неизвестные поля в теле `POST/PATCH` списков и позиций (`CreateItemRequest`,
 `UpdateItemRequest`), а также `DELETE /items/{id}` и
 `POST /items/{id}/{complete,reopen,undo}` (`VersionRequest`, `ActorRequest`)
 **игнорируются** `serde` без ошибки (структуры без `deny_unknown_fields`).
-В теле `POST /capture` (`CaptureRequest`), `POST /captures/undo-last`
+В теле `PATCH /members/{id}/notifications` (`UpdateMemberNotificationsRequest`),
+`POST /capture` (`CaptureRequest`), `POST /captures/undo-last`
 (`UndoLastRequest`), `PATCH /views/{id}` (`UpdateSavedViewRequest`),
 `POST /items/bulk` (`BulkRequest`, `BulkOperationDto`) и всех запросов
 `/api/v1/shopping/*` включён `#[serde(deny_unknown_fields)]`: любое неизвестное
@@ -564,6 +573,9 @@ Scope: `ha:write`. Тела нет.
 | `quantity` | number | да | Количество; только для `shopping`/`checklist`, иначе `null`. |
 | `unit` | string | да | Единица; только для `shopping`/`checklist`, иначе `null`. |
 | `category_id` | uuid | да | Категория (отдел) покупки; только для `shopping`, у остальных видов `null`. |
+| `reminder_mode` | string | нет | Режим напоминаний: `default`, `mute` или `custom`. Для `shopping`/`checklist` всегда `default`. |
+| `reminder_offsets` | array[integer] | да | Индивидуальные смещения напоминаний в минутах (`1..=3` уникальных значения `5..=10080`, отсортированы по убыванию); не `null` только при `reminder_mode = "custom"`. |
+| `remind_at` | string | да | RFC 3339 UTC, разовое напоминание в точное время (для `tasks`, включая задачи без срока, и `events`; `null` при `reminder_mode = "mute"` и на `shopping`/`checklist`). |
 | `position` | integer | нет | Порядок в списке. |
 | `version` | integer | нет | Версия для оптимистичной блокировки. |
 | `recurrence` | object | да | Правило повторения (см. ниже) или `null`. |
@@ -624,6 +636,9 @@ Scope: `ha:write`. Тела нет.
   "quantity": null,
   "unit": null,
   "category_id": null,
+  "reminder_mode": "default",
+  "reminder_offsets": null,
+  "remind_at": null,
   "position": 3,
   "version": 2,
   "recurrence": {
@@ -731,6 +746,9 @@ Scope: `ha:write` (`WriteAuth` проверяется **до** разбора п
 | `recurrence` | object | нет | Только для списков `tasks` и `events`; поля — как у `recurrence` в ответе, но `interval`, `byweekday`, `until`, `timezone`, `anchor_date`, `month_rule` необязательны. |
 | `source` | string | нет | `ItemSource`; по умолчанию `api`. Компонент для `todo`-сущности передаёт `ha_todo`. Записывается в `items.source`, а также задаёт `actor_type` события: `ha_voice` → `voice`, все прочие значения → `home_assistant` (даже при `actor_user_id = null`). |
 | `actor_user_id` | uuid | нет | Активный участник household, от имени которого создаётся позиция (записывается в `created_by_user_id` и `item_events.actor_user_id`). Проверяется через `ensure_active_member`: чужой, удалённый или несуществующий UUID → `422`. |
+| `reminder_mode` | string | нет | `ItemReminderMode` (`default`, `mute`, `custom`; по умолчанию `default`). Строгий разбор enum: любая опечатка (например, `"muted"`) → `422`. На `shopping`/`checklist` значение отличное от `default` → `422`. |
+| `reminder_offsets` | array[integer] | нет | Индивидуальные смещения в минутах: обязательно `1..=3` уникальных значения в `5..=10080` при `reminder_mode = "custom"` (сортируются по убыванию); при `default`/`mute` и на `shopping`/`checklist` запрещено (`422`). |
+| `remind_at` | string | нет | RFC 3339, разовое напоминание в точное время (приводится к UTC). Допустимо для `tasks` (включая задачи **без срока**) и `events` при `reminder_mode = "default" \| "custom"`; при `mute` и на `shopping`/`checklist` → `422`. |
 
 Правила `recurrence` на входе:
 
@@ -859,6 +877,11 @@ UUID `{id}`, битое тело, валидация); `500`.
 | Чужой/удалённый `actor_user_id` | `actor_user_id is not an active household member` |
 | `category_id` у не-`shopping` списка | `category_id is only allowed for shopping lists` |
 | Чужой/несуществующий `category_id` | `category does not belong to household` |
+| Напоминания на `shopping`/`checklist` | `reminders are only allowed for task and event lists` |
+| `reminder_offsets` без `custom` | `reminder_offsets is only allowed when reminder_mode is custom` |
+| `mute` вместе с `reminder_offsets` или `remind_at` | `reminder_offsets and remind_at are not allowed when reminder_mode is mute` |
+| `custom` без `reminder_offsets` | `reminder_offsets is required when reminder_mode is custom` |
+| Неверные смещения (`[]`, `> 3`, вне `5..=10080`, дубликаты) | `reminder_offsets must contain between 1 and 3 offsets`, `reminder_offsets values must be between 5 and 10080 minutes`, `reminder_offsets must not contain duplicate values` |
 | Пустое название | `title must not be empty` |
 
 ### 4.3 `GET /api/v1/items/{id}`
@@ -901,6 +924,9 @@ Scope: `ha:write` (`WriteAuth` проверяется **до** разбора п
 | `list_id` | uuid | да | Перенос в другой список того же `kind`; целевой список должен быть неудалённым и неархивным. `null` игнорируется. |
 | `actor_user_id` | uuid | да | Активный участник household, от имени которого выполняется изменение (записывается в `item_events.actor_user_id`). `null` или отсутствие — системный актор без участника. Проверяется через `ensure_active_member` **до** поиска позиции и проверки `version` (чужой/удалённый/несуществующий UUID → `422`). |
 | `source` | string | да | `ItemSource`. Задаёт только `actor_type` события (`ha_voice` → `voice`, все прочие значения или отсутствие → `home_assistant`, даже при `actor_user_id = null`) и **не меняет** сохранённый `items.source`. |
+| `reminder_mode` | string | да (`Field<ItemReminderModeInput>`) | `default`, `mute`, `custom` (строгий разбор enum: опечатка → `422`). `null` трактуется как сброс в `default`. На `shopping`/`checklist` не-дефолтное значение → `422`. |
+| `reminder_offsets` | array[integer] | да (`Field<Vec<u16>>`) | Индивидуальные смещения (`1..=3` уникальных значения `5..=10080`, сортируются по убыванию). При `Custom → Default/Mute` с пропущенным полем очищается автоматически в `null`; явная передача значения вместе с `default`/`mute` → `422`. |
+| `remind_at` | string | да (`Field<DateTime<Utc>>`) | RFC 3339 (приводится к UTC); `null` очищает. Разрешено для `tasks` (в т.ч. без срока) и `events` при `default`/`custom`. При смене на `mute` с пропущенным полем очищается автоматически в `null`; явная передача значения вместе с `mute` (или без `reminder_mode` на уже `mute`-элементе) → `422`. |
 
 Важные правила:
 
@@ -923,6 +949,14 @@ Scope: `ha:write` (`WriteAuth` проверяется **до** разбора п
   due_at` / `end_date requires due_date`).
 - `end_*` у не-события → `422` (`end_at and end_date are only allowed for
   events`); невалидная длительность события — как в §4.2.
+- Поля напоминаний (`reminder_mode`, `reminder_offsets`, `remind_at`)
+  валидируются по итоговому состоянию элемента: на `shopping`/`checklist` любые
+  не-дефолтные значения отклоняются `422`; при смене `custom → default/mute` с
+  пропущенным `reminder_offsets` старые смещения очищаются автоматически (а при
+  смене на `mute` с пропущенным `remind_at` очищается и `remind_at`); явная
+  передача конфликтующего значения (или добавление `remind_at`/`reminder_offsets`
+  к уже `mute`-элементу без смены `reminder_mode`) даёт `422`; все 3 поля
+  участвуют в проверке no-op (`unchanged`).
 - `PATCH` без фактических изменений (тело повторяет текущее состояние) даёт
   `200` и не меняет `version`/`updated_at`, но проверка `version` идёт первой:
   с устаревшей `version` такой запрос даёт `409` (см. §1.5).
@@ -1029,6 +1063,9 @@ Scope: `ha:write`. Тело необязательно (`OptionalApiJson<Version
 - Повторяющаяся: завершение не ставит `done`, а переносит срок на следующее
   вхождение; `status` остаётся `open`, `completed_at` заполняется,
   `version += 1`. Если серия закончилась (`until`), позиция становится `done`.
+  Поля `reminder_mode` и `reminder_offsets` при переходе на следующее
+  вхождение сохраняются, а разовое `remind_at` сбрасывается в `null` (то же
+  происходит при автопереходе повторяющегося события).
 - Событие: `complete` отклоняется `422 validation_error` (`events cannot be
   completed or reopened`); событие не меняется.
 
@@ -1049,7 +1086,8 @@ Scope: `ha:write`. Тело необязательно (`OptionalApiJson<Version
 `OptionalApiJson`, что в §4.5–§4.6.
 
 Открывает завершённую позицию: `status = open`, восстанавливает `due_at` /
-`due_date` из снимка последнего завершения (если он есть), очищает
+`due_date`, а также `reminder_mode`, `reminder_offsets` и `remind_at` из снимка
+последнего завершения (если он есть), очищает
 `completed_at`/`completed_by_user_id`, `version += 1`. Уже открытая позиция
 возвращается без изменений (`200`, версия та же). Событие: `reopen`
 отклоняется `422 validation_error` (`events cannot be completed or reopened`).
@@ -1073,8 +1111,8 @@ Scope: `ha:write`. Тело необязательно (`OptionalApiJson<ActorRe
 Отменяет последнее действие над позицией в течение 10 минут:
 
 - отмена создания → мягкое удаление (`deleted_at` не `null` в ответе);
-- отмена завершения/изменения → восстанавливается снимок `before`,
-  `version` увеличивается.
+- отмена завершения/изменения → восстанавливается снимок `before` (включая
+  `reminder_mode`, `reminder_offsets` и `remind_at`), `version` увеличивается.
 
 Повторная отмена после уже применённой компенсации → `409`. Окно истекло →
 `409` с `details.event_id` и `details.created_at`. Позиция менялась после
@@ -1154,6 +1192,10 @@ Query-параметры:
       "completed_by_user_id": null,
       "quantity": null,
       "unit": null,
+      "category_id": null,
+      "reminder_mode": "default",
+      "reminder_offsets": null,
+      "remind_at": null,
       "position": 0,
       "version": 1,
       "recurrence": null,
@@ -1945,6 +1987,10 @@ GET /api/v1/search?list_kind=tasks&priority=urgent&priority=high&tag=%D0%B4%D0%B
       "completed_by_user_id": null,
       "quantity": null,
       "unit": null,
+      "category_id": null,
+      "reminder_mode": "default",
+      "reminder_offsets": null,
+      "remind_at": null,
       "position": 0,
       "version": 1,
       "recurrence": null,
@@ -2681,7 +2727,139 @@ Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
 чужой household); `413`; `415`; `422` (невалидный UUID `{id}`, дубликаты ID,
 чужой/несуществующий `category_id`, битый JSON, неизвестное поле); `500`.
 
-## 12. Чего в API нет
+## 12. Настройки уведомлений участника (`/api/v1/members/{id}/notifications`)
+
+Оба маршрута используют `AuthContext` + `require_read` (`GET`) или `WriteAuth`
+(`PATCH`, `403` **до** разбора пути и тела), `Path<String>` + `parse_uuid`
+(`422 validation_error` в JSON-конверте) и `state.now()`.
+
+### Объект `NotificationSettings`
+
+Ответ всегда возвращается в **нормализованном** виде: `task_reminder_offsets`
+заполнен эффективными смещениями (`[lead_minutes]` для legacy-профиля) и
+отсортирован по убыванию; `event_reminder_offsets` отсортирован по убыванию
+(`[]` означает наследование от задач).
+
+| Поле | Тип | Дефолт | Описание |
+| --- | --- | --- | --- |
+| `reminders_enabled` | boolean | `true` | Мастер-выключатель всех напоминаний пользователя (включая `custom`, `remind_at` и повторы просроченных). |
+| `digest_enabled` | boolean | `true` | Утренняя сводка включена. |
+| `assignment_enabled` | boolean | `true` | Уведомления о назначении задачи. |
+| `lead_minutes` | integer | `15` | Legacy-поле (`5..=1440` мин); при записи автоматически синхронизируется с `min(task_reminder_offsets).clamp(5, 1440)` для совместимости отката. |
+| `task_reminder_offsets` | array[integer] | `[15]` | Смещения напоминаний для задач (`1..=3` уникальных значения `5..=10080` мин, по убыванию). |
+| `event_reminder_offsets` | array[integer] | `[]` | Смещения напоминаний для событий (`[]` — наследовать от задач; иначе `1..=3` уникальных значения `5..=10080` мин, по убыванию). |
+| `all_day_eve_enabled` | boolean | `false` | Напоминание накануне для вседневных задач и событий (`#d1`). |
+| `all_day_eve_time` | string | `"20:00"` | Время напоминания накануне (`HH:MM`). |
+| `reminder_min_priority` | string | `"all"` | `ReminderMinPriority`: `all`, `normal`, `high`, `urgent`. К событиям не применяется; на элементах перекрывается `custom` и `remind_at`. |
+| `urgent_bypass_quiet_hours` | boolean | `false` | Срочные (`urgent`) напоминания, `snooze` и одиночные назначения (`batched = false`) обходят тихие часы. |
+| `overdue_repeat_enabled` | boolean | `false` | Повторные напоминания по просроченным открытым задачам. |
+| `overdue_repeat_hours` | integer | `24` | Интервал повтора просроченных задач (`4 \| 12 \| 24` ч). |
+| `overdue_repeat_max` | integer | `3` | Максимальное число повторов просроченной задачи (`1..=3`). |
+| `overdue_min_priority` | string | `"all"` | `ReminderMinPriority` для повторов просроченных задач. |
+| `digest_time` | string | `"08:30"` | Время утренней сводки (`HH:MM`). |
+| `digest_scope` | string | `"all"` | `DigestScope`: `all` (вся семья) или `mine` (только мои и общие). |
+| `digest_skip_empty` | boolean | `false` | Пропускать запланированную утреннюю/вечернюю сводку при отсутствии задач и событий. |
+| `digest_view_id` | uuid \| null | `null` | Сохранённый вид для утренней и ручной сводки (вечерняя не использует). |
+| `evening_digest_enabled` | boolean | `false` | Вечерняя сводка на завтра. |
+| `evening_digest_time` | string | `"20:00"` | Время вечерней сводки (`HH:MM`). |
+| `all_day_time` | string | `"09:00"` | Время напоминания для вседневных задач/событий (`HH:MM`) и кнопки snooze «Завтра в …». |
+| `quiet_hours_enabled` | boolean | `true` | Тихие часы включены. |
+| `quiet_start` | string | `"22:00"` | Начало тихих часов (`HH:MM`); должно отличаться от `quiet_end`. |
+| `quiet_end` | string | `"08:00"` | Конец тихих часов (`HH:MM`). |
+
+### 12.1 `GET /api/v1/members/{id}/notifications`
+
+Scope: `ha:read` (проверяется до разбора `{id}`).
+
+Ответ `200` — нормализованный объект `NotificationSettings`:
+
+```json
+{
+  "reminders_enabled": true,
+  "digest_enabled": true,
+  "assignment_enabled": true,
+  "lead_minutes": 15,
+  "task_reminder_offsets": [15],
+  "event_reminder_offsets": [],
+  "all_day_eve_enabled": false,
+  "all_day_eve_time": "20:00",
+  "reminder_min_priority": "all",
+  "urgent_bypass_quiet_hours": false,
+  "overdue_repeat_enabled": false,
+  "overdue_repeat_hours": 24,
+  "overdue_repeat_max": 3,
+  "overdue_min_priority": "all",
+  "digest_time": "08:30",
+  "digest_scope": "all",
+  "digest_skip_empty": false,
+  "digest_view_id": null,
+  "evening_digest_enabled": false,
+  "evening_digest_time": "20:00",
+  "all_day_time": "09:00",
+  "quiet_hours_enabled": true,
+  "quiet_start": "22:00",
+  "quiet_end": "08:00"
+}
+```
+
+Коды: `200`; `401`; `403` (до разбора пути); `404` (участник не найден, чужой
+household или удалён); `422` (невалидный UUID `{id}`); `500`.
+
+### 12.2 `PATCH /api/v1/members/{id}/notifications`
+
+Scope: `ha:write` (`WriteAuth` проверяется **до** разбора пути и тела).
+`Content-Type: application/json` (`ApiJson<UpdateMemberNotificationsRequest>` с
+`#[serde(deny_unknown_fields)]` и строгим разбором enum без `#[serde(other)]`).
+
+Тело — частичное обновление любых полей `NotificationSettings`:
+
+- Неизвестные поля, опечатки в `reminder_min_priority`, `overdue_min_priority`
+  или `digest_scope`, а также `null` в non-nullable полях → `422 validation_error`.
+- **Порядок проверок:** `WriteAuth` (`403`) → `parse_uuid` (`422`) → разбор JSON
+  `ApiJson` (`422`) → поиск активного участника в household (`404` на чужого,
+  удалённого или несуществующего участника возвращается **до**
+  бизнес-валидации полей тела!) → проверка `digest_view_id` и диапазонов (`422`).
+- `digest_view_id`: `null` очищает привязку; UUID проверяется на видимость для
+  данного участника (`saved_views::get_visible(..., Some(member_id))`) и
+  совместимость `FilterSpec` со сводкой (не `status = done`, не
+  `shopping`/`checklist`), иначе `422`.
+- `task_reminder_offsets`: `[]` или `null` → `422`; допускается `1..=3`
+  уникальных значения `5..=10080`.
+- `event_reminder_offsets`: `[]` или `null` сбрасывают поле к наследованию от
+  задач (`[]`); иначе `1..=3` уникальных значения `5..=10080`.
+- Синхронизация `lead_minutes` (`5..=1440`):
+  - передача только `lead_minutes` обновляет `task_reminder_offsets = [lead_minutes]`;
+  - передача только `task_reminder_offsets` выставляет `lead_minutes = min(offsets).clamp(5, 1440)`;
+  - одновременная передача `lead_minutes` и `task_reminder_offsets`, не
+    согласующихся по правилу `min(offsets).clamp(5, 1440)`, → `422`.
+- **Побочный эффект тихих часов (`jobs::release`):** обновление выполняется в
+  транзакции под `delivery::recipient_lock` → `users FOR UPDATE`; при изменении
+  тихих часов или включении `urgent_bypass_quiet_hours` отложенные уведомления
+  немедленно выпускаются (или переносятся на новый `quiet_end`), как и при
+  изменении настроек в Telegram.
+
+Пример запроса:
+
+```json
+{
+  "task_reminder_offsets": [1440, 60, 15],
+  "event_reminder_offsets": [],
+  "urgent_bypass_quiet_hours": true,
+  "evening_digest_enabled": true,
+  "evening_digest_time": "20:30"
+}
+```
+
+Ответ `200` — обновлённый нормализованный `NotificationSettings`.
+
+Коды: `200`; `401`; `403` (до разбора пути и тела); `404` (участник не найден,
+чужой household или удалён — до бизнес-валидации тела); `413`; `415`; `422`
+(невалидный UUID `{id}`, неизвестное поле, опечатка enum, `null` в non-nullable
+поле, невалидные диапазоны/время, `quiet_start == quiet_end`,
+`task_reminder_offsets: []|null`, конфликт `lead_minutes` и
+`task_reminder_offsets`, невидимый или несовместимый `digest_view_id`); `500`.
+
+## 13. Чего в API нет
 
 Чтобы клиент не изобретал несуществующие вызовы:
 
@@ -2699,7 +2877,7 @@ Scope: `ha:write`. `Content-Type: application/json` (`deny_unknown_fields`).
 | Отдельный заголовок версии API | Версия зашита в путь `/api/v1`. |
 | `Retry-After` на успешных ответах | Только на `429` и `409` с занятым ключом. |
 
-## 13. Минимальный сценарий клиента
+## 14. Минимальный сценарий клиента
 
 1. `GET /household` — получить timezone и `household.id` для `unique_id`.
 2. `GET /snapshot?calendar_end=<today+horizon>` без `since` — полная
