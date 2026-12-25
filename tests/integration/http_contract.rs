@@ -502,6 +502,12 @@ async fn write_auth_rejects_missing_scope_before_api_json() {
             "application/json",
             "{bad",
         ),
+        (
+            "PATCH",
+            "/api/v1/members/not-a-uuid/notifications".to_owned(),
+            "application/json",
+            "{bad",
+        ),
     ] {
         let request = Request::builder()
             .method(method)

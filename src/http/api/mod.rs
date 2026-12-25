@@ -9,6 +9,7 @@ pub mod dto;
 pub mod household;
 pub mod items;
 pub mod lists;
+pub mod members;
 pub mod search;
 pub mod shopping;
 pub mod snapshot;
@@ -40,6 +41,10 @@ use super::router::AppState;
 pub fn router(state: &AppState) -> Router<AppState> {
     let mut router = Router::new()
         .route("/household", get(household::get))
+        .route(
+            "/members/{id}/notifications",
+            get(members::get_notifications).patch(members::update_notifications),
+        )
         .route("/lists", get(lists::list).post(lists::create))
         .route("/lists/{id}", patch(lists::update).delete(lists::delete))
         .route("/lists/{id}/items", get(items::list).post(items::create))
@@ -366,7 +371,7 @@ pub fn integration_actor(source: ItemSource) -> Actor {
     integration_actor_for(source, None)
 }
 
-fn database_error(error: sqlx::Error) -> ApiError {
+pub(super) fn database_error(error: sqlx::Error) -> ApiError {
     tracing::error!(error = %error, "database operation failed");
     ApiError::internal("Database error")
 }

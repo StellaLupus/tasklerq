@@ -3486,3 +3486,805 @@ async fn shopping_items_sort_and_category_id_contract() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["code"], "validation_error");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_notifications_get_and_patch_contract() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let foreign = support::create_household(&db.pool).await;
+    let app = support::app(&db.pool);
+    let read_token = support::issue_token(&db.pool, household.household_id, &["ha:read"]).await;
+    let write_token = support::issue_token(&db.pool, household.household_id, &["ha:write"]).await;
+    let rw_token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+
+    // GET: 403 при отсутствии ha:read до 422 по кривому UUID.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/members/not-a-uuid/notifications",
+        Some(&write_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "forbidden");
+
+    // GET: 422 на не-UUID.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        "/api/v1/members/not-a-uuid/notifications",
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // Мягко удалённый участник для проверки 404.
+    let deleted_member_id = Uuid::now_v7();
+    let deleted_tg = support::next_telegram_id();
+    sqlx::query(
+        "INSERT INTO users (
+             id, household_id, telegram_user_id, telegram_chat_id, display_name,
+             role, settings, created_at, updated_at, deleted_at
+         ) VALUES ($1, $2, $3, $3, 'Deleted', 'member', '{}'::jsonb, now(), now(), now())",
+    )
+    .bind(deleted_member_id)
+    .bind(household.household_id)
+    .bind(deleted_tg)
+    .execute(&db.pool)
+    .await
+    .expect("deleted member");
+
+    // GET: 404 на чужого, удалённого и несуществующего участника.
+    for missing_id in [foreign.owner_id, deleted_member_id, Uuid::now_v7()] {
+        let (status, body) = support::request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/members/{missing_id}/notifications"),
+            Some(&read_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+
+    // GET: 200 с нормализованным NotificationSettings.
+    let (status, body) = support::request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["lead_minutes"], 15);
+    assert_eq!(body["task_reminder_offsets"], json!([15]));
+    assert_eq!(body["event_reminder_offsets"], json!([]));
+    assert_eq!(body["digest_scope"], "all");
+    assert_eq!(body["reminder_min_priority"], "all");
+    assert_eq!(body["overdue_min_priority"], "all");
+    assert_eq!(body["urgent_bypass_quiet_hours"], false);
+
+    // Сохраняем посторонний ключ в users.settings ("shopping"), чтобы проверить сохранность.
+    sqlx::query(
+        "UPDATE users
+         SET settings = jsonb_set(settings, '{shopping}', '{\"modes\":{}}'::jsonb, true)
+         WHERE id = $1",
+    )
+    .bind(household.owner_id)
+    .execute(&db.pool)
+    .await
+    .expect("seed shopping settings");
+
+    // PATCH: 403 при отсутствии ha:write до 422.
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        "/api/v1/members/not-a-uuid/notifications",
+        Some(&read_token),
+        Some(json!({"unknown_field": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // PATCH: 422 на не-UUID.
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        "/api/v1/members/not-a-uuid/notifications",
+        Some(&write_token),
+        Some(json!({"reminders_enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // PATCH: 422 на неизвестное поле, опечатки enum и явный null в non-nullable полях.
+    for invalid_payload in [
+        json!({"unknown_field": 1}),
+        json!({"reminder_min_priority": "critical"}),
+        json!({"overdue_min_priority": "critical"}),
+        json!({"digest_scope": "family"}),
+        json!({"reminders_enabled": null}),
+        json!({"lead_minutes": null}),
+        json!({"task_reminder_offsets": []}),
+        json!({"task_reminder_offsets": null}),
+        json!({"lead_minutes": 30, "task_reminder_offsets": [60]}),
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/members/{}/notifications", household.owner_id),
+            Some(&write_token),
+            Some(invalid_payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {invalid_payload}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // PATCH: 404 на чужого/удалённого участника ДО 422 по полям тела.
+    for missing_id in [foreign.owner_id, deleted_member_id] {
+        for bad_business_body in [
+            json!({"digest_view_id": Uuid::now_v7()}),
+            json!({"task_reminder_offsets": []}),
+            json!({"task_reminder_offsets": null}),
+            json!({"lead_minutes": 30, "task_reminder_offsets": [60]}),
+        ] {
+            let (status, body) = support::request(
+                &app,
+                Method::PATCH,
+                &format!("/api/v1/members/{missing_id}/notifications"),
+                Some(&write_token),
+                Some(bad_business_body.clone()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "expected 404 before 422 for {missing_id} with {bad_business_body}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "not_found");
+        }
+    }
+
+    // PATCH: lead_minutes обновляет task_reminder_offsets; task_reminder_offsets [10080] синхронизирует lead_minutes = 1440.
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&rw_token),
+        Some(json!({"lead_minutes": 30})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["lead_minutes"], 30);
+    assert_eq!(body["task_reminder_offsets"], json!([30]));
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&rw_token),
+        Some(json!({"task_reminder_offsets": [10080]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["lead_minutes"], 1440);
+    assert_eq!(body["task_reminder_offsets"], json!([10080]));
+
+    // PATCH: event_reminder_offsets задаётся и сбрасывается через [] и null.
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&rw_token),
+        Some(json!({"event_reminder_offsets": [60, 1440]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["event_reminder_offsets"], json!([1440, 60]));
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&rw_token),
+        Some(json!({"event_reminder_offsets": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["event_reminder_offsets"], json!([]));
+
+    let (status, _) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&rw_token),
+        Some(json!({"event_reminder_offsets": [30]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&rw_token),
+        Some(json!({"event_reminder_offsets": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["event_reminder_offsets"], json!([]));
+
+    // Создаём сохранённые виды для проверки digest_view_id.
+    let create_view = |payload: Value| {
+        let app = app.clone();
+        let rw_token = rw_token.clone();
+        async move {
+            let (status, body) = support::request(
+                &app,
+                Method::POST,
+                "/api/v1/views",
+                Some(&rw_token),
+                Some(payload),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            Uuid::parse_str(body["id"].as_str().expect("view id")).expect("uuid")
+        }
+    };
+
+    let hh_view_id = create_view(json!({
+        "name": "Срочные",
+        "scope": "household",
+        "filter": {"priority": "high"}
+    }))
+    .await;
+    let owner_personal_view_id = create_view(json!({
+        "name": "Мои",
+        "scope": "personal",
+        "owner_user_id": household.owner_id,
+        "filter": {"status": "open"}
+    }))
+    .await;
+    let member_personal_view_id = create_view(json!({
+        "name": "Чужие личные",
+        "scope": "personal",
+        "owner_user_id": household.member_id,
+        "filter": {"status": "open"}
+    }))
+    .await;
+    let shopping_kind_view_id = create_view(json!({
+        "name": "Покупки",
+        "scope": "household",
+        "filter": {"list_kind": "shopping"}
+    }))
+    .await;
+    let checklist_kind_view_id = create_view(json!({
+        "name": "Чеклисты",
+        "scope": "household",
+        "filter": {"list_kind": "checklist"}
+    }))
+    .await;
+    let done_view_id = create_view(json!({
+        "name": "Готовые",
+        "scope": "household",
+        "filter": {"status": "done"}
+    }))
+    .await;
+
+    // Создаём список покупок, привязываем вид по list_id и мягко удаляем список.
+    let (status, temp_shop) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/lists",
+        Some(&rw_token),
+        Some(json!({"kind": "shopping", "name": "Временные покупки"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{temp_shop}");
+    let temp_shop_id = Uuid::parse_str(temp_shop["id"].as_str().expect("id")).expect("uuid");
+    let deleted_shop_view_id = create_view(json!({
+        "name": "Удалённый список покупок",
+        "scope": "household",
+        "filter": {"list_id": temp_shop_id}
+    }))
+    .await;
+    let (status, _) = support::request(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/lists/{temp_shop_id}"),
+        Some(&rw_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Невидимые и несовместимые digest_view_id -> 422.
+    for bad_view in [
+        Uuid::now_v7(),
+        member_personal_view_id,
+        shopping_kind_view_id,
+        checklist_kind_view_id,
+        done_view_id,
+        deleted_shop_view_id,
+    ] {
+        let (status, body) = support::request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/members/{}/notifications", household.owner_id),
+            Some(&rw_token),
+            Some(json!({"digest_view_id": bad_view})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for view {bad_view}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+    }
+
+    // Совместимые household и personal виды -> 200, затем null -> очистка.
+    for good_view in [hh_view_id, owner_personal_view_id] {
+        let (status, body) = support::request(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/members/{}/notifications", household.owner_id),
+            Some(&rw_token),
+            Some(json!({"digest_view_id": good_view})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["digest_view_id"], good_view.to_string());
+    }
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&rw_token),
+        Some(json!({"digest_view_id": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["digest_view_id"].is_null());
+
+    // Прочие ключи users.settings ("shopping") сохранены.
+    let saved_settings: Value = sqlx::query_scalar("SELECT settings FROM users WHERE id = $1")
+        .bind(household.owner_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("settings");
+    assert_eq!(saved_settings["shopping"], json!({"modes": {}}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_notifications_patch_reconciles_deferred_deliveries() {
+    use std::sync::Arc;
+    use tasklerq::http::router::{AppState, build_router};
+    use tasklerq::security_audit::Audit;
+
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+
+    let msk = chrono_tz::Europe::Moscow;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 5, 10).expect("date");
+    let night_23 = support::notifications::local_utc(msk, day, 23, 0);
+    let morning_08 = support::notifications::local_utc(msk, day + Duration::days(1), 8, 0);
+    let morning_09 = support::notifications::local_utc(msk, day + Duration::days(1), 9, 0);
+
+    support::notifications::quiet_settings(&db.pool, household.owner_id, true).await;
+
+    // Создаём 2 задачи: срочную и обычную, плюс ещё одну срочную для сценария мультипольного PATCH.
+    let create_task = |title: &str, priority: &str, due_at: chrono::DateTime<Utc>| {
+        let pool = db.pool.clone();
+        let token = token.clone();
+        let title = title.to_owned();
+        let priority = priority.to_owned();
+        async move {
+            let app = support::app(&pool);
+            let (status, body) = support::request(
+                &app,
+                Method::POST,
+                &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+                Some(&token),
+                Some(json!({
+                    "title": title,
+                    "priority": priority,
+                    "due_at": due_at,
+                    "assignee_user_id": household.owner_id,
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            Uuid::parse_str(body["id"].as_str().expect("id")).expect("uuid")
+        }
+    };
+
+    let urgent_due = night_23 + Duration::minutes(10);
+    let normal_due = night_23 + Duration::minutes(12);
+    let urgent_id = create_task("Срочно ночью", "urgent", urgent_due).await;
+    let normal_id = create_task("Обычно ночью", "normal", normal_due).await;
+
+    // Вставляем отложенные (deferred) доставки: срочное напоминание, обычное и утреннюю сводку.
+    let insert_deferred = |kind: &'static str, item_id: Option<Uuid>, key: String| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO notification_deliveries (
+                     id, household_id, user_id, item_id, kind, occurrence_key,
+                     scheduled_at, status, deferred, created_at, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5::notification_kind, $6, $7, 'pending', true, $8, $8)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(household.household_id)
+            .bind(household.owner_id)
+            .bind(item_id)
+            .bind(kind)
+            .bind(key)
+            .bind(morning_08)
+            .bind(night_23)
+            .execute(&pool)
+            .await
+            .expect("insert deferred");
+        }
+    };
+
+    insert_deferred(
+        "reminder",
+        Some(urgent_id),
+        format!("{}#m15", urgent_due.to_rfc3339()),
+    )
+    .await;
+    insert_deferred(
+        "reminder",
+        Some(normal_id),
+        format!("{}#m15", normal_due.to_rfc3339()),
+    )
+    .await;
+    insert_deferred("digest", None, format!("digest:{}", day.format("%Y-%m-%d"))).await;
+
+    let fixed_app = build_router(
+        AppState::new(db.pool.clone(), Audit::new(db.pool.clone()))
+            .with_clock(Arc::new(move || night_23)),
+    );
+
+    // 1. Включение urgent_bypass_quiet_hours в тихие часы выпускает ТОЛЬКО срочное (без сводки и обычного).
+    let (status, body) = support::request(
+        &fixed_app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&token),
+        Some(json!({"urgent_bypass_quiet_hours": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["urgent_bypass_quiet_hours"], true);
+
+    let urgent_status: String = sqlx::query_scalar(
+        "SELECT status::text FROM notification_deliveries WHERE user_id = $1 AND item_id = $2 AND kind = 'reminder'",
+    )
+    .bind(household.owner_id)
+    .bind(urgent_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("urgent status");
+    let normal_row: (String, bool, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT status::text, deferred, scheduled_at FROM notification_deliveries WHERE user_id = $1 AND item_id = $2 AND kind = 'reminder'",
+    )
+    .bind(household.owner_id)
+    .bind(normal_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("normal row");
+    let digest_status: String = sqlx::query_scalar(
+        "SELECT status::text FROM notification_deliveries WHERE user_id = $1 AND kind = 'digest'",
+    )
+    .bind(household.owner_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("digest status");
+
+    assert_eq!(urgent_status, "sent");
+    assert_eq!(normal_row.0, "pending");
+    assert!(normal_row.1);
+    assert_eq!(digest_status, "pending");
+
+    // 2. Мультипольный PATCH (urgent_bypass_quiet_hours: false -> true + сдвиг quiet_end на 09:00):
+    // сначала выключим bypass, добавим второе срочное, затем одним PATCH включим bypass и сдвинем quiet_end.
+    let (status, _) = support::request(
+        &fixed_app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&token),
+        Some(json!({"urgent_bypass_quiet_hours": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let urgent2_due = night_23 + Duration::minutes(14);
+    let urgent2_id = create_task("Второе срочное", "urgent", urgent2_due).await;
+    insert_deferred(
+        "reminder",
+        Some(urgent2_id),
+        format!("{}#m15", urgent2_due.to_rfc3339()),
+    )
+    .await;
+
+    let (status, body) = support::request(
+        &fixed_app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&token),
+        Some(json!({"urgent_bypass_quiet_hours": true, "quiet_end": "09:00"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let urgent2_status: String = sqlx::query_scalar(
+        "SELECT status::text FROM notification_deliveries WHERE user_id = $1 AND item_id = $2 AND kind = 'reminder'",
+    )
+    .bind(household.owner_id)
+    .bind(urgent2_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("urgent2 status");
+    let normal_after_shift: (String, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT status::text, scheduled_at FROM notification_deliveries WHERE user_id = $1 AND item_id = $2 AND kind = 'reminder'",
+    )
+    .bind(household.owner_id)
+    .bind(normal_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("normal shifted");
+
+    assert_eq!(urgent2_status, "sent");
+    assert_eq!(normal_after_shift.0, "pending");
+    assert_eq!(normal_after_shift.1, morning_09);
+
+    // 3. Выключение тихих часов выпускает оставшиеся обычное напоминание и сводку.
+    let (status, body) = support::request(
+        &fixed_app,
+        Method::PATCH,
+        &format!("/api/v1/members/{}/notifications", household.owner_id),
+        Some(&token),
+        Some(json!({"quiet_hours_enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let normal_final: String = sqlx::query_scalar(
+        "SELECT status::text FROM notification_deliveries WHERE user_id = $1 AND item_id = $2 AND kind = 'reminder'",
+    )
+    .bind(household.owner_id)
+    .bind(normal_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("normal final");
+    let digest_final: String = sqlx::query_scalar(
+        "SELECT status::text FROM notification_deliveries WHERE user_id = $1 AND kind = 'digest'",
+    )
+    .bind(household.owner_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("digest final");
+
+    assert_eq!(normal_final, "sent");
+    assert_eq!(digest_final, "sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_reminder_fields_api_contract() {
+    let db = support::db().await;
+    let household = support::create_household(&db.pool).await;
+    let token =
+        support::issue_token(&db.pool, household.household_id, &["ha:read", "ha:write"]).await;
+    let app = support::app(&db.pool);
+
+    let remind_at = Utc.with_ymd_and_hms(2026, 12, 26, 15, 0, 0).unwrap();
+    let due_at = Utc.with_ymd_and_hms(2026, 12, 27, 10, 0, 0).unwrap();
+
+    // 1. Создание задачи без срока с remind_at.
+    let (status, task_no_due) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Позвонить врачу",
+            "remind_at": remind_at,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task_no_due}");
+    assert_eq!(task_no_due["reminder_mode"], "default");
+    assert!(task_no_due["reminder_offsets"].is_null());
+    assert_eq!(task_no_due["remind_at"], json!(remind_at));
+
+    // 2. Создание задачи со сроком, reminder_mode = custom и reminder_offsets = [60, 1440] -> нормализуется в [1440, 60].
+    let (status, custom_task) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Оплатить налоги",
+            "due_at": due_at,
+            "reminder_mode": "custom",
+            "reminder_offsets": [60, 1440],
+            "remind_at": remind_at,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{custom_task}");
+    assert_eq!(custom_task["reminder_mode"], "custom");
+    assert_eq!(custom_task["reminder_offsets"], json!([1440, 60]));
+    assert_eq!(custom_task["remind_at"], json!(remind_at));
+    let custom_task_id = custom_task["id"].as_str().expect("id").to_owned();
+
+    // 3. Создание события с custom и remind_at.
+    let (status, custom_event) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.events_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Приём у врача",
+            "due_at": due_at,
+            "reminder_mode": "custom",
+            "reminder_offsets": [30, 1440],
+            "remind_at": remind_at,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{custom_event}");
+    assert_eq!(custom_event["reminder_mode"], "custom");
+    assert_eq!(custom_event["reminder_offsets"], json!([1440, 30]));
+    assert_eq!(custom_event["remind_at"], json!(remind_at));
+
+    // 4. Отображение в GET /api/v1/snapshot.
+    let (status, snapshot) =
+        support::request(&app, Method::GET, "/api/v1/snapshot", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    let snap_item = snapshot["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == custom_task_id)
+        .expect("custom task in snapshot");
+    assert_eq!(snap_item["reminder_mode"], "custom");
+    assert_eq!(snap_item["reminder_offsets"], json!([1440, 60]));
+    assert_eq!(snap_item["remind_at"], json!(remind_at));
+
+    // 5. PATCH: reminder_mode = mute автоочищает reminder_offsets и remind_at.
+    let (status, muted) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/items/{custom_task_id}"),
+        Some(&token),
+        Some(json!({
+            "version": 1,
+            "reminder_mode": "mute",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{muted}");
+    assert_eq!(muted["reminder_mode"], "mute");
+    assert!(muted["reminder_offsets"].is_null());
+    assert!(muted["remind_at"].is_null());
+
+    // 6. PATCH: reminder_mode = null сбрасывает в default.
+    let (status, reset) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/items/{custom_task_id}"),
+        Some(&token),
+        Some(json!({
+            "version": 2,
+            "reminder_mode": null,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert_eq!(reset["reminder_mode"], "default");
+
+    // 7. 422 на опечатку "reminder_mode": "muted" в POST и PATCH (не сбрасывается молча в default).
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Опечатка",
+            "reminder_mode": "muted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/items/{custom_task_id}"),
+        Some(&token),
+        Some(json!({
+            "version": 3,
+            "reminder_mode": "muted",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+
+    // 8. 422 на mute + remind_at в POST и PATCH.
+    let (status, body) = support::request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/lists/{}/items", household.tasks_list_id),
+        Some(&token),
+        Some(json!({
+            "title": "Конфликт",
+            "reminder_mode": "mute",
+            "remind_at": remind_at,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, body) = support::request(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/items/{custom_task_id}"),
+        Some(&token),
+        Some(json!({
+            "version": 3,
+            "reminder_mode": "mute",
+            "remind_at": remind_at,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // 9. 422 на Shopping и Checklist.
+    let (status, checklist) = support::request(
+        &app,
+        Method::POST,
+        "/api/v1/lists",
+        Some(&token),
+        Some(json!({"kind": "checklist", "name": "Чеклист"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{checklist}");
+    let checklist_id = checklist["id"].as_str().expect("id").to_owned();
+
+    for list_id in [household.shopping_list_id.to_string(), checklist_id] {
+        let (status, body) = support::request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/lists/{list_id}/items"),
+            Some(&token),
+            Some(json!({
+                "title": "Нельзя напоминать",
+                "remind_at": remind_at,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for list {list_id}: {body}"
+        );
+    }
+}
