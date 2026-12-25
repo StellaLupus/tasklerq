@@ -1954,3 +1954,43 @@ async fn snooze_from_a_batch_does_not_record_a_replaced_message() {
         "the batch message must stay in the chat"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_snooze_all_skips_muted_task_without_creating_snooze() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = bot.now.with_timezone(&moscow).date_naive();
+    let morning = local_utc(moscow, day, 8, 0);
+    let due = local_utc(moscow, day, 9, 0);
+
+    let muted = create_task(&db.pool, &household, "Заглушённая", due, None).await;
+    let active = create_task(&db.pool, &household, "Обычная", due, None).await;
+    deferred_reminder(&db.pool, &household, muted.id, due, morning).await;
+    deferred_reminder(&db.pool, &household, active.id, due, morning).await;
+
+    tick_and_deliver(&mut bot, &db.pool, morning).await;
+    let (message_id, html) = bot.latest();
+
+    // После доставки сводного задача переведена в Mute.
+    sqlx::query("UPDATE items SET reminder_mode = 'mute' WHERE id = $1")
+        .bind(muted.id)
+        .execute(&db.pool)
+        .await
+        .expect("mute task");
+
+    let snooze_all = button_of(&html, "Отложить все на час");
+    bot.press_data(&snooze_all, message_id).await;
+
+    assert!(
+        snooze_rows(&db.pool, muted.id).await.is_empty(),
+        "batch_snooze_all must not create a snooze for a muted task"
+    );
+    assert_eq!(
+        snooze_rows(&db.pool, active.id).await.len(),
+        1,
+        "batch_snooze_all must still snooze non-muted tasks"
+    );
+}

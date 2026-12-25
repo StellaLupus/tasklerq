@@ -169,11 +169,6 @@ impl PreparedRelease {
     pub fn notifications(&self) -> usize {
         self.prepared.notifications()
     }
-
-    /// Выпускать нечего.
-    pub fn is_empty(&self) -> bool {
-        self.notifications() == 0
-    }
 }
 
 /// Собрать одно сводное сообщение на получателя из отложенных доставок.

@@ -24,6 +24,7 @@ use crate::domain::recurrence::resolve_local;
 use crate::domain::search::{
     AssigneeFilter, BuiltInPreset, DuePreset, FilterSpec, SavedViewScope, SearchSort, StatusQuery,
 };
+use crate::domain::settings::ReminderMinPriority;
 use crate::domain::shopping::ShoppingSortMode;
 use crate::domain::validation::MAX_INPUT_QUANTITY;
 use crate::telegram::rich::{Button, View, button};
@@ -309,7 +310,26 @@ pub enum Screen {
     Danger,
     /// Настройки уведомлений.
     Notifications,
-    /// Выбор за сколько напоминать о сроке.
+    /// Настройки напоминаний о сроках (глубина 4).
+    ReminderSettings,
+    /// Выбор смещений напоминаний для задач или событий (глубина 5).
+    ReminderOffsets {
+        /// Цель: задачи или события.
+        target: ReminderOffsetTarget,
+    },
+    /// Настройки повторов просроченных задач (глубина 5).
+    OverdueSettings,
+    /// Настройки утренней и вечерней сводок (глубина 4).
+    DigestSettings,
+    /// Выбор сохранённого вида для сводки (глубина 5).
+    DigestViewPicker {
+        /// Страница с нуля.
+        #[serde(default)]
+        page: usize,
+    },
+    /// Настройки тихих часов (глубина 4).
+    QuietSettings,
+    /// Выбор за сколько напоминать о сроке (алиас для открытых сессий).
     LeadTime,
     /// Выбор часового пояса.
     Timezones,
@@ -487,9 +507,17 @@ impl Screen {
             | Self::Family
             | Self::Integrations { .. }
             | Self::Journal { .. } => 3,
-            Self::LeadTime | Self::Timezones | Self::ConfirmLeave => 4,
+            Self::LeadTime
+            | Self::ReminderSettings
+            | Self::DigestSettings
+            | Self::QuietSettings
+            | Self::Timezones
+            | Self::ConfirmLeave => 4,
             Self::Member { .. } | Self::Invites | Self::ConfirmRevokeToken { .. } => 4,
-            Self::ConfirmRemove { .. }
+            Self::ReminderOffsets { .. }
+            | Self::OverdueSettings
+            | Self::DigestViewPicker { .. }
+            | Self::ConfirmRemove { .. }
             | Self::ConfirmTransfer { .. }
             | Self::InviteCreated { .. } => 5,
         }
@@ -532,6 +560,17 @@ impl Screen {
             Self::Profile => "Профиль",
             Self::Danger => "Опасное",
             Self::Notifications => "Уведомления",
+            Self::ReminderSettings => "Напоминания",
+            Self::ReminderOffsets {
+                target: ReminderOffsetTarget::Tasks,
+            } => "Смещения задач",
+            Self::ReminderOffsets {
+                target: ReminderOffsetTarget::Events,
+            } => "Смещения событий",
+            Self::OverdueSettings => "Просроченные",
+            Self::DigestSettings => "Сводки",
+            Self::DigestViewPicker { .. } => "Вид сводки",
+            Self::QuietSettings => "Тихие часы",
             Self::LeadTime => "Время напоминания",
             Self::Timezones => "Часовой пояс",
             Self::Family => "Семья",
@@ -624,7 +663,14 @@ impl Screen {
             | Self::Journal { .. }
             | Self::Profile
             | Self::Danger => vec!["Настройки"],
-            Self::LeadTime => vec!["Настройки", "Уведомления"],
+            Self::LeadTime
+            | Self::ReminderSettings
+            | Self::DigestSettings
+            | Self::QuietSettings => vec!["Настройки", "Уведомления"],
+            Self::ReminderOffsets { .. } | Self::OverdueSettings => {
+                vec!["Настройки", "Уведомления", "Напоминания"]
+            }
+            Self::DigestViewPicker { .. } => vec!["Настройки", "Уведомления", "Сводки"],
             Self::Timezones => vec!["Настройки", "Профиль"],
             Self::ConfirmLeave => vec!["Настройки", "Опасное"],
             Self::Member { .. } | Self::Invites => vec!["Настройки", "Семья"],
@@ -1479,7 +1525,11 @@ pub enum Action {
     /// Открыть форму переименования профиля.
     RenameStart,
     /// Открыть форму ввода времени напоминания.
-    LeadStart,
+    LeadStart {
+        /// Цель: задачи или события (по умолчанию задачи для старых токенов).
+        #[serde(default)]
+        target: ReminderOffsetTarget,
+    },
     /// Открыть форму ввода времени настройки уведомлений.
     TimeStart {
         /// Какое время редактируется.
@@ -1494,11 +1544,48 @@ pub enum Action {
     Toggle {
         /// Настройка.
         setting: Setting,
+        /// Экран возврата (по умолчанию выбирается по настройке).
+        #[serde(default)]
+        back: Option<Box<Screen>>,
     },
-    /// Выбрать время напоминания.
+    /// Выбрать время напоминания (устаревший токен открытой сессии).
     SetLead {
         /// Минут до срока.
         minutes: u16,
+    },
+    /// Переключить пресет смещения напоминаний для задач или событий.
+    ToggleReminderOffset {
+        /// Цель: задачи или события.
+        target: ReminderOffsetTarget,
+        /// Смещение в минутах.
+        minutes: u16,
+    },
+    /// Сбросить смещения событий к наследованию от задач (`[]`).
+    ResetEventOffsets,
+    /// Задать минимальный приоритет задач для напоминаний.
+    SetReminderMinPriority {
+        /// Порог приоритета.
+        priority: ReminderMinPriority,
+    },
+    /// Задать интервал повтора просроченных задач (часы).
+    SetOverdueRepeatHours {
+        /// Интервал в часах (`4 | 12 | 24`).
+        hours: u16,
+    },
+    /// Задать максимальное число повторов просроченных задач (`1..=3`).
+    SetOverdueRepeatMax {
+        /// Максимум повторов.
+        max: u8,
+    },
+    /// Задать минимальный приоритет задач для повторов просроченных.
+    SetOverdueMinPriority {
+        /// Порог приоритета.
+        priority: ReminderMinPriority,
+    },
+    /// Выбрать сохранённый вид для сводки (`None` — стандартная сводка).
+    SetDigestView {
+        /// Идентификатор сохранённого вида.
+        view_id: Option<Uuid>,
     },
     /// Создать приглашение.
     InviteCreate,
@@ -1828,20 +1915,41 @@ pub enum ShoppingTextTarget {
     RenameStore(Uuid),
 }
 
+/// Цель настройки смещений напоминаний (задачи или события).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderOffsetTarget {
+    /// Смещения для задач.
+    #[default]
+    Tasks,
+    /// Смещения для событий.
+    Events,
+}
+
 /// Настройка, которую можно переключить.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Setting {
     /// Напоминания.
     Reminders,
+    /// Напоминание накануне для вседневных задач и событий.
+    AllDayEve,
+    /// Повторные напоминания по просроченным задачам.
+    OverdueRepeat,
     /// Утренняя сводка.
     Digest,
     /// Состав утренней сводки.
     DigestScope,
+    /// Пропускать пустую сводку.
+    DigestSkipEmpty,
+    /// Вечерняя сводка на завтра.
+    EveningDigest,
     /// Уведомления о назначении.
     Assignment,
     /// Тихие часы.
     QuietHours,
+    /// Срочные задачи обходят тихие часы.
+    UrgentBypassQuietHours,
 }
 
 /// Время настройки уведомлений, которое вводится текстом.
@@ -1850,8 +1958,12 @@ pub enum Setting {
 pub enum TimeField {
     /// Время утренней сводки.
     Digest,
+    /// Время вечерней сводки.
+    EveningDigest,
     /// Время вседневного напоминания.
     AllDay,
+    /// Время напоминания накануне для вседневных задач/событий.
+    AllDayEve,
     /// Начало тихих часов.
     QuietStart,
     /// Конец тихих часов.
@@ -2221,7 +2333,11 @@ pub enum Form {
     /// Подтверждение удаления household названием.
     DeleteHousehold,
     /// Своё время напоминания в минутах.
-    Lead,
+    Lead {
+        /// Цель: задачи или события (`Tasks` по умолчанию для старых `conversation_states`).
+        #[serde(default)]
+        target: ReminderOffsetTarget,
+    },
     /// Время настройки уведомлений в формате `HH:MM`.
     Time {
         /// Какое время редактируется.
@@ -2584,7 +2700,7 @@ impl Form {
             Self::BulkSelect(_) => "bulk_select",
             Self::Rename => "rename",
             Self::DeleteHousehold => "delete_household",
-            Self::Lead => "lead",
+            Self::Lead { .. } => "lead",
             Self::Time { .. } => "time",
             Self::DraftTime { .. } => "draft_time",
             Self::DraftDue { .. } => "draft_due",
@@ -3082,6 +3198,17 @@ mod tests {
                 from_lists: false,
             },
             Screen::Notifications,
+            Screen::ReminderSettings,
+            Screen::ReminderOffsets {
+                target: ReminderOffsetTarget::Tasks,
+            },
+            Screen::ReminderOffsets {
+                target: ReminderOffsetTarget::Events,
+            },
+            Screen::OverdueSettings,
+            Screen::DigestSettings,
+            Screen::DigestViewPicker { page: 0 },
+            Screen::QuietSettings,
             Screen::LeadTime,
             Screen::Profile,
             Screen::Danger,
@@ -3128,6 +3255,73 @@ mod tests {
                 "each deep level needs a parent: {screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn old_onboarding_and_lead_forms_deserialize_with_defaults() {
+        let form: Form = serde_json::from_value(json!({"form": "lead"})).expect("legacy lead form");
+        assert_eq!(
+            form,
+            Form::Lead {
+                target: ReminderOffsetTarget::Tasks
+            }
+        );
+
+        let lead_start: Action =
+            serde_json::from_value(json!({"a": "lead_start"})).expect("legacy lead_start action");
+        assert_eq!(
+            lead_start,
+            Action::LeadStart {
+                target: ReminderOffsetTarget::Tasks
+            }
+        );
+
+        let toggle: Action =
+            serde_json::from_value(json!({"a": "toggle", "setting": "quiet_hours"}))
+                .expect("legacy toggle action");
+        assert_eq!(
+            toggle,
+            Action::Toggle {
+                setting: Setting::QuietHours,
+                back: None,
+            }
+        );
+    }
+
+    #[test]
+    fn notification_subscreens_have_expected_depth_and_parents() {
+        assert_eq!(Screen::ReminderSettings.depth(), 4);
+        assert_eq!(
+            Screen::ReminderSettings.parents(),
+            vec!["Настройки", "Уведомления"]
+        );
+        assert_eq!(Screen::DigestSettings.depth(), 4);
+        assert_eq!(
+            Screen::DigestSettings.parents(),
+            vec!["Настройки", "Уведомления"]
+        );
+        assert_eq!(Screen::QuietSettings.depth(), 4);
+        assert_eq!(
+            Screen::QuietSettings.parents(),
+            vec!["Настройки", "Уведомления"]
+        );
+
+        let tasks_offsets = Screen::ReminderOffsets {
+            target: ReminderOffsetTarget::Tasks,
+        };
+        assert_eq!(tasks_offsets.depth(), 5);
+        assert_eq!(
+            tasks_offsets.parents(),
+            vec!["Настройки", "Уведомления", "Напоминания"]
+        );
+        assert_eq!(Screen::OverdueSettings.depth(), 5);
+        assert_eq!(
+            Screen::OverdueSettings.parents(),
+            vec!["Настройки", "Уведомления", "Напоминания"]
+        );
+        let picker = Screen::DigestViewPicker { page: 0 };
+        assert_eq!(picker.depth(), 5);
+        assert_eq!(picker.parents(), vec!["Настройки", "Уведомления", "Сводки"]);
     }
 
     #[test]

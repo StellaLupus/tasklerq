@@ -14,8 +14,8 @@ use crate::storage::repositories::{admin_accounts, households, items, lists};
 use crate::telegram::views::{self, Lookup};
 
 use super::model::{
-    Editor, EditorTarget, FirstContactScreen, Form, ItemDraft, ItemSnapshot, Screen,
-    ShoppingTextTarget, Step, TimeField,
+    Editor, EditorTarget, FirstContactScreen, Form, ItemDraft, ItemSnapshot, ReminderOffsetTarget,
+    Screen, ShoppingTextTarget, Step, TimeField,
 };
 use super::{Ctx, Fail};
 
@@ -341,9 +341,9 @@ pub async fn start_delete_household(ctx: &mut Ctx<'_>) -> Result<(), Fail> {
 }
 
 /// Начать ввод своего времени напоминания.
-pub async fn start_lead(ctx: &mut Ctx<'_>) -> Result<(), Fail> {
+pub async fn start_lead(ctx: &mut Ctx<'_>, target: ReminderOffsetTarget) -> Result<(), Fail> {
     ctx.user()?;
-    open(ctx, Form::Lead).await
+    open(ctx, Form::Lead { target }).await
 }
 
 /// Начать ввод времени настройки уведомлений.

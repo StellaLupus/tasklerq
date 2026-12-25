@@ -9,7 +9,7 @@ use chrono_tz::Tz;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::models::{ItemStatus, ListKind};
+use crate::domain::models::{ItemReminderMode, ItemStatus, ListKind};
 use crate::jobs::keys::snooze_origin;
 use crate::storage::repositories::items;
 use crate::storage::repositories::notifications::{
@@ -20,9 +20,7 @@ use crate::telegram::ru;
 
 use super::super::model::{Action, SnoozeUntil, Ui};
 use super::super::{Ctx, Fail};
-use super::{
-    edit_notice, insert_snooze, open, snooze_time, title_spans, user_all_day_time, when_line,
-};
+use super::{edit_notice, insert_snooze, open, snooze_time, title_spans, when_line};
 
 /// Сколько блоков сводного сообщения помещается на страницу.
 pub const BATCH_PAGE_SIZE: usize = 5;
@@ -638,13 +636,16 @@ async fn snooze_batch_item(
         ctx.toast("Задача уже выполнена");
         return Ok(false);
     }
+    if item.reminder_mode == ItemReminderMode::Mute {
+        ctx.toast("Напоминания для этой задачи отключены");
+        return Ok(false);
+    }
     if version.is_some_and(|version| version != item.version) {
         ctx.toast("Задача уже изменилась");
         return Ok(false);
     }
 
-    let all_day_time = user_all_day_time(ctx);
-    let deliver_at = snooze_time(SnoozeUntil::OneHour, ctx.tz, ctx.now, &all_day_time)?;
+    let deliver_at = snooze_time(SnoozeUntil::OneHour, ctx.tz, ctx.now, "")?;
     let origin_key = snooze_origin(item.due_at, item.due_date);
     // Сводное сообщение snooze не удаляет: заменяемого сообщения нет.
     insert_snooze(ctx, item_id, &origin_key, deliver_at, batched, None).await?;

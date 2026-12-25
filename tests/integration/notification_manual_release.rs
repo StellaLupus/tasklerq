@@ -221,6 +221,7 @@ async fn moving_quiet_end_earlier_releases_deferred_immediately() {
     }
 
     open_notifications(&mut bot).await;
+    bot.press("Настроить тихие часы").await;
     bot.press("Конец тихих").await;
     bot.text("05:00").await;
 
@@ -273,6 +274,7 @@ async fn moving_quiet_end_later_keeps_deferred_until_the_new_end() {
     .expect("grouped snooze");
 
     open_notifications(&mut bot).await;
+    bot.press("Настроить тихие часы").await;
     let sent_before = bot.fake.sent().len();
     bot.press("Конец тихих").await;
     bot.text("09:00").await;
@@ -554,6 +556,7 @@ async fn snooze_not_released_before_its_own_time(move_quiet_start: bool) {
     open_notifications(&mut bot).await;
     let seq_before = outbox_seq_before(&bot).await;
     if move_quiet_start {
+        bot.press("Настроить тихие часы").await;
         bot.press("Начало тихих").await;
         bot.text("23:00").await;
     } else {
@@ -647,6 +650,7 @@ async fn shortening_quiet_hours_does_not_release_a_snooze_early() {
     // нет, но snooze со сроком 22:30 не должен переехать на конец интервала.
     bot.advance(local_utc(moscow, day, 21, 50) - bot.now);
     open_notifications(&mut bot).await;
+    bot.press("Настроить тихие часы").await;
     let seq_before = outbox_seq_before(&bot).await;
     bot.press("Начало тихих").await;
     bot.text("21:00").await;
@@ -720,6 +724,7 @@ async fn snooze_inside_the_new_quiet_interval_waits_for_its_end() {
     // 21:50–22:00: тихие часы сокращаются, срок snooze (21:55) внутри нового
     // интервала — он ждёт конца, но не раньше своего срока.
     open_notifications(&mut bot).await;
+    bot.press("Настроить тихие часы").await;
     bot.press("Начало тихих").await;
     bot.text("21:00").await;
     bot.press("Конец тихих").await;
@@ -2126,4 +2131,80 @@ async fn raising_priority_to_urgent_delivers_default_all_day_d0_and_d1_planned_d
             "item {item_id} must be delivered, not cancelled"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enabling_urgent_bypass_in_quiet_settings_releases_only_urgent_with_banner() {
+    let db = support::isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = local_today(&bot, moscow);
+    let at = local_utc(moscow, day, 6, 0);
+    bot.advance(at - bot.now);
+    quiet_settings(&db.pool, household.owner_id, true).await;
+
+    let due = local_utc(moscow, day, 9, 0);
+    let release_at = local_utc(moscow, day, 8, 0);
+    let urgent = create_task(&db.pool, &household, "Срочный звонок", due, None).await;
+    sqlx::query("UPDATE items SET priority = 'urgent'::item_priority WHERE id = $1")
+        .bind(urgent.id)
+        .execute(&db.pool)
+        .await
+        .expect("urgent priority");
+    let normal = create_task(&db.pool, &household, "Обычная задача", due, None).await;
+    deferred_reminder(&db.pool, &household, urgent.id, due, release_at).await;
+    deferred_reminder(&db.pool, &household, normal.id, due, release_at).await;
+    insert_digest_delivery(
+        &db.pool,
+        household.household_id,
+        household.owner_id,
+        &digest_occurrence_key(day),
+        release_at,
+        true,
+    )
+    .await;
+
+    open_notifications(&mut bot).await;
+    bot.press("Настроить тихие часы").await;
+    bot.assert_screen_contains("Настройки › Уведомления › Тихие часы");
+    bot.press("Срочные обходят тихие часы: Вкл").await;
+
+    let screen = bot.screen();
+    assert!(
+        screen.contains("Срочные обходят тихие часы — накопилось 1 уведомление"),
+        "{screen}"
+    );
+    let messages = bot.fake.messages(bot.chat);
+    assert!(
+        messages
+            .iter()
+            .any(|(_, html)| html.contains("Срочный звонок")),
+        "urgent notification must be released immediately: {messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|(_, html)| html.contains("Обычная задача") || html.contains("Доброе утро")),
+        "normal reminder and digest must remain deferred: {messages:?}"
+    );
+
+    let pending_normal: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE item_id = $1 AND status = 'pending' AND deferred",
+    )
+    .bind(normal.id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("pending normal");
+    assert_eq!(pending_normal, 1);
+
+    let pending_digest: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_deliveries
+         WHERE kind = 'digest' AND status = 'pending' AND deferred",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("pending digest");
+    assert_eq!(pending_digest, 1);
 }

@@ -10,7 +10,8 @@ use crate::telegram::views::{self, Lookup};
 
 use crate::telegram::bot::card::priority_label;
 use crate::telegram::bot::model::{
-    Action, Choice, Form, FormAct, ItemDraft, Screen, ShoppingTextTarget, Step, TimeField, Ui,
+    Action, Choice, Form, FormAct, ItemDraft, ReminderOffsetTarget, Screen, ShoppingTextTarget,
+    Step, TimeField, Ui,
 };
 use crate::telegram::bot::onboarding;
 use crate::telegram::bot::screens::{clip, nav_row};
@@ -108,9 +109,12 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
                 ))
                 .row(vec![cancel_button()]))
         }
-        Form::Lead => Ok(Ui::new()
-            .heading("За сколько минут напоминать?")
-            .text("Отправьте число от 5 до 1440.")
+        Form::Lead { target } => Ok(Ui::new()
+            .heading(match target {
+                ReminderOffsetTarget::Tasks => "За сколько минут напоминать о задаче?",
+                ReminderOffsetTarget::Events => "За сколько минут напоминать о событии?",
+            })
+            .text("Отправьте число от 5 до 10080 (7 дней).")
             .row(vec![cancel_button()])),
         Form::Time { field } => Ok(Ui::new()
             .heading(time_title(field))
@@ -147,8 +151,10 @@ pub async fn view(ctx: &mut Ctx<'_>) -> Result<Ui, Fail> {
 
 fn time_title(field: TimeField) -> &'static str {
     match field {
-        TimeField::Digest => "Во сколько присылать сводку?",
+        TimeField::Digest => "Во сколько присылать утреннюю сводку?",
+        TimeField::EveningDigest => "Во сколько присылать вечернюю сводку?",
         TimeField::AllDay => "Во сколько напоминать о задачах без времени?",
+        TimeField::AllDayEve => "Во сколько напоминать накануне?",
         TimeField::QuietStart => "Когда начинаются тихие часы?",
         TimeField::QuietEnd => "Когда заканчиваются тихие часы?",
     }

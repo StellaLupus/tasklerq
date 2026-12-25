@@ -126,6 +126,12 @@ impl TextRoute {
             | Screen::Profile
             | Screen::Danger
             | Screen::Notifications
+            | Screen::ReminderSettings
+            | Screen::ReminderOffsets { .. }
+            | Screen::OverdueSettings
+            | Screen::DigestSettings
+            | Screen::DigestViewPicker { .. }
+            | Screen::QuietSettings
             | Screen::LeadTime
             | Screen::Timezones
             | Screen::Family
@@ -535,6 +541,25 @@ mod tests {
             (Screen::Profile, None, None),
             (Screen::Danger, None, None),
             (Screen::Notifications, None, None),
+            (Screen::ReminderSettings, None, None),
+            (
+                Screen::ReminderOffsets {
+                    target: crate::telegram::bot::model::ReminderOffsetTarget::Tasks,
+                },
+                None,
+                None,
+            ),
+            (
+                Screen::ReminderOffsets {
+                    target: crate::telegram::bot::model::ReminderOffsetTarget::Events,
+                },
+                None,
+                None,
+            ),
+            (Screen::OverdueSettings, None, None),
+            (Screen::DigestSettings, None, None),
+            (Screen::DigestViewPicker { page: 0 }, None, None),
+            (Screen::QuietSettings, None, None),
             (Screen::LeadTime, None, None),
             (Screen::Timezones, None, None),
             (Screen::Family, None, None),
@@ -735,6 +760,12 @@ mod tests {
                 | Screen::Profile
                 | Screen::Danger
                 | Screen::Notifications
+                | Screen::ReminderSettings
+                | Screen::ReminderOffsets { .. }
+                | Screen::OverdueSettings
+                | Screen::DigestSettings
+                | Screen::DigestViewPicker { .. }
+                | Screen::QuietSettings
                 | Screen::LeadTime
                 | Screen::Timezones
                 | Screen::Family
