@@ -1340,6 +1340,9 @@ async fn run_action(
                 notify::digest_toggle(ctx, message_id, delivery_id, item_id, version).await
             }
         }
+        Action::DigestMore { view_id, fallback } => {
+            notify::digest_more(ctx, view_id, *fallback).await
+        }
 
         Action::BatchPage { batch_id, page } => {
             notify::batch_page(ctx, message_id, batch_id, page).await

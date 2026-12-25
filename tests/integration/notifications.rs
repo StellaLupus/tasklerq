@@ -769,7 +769,7 @@ async fn delivered_reminder(db: &TestDb, title: &str) -> (Harness, TestHousehold
 /// Нажать «Отложить на час» в напоминании и вернуть срок snooze-доставки.
 async fn snooze_reminder(bot: &mut Harness, pool: &PgPool, item_id: Uuid) -> DateTime<Utc> {
     let (message_id, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), message_id)
+    bot.press_data(&button_of(&html, "😴 1 ч"), message_id)
         .await;
     sqlx::query_scalar(
         "SELECT scheduled_at FROM notification_deliveries
@@ -8916,7 +8916,7 @@ async fn sync_closes_delivered_snooze_copy() {
     .await;
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (msg, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), msg).await;
+    bot.press_data(&button_of(&html, "😴 1 ч"), msg).await;
     let snooze_at = at + Duration::hours(1);
     bot.advance(Duration::hours(1));
     scheduler(&db.pool)
@@ -9014,7 +9014,7 @@ async fn sync_redraws_snoozed_message_before_snooze_delivery() {
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (msg, html) = bot.latest();
     // «😴 Напомню …»: snooze-доставка ещё не доставлена.
-    bot.press_data(&button_of(&html, "на час"), msg).await;
+    bot.press_data(&button_of(&html, "😴 1 ч"), msg).await;
     assert!(
         message_html(&bot, msg).contains("😴 Напомню"),
         "{}",
@@ -9740,7 +9740,7 @@ async fn sync_does_not_close_snooze_copy_of_a_different_occurrence() {
     .await;
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (msg, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), msg).await;
+    bot.press_data(&button_of(&html, "😴 1 ч"), msg).await;
     let snooze_at = at + Duration::hours(1);
     bot.advance(Duration::hours(1));
     scheduler(&db.pool)
@@ -11558,7 +11558,7 @@ async fn sync_does_not_close_reminder_or_snooze_when_assignee_removed() {
         .find(|(_, html)| html.contains("Snooze Пети"))
         .cloned()
         .expect("snooze source message");
-    bot.press_data(&button_of(&snooze_src_html, "на час"), snooze_src_msg)
+    bot.press_data(&button_of(&snooze_src_html, "😴 1 ч"), snooze_src_msg)
         .await;
     let snooze_at = at + Duration::hours(1);
     tick_and_deliver(&mut bot, &db.pool, snooze_at).await;
@@ -12891,4 +12891,97 @@ async fn digest_skip_empty_preserves_previous_digest_and_sync_while_manual_ignor
     let manual_html = htmls.last().expect("manual html");
     assert!(manual_html.contains("☀️ На сегодня ·"), "{manual_html}");
     assert!(manual_html.contains("День свободен."), "{manual_html}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_day_reminders_deferred_past_midnight_adjust_heading() {
+    let db = support::isolated_db().await;
+    let household = household_without_digest(&db).await;
+    let moscow = chrono_tz::Europe::Moscow;
+    let day = NaiveDate::from_ymd_opt(2026, 11, 20).expect("day");
+    let next_day = day + Duration::days(1);
+    set_household_timezone(&db.pool, household.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db.pool, household.owner_id, "Europe/Moscow").await;
+
+    // 1. `#d0` на `day` в 23:00 (внутри тихих часов 22:00–08:00) → уходит
+    //    на следующий день в 08:00 с заголовком «⏰ Пора» (а не «⏰ Сегодня»).
+    set_notifications(
+        &db.pool,
+        household.owner_id,
+        json!({
+            "reminders_enabled": true,
+            "all_day_time": "23:00",
+            "all_day_eve_enabled": false,
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00",
+            "digest_enabled": false,
+        }),
+    )
+    .await;
+    let d0_task = create_all_day_task(&db, &household, "Вчерашняя задача", day, None).await;
+    let sched1 = scheduler(&db.pool);
+    sched1
+        .tick(local_utc(moscow, day, 23, 5))
+        .await
+        .expect("plan d0 in quiet hours");
+    sched1
+        .tick(local_utc(moscow, next_day, 8, 0))
+        .await
+        .expect("deliver deferred d0");
+
+    let chat = chat_id(&db.pool, household.owner_id).await;
+    let htmls = messages(&db.pool, chat).await;
+    assert_eq!(htmls.len(), 1, "{htmls:?}");
+    assert!(htmls[0].contains("Вчерашняя задача"), "{}", htmls[0]);
+    assert!(
+        htmls[0].contains("⏰ Пора"),
+        "deferred #d0 after midnight must say ⏰ Пора, not ⏰ Сегодня: {}",
+        htmls[0]
+    );
+    assert!(!htmls[0].contains("⏰ Сегодня"), "{}", htmls[0]);
+    let _ = d0_task;
+
+    // 2. `#d1` (накануне) для `next_day` в 23:00 (тихие часы 22:00–08:00) →
+    //    уходит в `next_day` 08:00 с заголовком «⏰ Сегодня» (а не «⏰ Завтра»).
+    let db2 = support::isolated_db().await;
+    let h2 = household_without_digest(&db2).await;
+    set_household_timezone(&db2.pool, h2.household_id, "Europe/Moscow").await;
+    set_user_timezone(&db2.pool, h2.owner_id, "Europe/Moscow").await;
+    set_notifications(
+        &db2.pool,
+        h2.owner_id,
+        json!({
+            "reminders_enabled": true,
+            "all_day_time": "12:00",
+            "all_day_eve_enabled": true,
+            "all_day_eve_time": "23:00",
+            "quiet_hours_enabled": true,
+            "quiet_start": "22:00",
+            "quiet_end": "08:00",
+            "digest_enabled": false,
+        }),
+    )
+    .await;
+    create_all_day_task(&db2, &h2, "Сегодняшняя задача", next_day, None).await;
+    let sched2 = scheduler(&db2.pool);
+    sched2
+        .tick(local_utc(moscow, day, 23, 5))
+        .await
+        .expect("plan d1 in quiet hours");
+    sched2
+        .tick(local_utc(moscow, next_day, 8, 0))
+        .await
+        .expect("deliver deferred d1");
+
+    let chat2 = chat_id(&db2.pool, h2.owner_id).await;
+    let htmls2 = messages(&db2.pool, chat2).await;
+    assert_eq!(htmls2.len(), 1, "{htmls2:?}");
+    assert!(htmls2[0].contains("Сегодняшняя задача"), "{}", htmls2[0]);
+    assert!(
+        htmls2[0].contains("⏰ Сегодня"),
+        "deferred #d1 after midnight on due_date must say ⏰ Сегодня, not ⏰ Завтра: {}",
+        htmls2[0]
+    );
+    assert!(!htmls2[0].contains("⏰ Завтра"), "{}", htmls2[0]);
 }

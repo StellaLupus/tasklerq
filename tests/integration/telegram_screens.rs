@@ -2594,6 +2594,7 @@ async fn notification_actions_are_idempotent() {
         tz,
         bot.now,
         notify::ReminderHeading::InMinutes(15),
+        "09:00",
     );
     {
         let mut conn = db.pool.acquire().await.expect("conn");
@@ -2630,7 +2631,7 @@ async fn notification_actions_are_idempotent() {
     let done = button_of("Выполнено");
 
     // Отложить: исходное сообщение обновляется, а доставку создаёт планировщик.
-    let snooze = button_of("на час");
+    let snooze = button_of("😴 1 ч");
     bot.press_data(&snooze, notice_id).await;
     bot.assert_latest_contains("Напомню");
     let scheduled: i64 = sqlx::query_scalar(
@@ -3870,6 +3871,7 @@ async fn action_labels_do_not_say_gotovo() {
         tz,
         bot.now,
         notify::ReminderHeading::InMinutes(15),
+        "09:00",
     );
     let entries = [BatchEntry {
         item_id: task.id,

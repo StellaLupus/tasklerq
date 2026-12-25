@@ -960,6 +960,7 @@ pub(crate) fn reminder_heading(row: &NoticeRow, now: DateTime<Utc>) -> notify::R
     if row.is_snooze() {
         return notify::ReminderHeading::Now;
     }
+    let today = now.with_timezone(&row.timezone()).date_naive();
     match parse_reminder_key(&row.occurrence_key) {
         Some(ReminderKey::TimedOffset { due_at, .. } | ReminderKey::LegacyTimed { due_at }) => {
             if row.item_due_at != Some(due_at) || row.item_due_date.is_some() {
@@ -975,7 +976,8 @@ pub(crate) fn reminder_heading(row: &NoticeRow, now: DateTime<Utc>) -> notify::R
             }
         }
         Some(ReminderKey::AllDayInDay { due_date, .. }) => {
-            if row.item_due_date == Some(due_date) && row.item_due_at.is_none() {
+            if row.item_due_date == Some(due_date) && row.item_due_at.is_none() && due_date == today
+            {
                 notify::ReminderHeading::Today
             } else {
                 notify::ReminderHeading::Now
@@ -983,7 +985,13 @@ pub(crate) fn reminder_heading(row: &NoticeRow, now: DateTime<Utc>) -> notify::R
         }
         Some(ReminderKey::AllDayEve { due_date }) => {
             if row.item_due_date == Some(due_date) && row.item_due_at.is_none() {
-                notify::ReminderHeading::Tomorrow
+                if due_date == today + Duration::days(1) {
+                    notify::ReminderHeading::Tomorrow
+                } else if due_date == today {
+                    notify::ReminderHeading::Today
+                } else {
+                    notify::ReminderHeading::Now
+                }
             } else {
                 notify::ReminderHeading::Now
             }
@@ -1024,7 +1032,15 @@ pub(crate) async fn reminder_message(
         return Ok(None);
     };
     let heading = reminder_heading(row, now);
-    let ui = notify::reminder_ui(&item, &list, row.timezone(), now, heading);
+    let settings = row.settings();
+    let ui = notify::reminder_ui(
+        &item,
+        &list,
+        row.timezone(),
+        now,
+        heading,
+        &settings.all_day_time,
+    );
     notify::render_notice(conn, telegram_user_id, row.household_id, &ui, now)
         .await
         .map(Some)

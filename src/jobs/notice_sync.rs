@@ -532,13 +532,17 @@ async fn maybe_return(
     outbox::cancel_scheduled_deletes(conn, chat_id, message_id, now).await?;
     let ui = match notice.kind {
         NotificationKind::Assignment => notify::assignment_ui(&item, &list, notice.timezone(), now),
-        _ => notify::reminder_ui(
-            &item,
-            &list,
-            notice.timezone(),
-            now,
-            super::scheduler::reminder_heading(notice, now),
-        ),
+        _ => {
+            let settings = notice.settings();
+            notify::reminder_ui(
+                &item,
+                &list,
+                notice.timezone(),
+                now,
+                super::scheduler::reminder_heading(notice, now),
+                &settings.all_day_time,
+            )
+        }
     };
     let html = notify::render_notice(conn, telegram_user_id, notice.household_id, &ui, now).await?;
     outbox::enqueue(

@@ -12,14 +12,14 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::models::{Item, ItemStatus, List, ListKind, User};
+use crate::domain::models::{Item, ItemReminderMode, ItemStatus, List, ListKind, User};
 use crate::domain::recurrence::resolve_local;
-use crate::domain::settings::DigestScope;
+use crate::domain::settings::{DigestScope, NotificationSettings, parse_hhmm};
 use crate::jobs::digest::DigestSection;
 use crate::jobs::keys::snooze_origin;
 use crate::storage::repositories::items::completions;
 use crate::storage::repositories::notifications::{self, NewDelivery, NotificationKind};
-use crate::storage::repositories::{items, lists};
+use crate::storage::repositories::{items, lists, saved_views};
 use crate::telegram::callbacks::Scope;
 use crate::telegram::outbox::{self, Outgoing};
 use crate::telegram::rich::{Block, Span, button};
@@ -37,8 +37,13 @@ pub use batch::{
     batch_ui,
 };
 
-/// Час, на который переносится напоминание «до завтра».
-const MORNING: (u32, u32) = (9, 0);
+/// Пользовательское время вседневных напоминаний из настроек участника.
+pub(super) fn user_all_day_time(ctx: &Ctx<'_>) -> String {
+    ctx.user
+        .as_ref()
+        .map(|user| NotificationSettings::from_settings(&user.settings).all_day_time)
+        .unwrap_or_else(|| NotificationSettings::default().all_day_time)
+}
 
 /// Строка «срок · список» для уведомления или блока сводного сообщения.
 pub(crate) fn when_line(
@@ -115,6 +120,7 @@ pub fn reminder_ui(
     tz: Tz,
     now: DateTime<Utc>,
     heading: ReminderHeading,
+    all_day_time: &str,
 ) -> Ui {
     let heading = heading.text();
     if list.kind == ListKind::Events {
@@ -140,7 +146,7 @@ pub fn reminder_ui(
                 Action::NoticeOpen { item_id: item.id },
             )]);
     }
-    Ui::new()
+    let ui = Ui::new()
         .heading(heading)
         .spans(title_spans(&item.title))
         .text(when_line(item.due_at, item.due_date, &list.name, tz, now))
@@ -152,27 +158,49 @@ pub fn reminder_ui(
                     version: item.version,
                 },
             ),
-            button(
-                "😴 Отложить на час",
-                Action::Snooze {
-                    item_id: item.id,
-                    until: SnoozeUntil::OneHour,
-                    version: Some(item.version),
-                },
-            ),
-        ])
-        .row(vec![
-            button(
-                "📅 Завтра в 09:00",
-                Action::Snooze {
-                    item_id: item.id,
-                    until: SnoozeUntil::TomorrowMorning,
-                    version: Some(item.version),
-                },
-            ),
             button("📋 Открыть", Action::NoticeOpen { item_id: item.id }),
-        ])
-        .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
+            button(ru::DISMISS_BUTTON, Action::NoticeClose),
+        ]);
+    if item.reminder_mode == ItemReminderMode::Mute {
+        return ui;
+    }
+    let morning_label = parse_hhmm(all_day_time, "all-day reminder time")
+        .map(|time| time.format("%H:%M").to_string())
+        .unwrap_or_else(|_| NotificationSettings::default().all_day_time);
+    ui.row(vec![
+        button(
+            "😴 15 мин",
+            Action::Snooze {
+                item_id: item.id,
+                until: SnoozeUntil::FifteenMinutes,
+                version: Some(item.version),
+            },
+        ),
+        button(
+            "😴 1 ч",
+            Action::Snooze {
+                item_id: item.id,
+                until: SnoozeUntil::OneHour,
+                version: Some(item.version),
+            },
+        ),
+        button(
+            "😴 3 ч",
+            Action::Snooze {
+                item_id: item.id,
+                until: SnoozeUntil::ThreeHours,
+                version: Some(item.version),
+            },
+        ),
+    ])
+    .row(vec![button(
+        format!("📅 Завтра в {morning_label}"),
+        Action::Snooze {
+            item_id: item.id,
+            until: SnoozeUntil::TomorrowMorning,
+            version: Some(item.version),
+        },
+    )])
 }
 
 /// Уведомление о назначении.
@@ -288,6 +316,10 @@ pub struct DigestView {
     pub day: NaiveDate,
     /// Целевой день сводки (`day` для утренней/ручной, `day + 1` для вечерней).
     pub target_day: NaiveDate,
+    /// Сводка собрана по сохранённому виду (`kind != Evening && digest_view_id.is_some()`).
+    /// Сохраняется даже после удаления вида, чтобы доставленная сводка не меняла
+    /// фильтр состава, метки исполнителя и единый список строк.
+    pub from_saved_view: bool,
     /// Привязанный сохранённый вид `(id, name)` для утренней/ручной сводки.
     pub saved_view: Option<(Uuid, String)>,
     /// Пояс получателя для подписей сроков.
@@ -396,7 +428,7 @@ fn digest_open_label(line: &DigestViewLine, view: &DigestView) -> String {
     }
     // Для сводки по сохранённому виду используем метки `DigestScope::All`,
     // чтобы «👤 Имя» не скрывалось на семейном виде при включённом `Mine`.
-    let effective_scope = if view.saved_view.is_some() {
+    let effective_scope = if view.from_saved_view {
         DigestScope::All
     } else {
         view.scope
@@ -480,7 +512,7 @@ pub fn digest_ui(view: &DigestView) -> Ui {
         }
 
         let shown = visible.len().min(MAX_LINES);
-        let show_sections = view.saved_view.is_none();
+        let show_sections = !view.from_saved_view;
         let mut section: Option<&str> = None;
         let mut texts: Vec<String> = Vec::new();
         for line in &visible[..shown] {
@@ -598,7 +630,19 @@ pub fn digest_ui(view: &DigestView) -> Ui {
                 page: 0,
             }
         };
-        row.push(back_button("Показать ещё", target));
+        if view.kind != DigestKind::Evening
+            && let Some((view_id, _)) = view.saved_view
+        {
+            row.push(button(
+                "Показать ещё",
+                Action::DigestMore {
+                    view_id,
+                    fallback: Box::new(target),
+                },
+            ));
+        } else {
+            row.push(back_button("Показать ещё", target));
+        }
     }
     ui.row(row)
         .row(vec![button(ru::DISMISS_BUTTON, Action::NoticeClose)])
@@ -836,7 +880,15 @@ async fn show_done(
 async fn show_current(ctx: &mut Ctx<'_>, message_id: i64, item_id: Uuid) -> Result<(), Fail> {
     match load(ctx, item_id).await? {
         Some((item, list)) if item.status == ItemStatus::Open => {
-            let ui = reminder_ui(&item, &list, ctx.tz, ctx.now, ReminderHeading::Now);
+            let all_day_time = user_all_day_time(ctx);
+            let ui = reminder_ui(
+                &item,
+                &list,
+                ctx.tz,
+                ctx.now,
+                ReminderHeading::Now,
+                &all_day_time,
+            );
             edit_notice(ctx, message_id, &ui).await
         }
         Some((item, list)) => show_done(ctx, message_id, &item, list.id, None).await,
@@ -1137,6 +1189,19 @@ async fn redraw_digest(ctx: &mut Ctx<'_>, message_id: i64, delivery_id: Uuid) ->
     Ok(())
 }
 
+/// «Показать ещё» в сводке по сохранённому виду: проверяет видимость вида в
+/// момент клика и открывает `Screen::SavedView { view_id, page: 0 }` либо
+/// `fallback` без ошибки и без экрана «Вид не найден».
+pub async fn digest_more(ctx: &mut Ctx<'_>, view_id: Uuid, fallback: Screen) -> Result<(), Fail> {
+    let household_id = ctx.household()?.id;
+    let user_id = ctx.user()?.id;
+    match saved_views::get_visible(&mut *ctx.conn, household_id, view_id, Some(user_id)).await {
+        Ok(_) => ctx.present(Screen::SavedView { view_id, page: 0 }).await,
+        Err(DomainError::NotFound) => ctx.present(fallback).await,
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// «Открыть» из уведомления: карточка задачи в экране навигации.
 pub(super) async fn open(ctx: &mut Ctx<'_>, message_id: i64, item_id: Uuid) -> Result<(), Fail> {
     if load(ctx, item_id).await?.is_none() {
@@ -1198,13 +1263,21 @@ pub(super) fn snooze_time(
     until: SnoozeUntil,
     tz: Tz,
     now: DateTime<Utc>,
+    all_day_time: &str,
 ) -> Result<DateTime<Utc>, DomainError> {
     let at = match until {
+        SnoozeUntil::FifteenMinutes => now + Duration::minutes(15),
         SnoozeUntil::OneHour => now + Duration::hours(1),
+        SnoozeUntil::ThreeHours => now + Duration::hours(3),
         SnoozeUntil::TomorrowMorning => {
             let tomorrow = now.with_timezone(&tz).date_naive() + Duration::days(1);
-            let morning =
-                NaiveTime::from_hms_opt(MORNING.0, MORNING.1, 0).unwrap_or(NaiveTime::MIN);
+            let morning = parse_hhmm(all_day_time, "all-day reminder time").unwrap_or_else(|_| {
+                parse_hhmm(
+                    &NotificationSettings::default().all_day_time,
+                    "all-day reminder time",
+                )
+                .unwrap_or(NaiveTime::MIN)
+            });
             resolve_local(tz, tomorrow, morning)?
         }
     };
@@ -1277,12 +1350,20 @@ pub async fn snooze(
     until: SnoozeUntil,
     version: Option<i32>,
 ) -> Result<(), Fail> {
-    let Some((item, _)) = load(ctx, item_id).await? else {
+    let Some((item, list)) = load(ctx, item_id).await? else {
         ctx.toast("Задача больше недоступна");
         return show_current(ctx, message_id, item_id).await;
     };
+    if list.kind == ListKind::Events {
+        ctx.toast("Событие нельзя отложить");
+        return show_current(ctx, message_id, item_id).await;
+    }
     if item.status == ItemStatus::Done {
         ctx.toast("Задача уже выполнена");
+        return show_current(ctx, message_id, item_id).await;
+    }
+    if item.reminder_mode == ItemReminderMode::Mute {
+        ctx.toast("Напоминания для этой задачи отключены");
         return show_current(ctx, message_id, item_id).await;
     }
     if version.is_some_and(|version| version != item.version) {
@@ -1290,7 +1371,8 @@ pub async fn snooze(
         return show_current(ctx, message_id, item_id).await;
     }
 
-    let deliver_at = snooze_time(until, ctx.tz, ctx.now)?;
+    let all_day_time = user_all_day_time(ctx);
+    let deliver_at = snooze_time(until, ctx.tz, ctx.now, &all_day_time)?;
     let origin_key = snooze_origin(item.due_at, item.due_date);
     insert_snooze(
         ctx,
@@ -1327,18 +1409,31 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 10, 30, 20, 30, 0).unwrap();
 
         assert_eq!(
-            snooze_time(SnoozeUntil::OneHour, tz, now).expect("time"),
+            snooze_time(SnoozeUntil::FifteenMinutes, tz, now, "09:00").expect("time"),
+            Utc.with_ymd_and_hms(2026, 10, 30, 20, 45, 0).unwrap()
+        );
+        assert_eq!(
+            snooze_time(SnoozeUntil::OneHour, tz, now, "09:00").expect("time"),
             Utc.with_ymd_and_hms(2026, 10, 30, 21, 30, 0).unwrap()
+        );
+        assert_eq!(
+            snooze_time(SnoozeUntil::ThreeHours, tz, now, "09:00").expect("time"),
+            Utc.with_ymd_and_hms(2026, 10, 30, 23, 30, 0).unwrap()
         );
         // 20:30 UTC — 23:30 30 октября в Москве, «завтра» — 31 октября, 09:00.
         assert_eq!(
-            snooze_time(SnoozeUntil::TomorrowMorning, tz, now).expect("time"),
+            snooze_time(SnoozeUntil::TomorrowMorning, tz, now, "09:00").expect("time"),
             Utc.with_ymd_and_hms(2026, 10, 31, 6, 0, 0).unwrap()
+        );
+        // Пользовательский `all_day_time = "08:00"` — 31 октября, 08:00 МСК (05:00 UTC).
+        assert_eq!(
+            snooze_time(SnoozeUntil::TomorrowMorning, tz, now, "08:00").expect("time"),
+            Utc.with_ymd_and_hms(2026, 10, 31, 5, 0, 0).unwrap()
         );
         // 22:30 UTC — уже 01:30 31 октября в Москве, «завтра» — 1 ноября.
         let late = Utc.with_ymd_and_hms(2026, 10, 30, 22, 30, 0).unwrap();
         assert_eq!(
-            snooze_time(SnoozeUntil::TomorrowMorning, tz, late).expect("time"),
+            snooze_time(SnoozeUntil::TomorrowMorning, tz, late, "09:00").expect("time"),
             Utc.with_ymd_and_hms(2026, 11, 1, 6, 0, 0).unwrap()
         );
     }
@@ -1349,9 +1444,24 @@ mod tests {
         let now =
             Utc.with_ymd_and_hms(2026, 10, 30, 20, 30, 0).unwrap() + Duration::milliseconds(750);
 
-        let at = snooze_time(SnoozeUntil::OneHour, tz, now).expect("time");
-        assert_eq!(at.timestamp_subsec_nanos(), 0);
-        assert_eq!(at, Utc.with_ymd_and_hms(2026, 10, 30, 21, 30, 0).unwrap());
+        for (until, expected) in [
+            (
+                SnoozeUntil::FifteenMinutes,
+                Utc.with_ymd_and_hms(2026, 10, 30, 20, 45, 0).unwrap(),
+            ),
+            (
+                SnoozeUntil::OneHour,
+                Utc.with_ymd_and_hms(2026, 10, 30, 21, 30, 0).unwrap(),
+            ),
+            (
+                SnoozeUntil::ThreeHours,
+                Utc.with_ymd_and_hms(2026, 10, 30, 23, 30, 0).unwrap(),
+            ),
+        ] {
+            let at = snooze_time(until, tz, now, "09:00").expect("time");
+            assert_eq!(at.timestamp_subsec_nanos(), 0);
+            assert_eq!(at, expected);
+        }
     }
 
     fn digest_day() -> NaiveDate {
@@ -1364,6 +1474,7 @@ mod tests {
             kind: DigestKind::Morning,
             day: digest_day(),
             target_day: digest_day(),
+            from_saved_view: false,
             saved_view: None,
             timezone: "Europe/Moscow".parse().expect("tz"),
             scope: DigestScope::All,
@@ -1832,6 +1943,7 @@ mod tests {
         let event = event_line("Встреча", "14:00–15:00");
 
         let mut view = digest_view(vec![overdue, today, event]);
+        view.from_saved_view = true;
         view.saved_view = Some((view_id, "Работа".into()));
         view.scope = DigestScope::Mine;
         set_open_assignee(&mut view, Some(Uuid::now_v7()), Some("Маша"));
@@ -1852,6 +1964,62 @@ mod tests {
             heading(&digest_ui(&manual)),
             "☀️ На сегодня · пт, 30 окт · Работа"
         );
+    }
+
+    #[test]
+    fn digest_show_more_uses_digest_more_action_for_saved_view() {
+        let view_id = Uuid::now_v7();
+        let mut view = digest_view((0..25).map(|n| open_task(&format!("Задача {n}"))).collect());
+        let list_id = view.tasks_list.expect("tasks list");
+        view.from_saved_view = true;
+        view.saved_view = Some((view_id, "Работа".into()));
+
+        let ui = digest_ui(&view);
+        let more = find_button(&ui, "Показать ещё");
+        assert_eq!(
+            more.action,
+            Action::DigestMore {
+                view_id,
+                fallback: Box::new(Screen::List {
+                    list_id,
+                    page: 0,
+                    edit: false,
+                    from_lists: false,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn digest_from_saved_view_with_deleted_view_keeps_single_list_and_all_labels() {
+        let mut overdue = open_task("Просроченная");
+        overdue.section = DigestSection::Overdue;
+        let today = open_task("Сегодняшняя");
+        let mut lines = vec![overdue, today];
+        lines.extend((0..20).map(|n| open_task(&format!("Задача {n}"))));
+
+        let mut view = digest_view(lines);
+        view.from_saved_view = true;
+        view.saved_view = None;
+        view.scope = DigestScope::Mine;
+        set_open_assignee(&mut view, Some(Uuid::now_v7()), Some("Маша"));
+
+        let ui = digest_ui(&view);
+        assert_eq!(heading(&ui), "☀️ Доброе утро! · пт, 30 окт");
+        let html = digest_html(&ui);
+        assert!(!html.contains("<b>Сегодня</b>"), "{html}");
+        assert!(!html.contains("<b>Просрочено</b>"), "{html}");
+        assert!(
+            html.contains("☐ Просроченная · весь день · 👤 Маша"),
+            "{html}"
+        );
+        let more = find_button(&ui, "Показать ещё");
+        assert!(matches!(
+            more.action,
+            Action::Go {
+                to: Screen::Mine { page: 0 }
+            }
+        ));
     }
 
     #[test]
@@ -2087,18 +2255,62 @@ mod tests {
     }
 
     #[test]
-    fn task_reminder_has_dismiss_button_on_the_third_row() {
+    fn task_reminder_has_three_rows_with_four_snooze_buttons_and_custom_all_day_time() {
         let (tz, now) = moscow_now();
-        let item = notice_item("Оплатить интернет");
+        let mut item = notice_item("Оплатить интернет");
+        item.version = 5;
         let list = notice_list(ListKind::Tasks, "Задачи");
-        let ui = reminder_ui(&item, &list, tz, now, ReminderHeading::InMinutes(15));
+        let ui = reminder_ui(
+            &item,
+            &list,
+            tz,
+            now,
+            ReminderHeading::InMinutes(15),
+            "08:00",
+        );
 
         let rows = button_rows(&ui);
         assert_eq!(rows.len(), 3, "{rows:?}");
-        assert_eq!(row_labels(rows[0]), ["✓ Выполнено", "😴 Отложить на час"]);
-        assert_eq!(row_labels(rows[1]), ["📅 Завтра в 09:00", "📋 Открыть"]);
-        assert_eq!(row_labels(rows[2]), ["🗑 Убрать"]);
-        assert!(matches!(rows[2][0].action, Action::NoticeClose));
+        assert_eq!(
+            row_labels(rows[0]),
+            ["✓ Выполнено", "📋 Открыть", "🗑 Убрать"]
+        );
+        assert_eq!(row_labels(rows[1]), ["😴 15 мин", "😴 1 ч", "😴 3 ч"]);
+        assert_eq!(row_labels(rows[2]), ["📅 Завтра в 08:00"]);
+        assert!(rows.iter().all(|row| row.len() <= 3));
+        assert!(matches!(rows[0][2].action, Action::NoticeClose));
+        assert_eq!(
+            rows[1][0].action,
+            Action::Snooze {
+                item_id: item.id,
+                until: SnoozeUntil::FifteenMinutes,
+                version: Some(5),
+            }
+        );
+        assert_eq!(
+            rows[1][1].action,
+            Action::Snooze {
+                item_id: item.id,
+                until: SnoozeUntil::OneHour,
+                version: Some(5),
+            }
+        );
+        assert_eq!(
+            rows[1][2].action,
+            Action::Snooze {
+                item_id: item.id,
+                until: SnoozeUntil::ThreeHours,
+                version: Some(5),
+            }
+        );
+        assert_eq!(
+            rows[2][0].action,
+            Action::Snooze {
+                item_id: item.id,
+                until: SnoozeUntil::TomorrowMorning,
+                version: Some(5),
+            }
+        );
     }
 
     #[test]
@@ -2107,7 +2319,14 @@ mod tests {
         let mut item = notice_item("Маникюр");
         item.end_at = Some(Utc.with_ymd_and_hms(2026, 11, 23, 13, 30, 0).unwrap());
         let list = notice_list(ListKind::Events, "События");
-        let ui = reminder_ui(&item, &list, tz, now, ReminderHeading::InMinutes(15));
+        let ui = reminder_ui(
+            &item,
+            &list,
+            tz,
+            now,
+            ReminderHeading::InMinutes(15),
+            "08:00",
+        );
 
         let rows = button_rows(&ui);
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -2118,7 +2337,11 @@ mod tests {
             !rows
                 .iter()
                 .flat_map(|row| row_labels(row))
-                .any(|label| label.contains("Закрыть")),
+                .any(|label| label.contains("Закрыть")
+                    || label.contains("15 мин")
+                    || label.contains("1 ч")
+                    || label.contains("3 ч")
+                    || label.contains("Завтра")),
             "{rows:?}"
         );
     }

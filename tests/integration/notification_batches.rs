@@ -236,8 +236,14 @@ async fn one_deferred_notification_is_an_ordinary_message() {
         .into_iter()
         .map(|(label, _)| label)
         .collect();
-    for label in ["Выполнено", "Отложить на час", "Завтра в 09:00", "Открыть"]
-    {
+    for label in [
+        "Выполнено",
+        "😴 15 мин",
+        "😴 1 ч",
+        "😴 3 ч",
+        "Завтра в 09:00",
+        "Открыть",
+    ] {
         assert!(
             labels.iter().any(|item| item.contains(label)),
             "{label}: {labels:?}"
@@ -576,7 +582,7 @@ async fn snooze_from_a_single_notice_is_replaced_by_the_batch_message() {
 
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 21, 30)).await;
     let (message_id, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), message_id)
+    bot.press_data(&button_of(&html, "😴 1 ч"), message_id)
         .await;
 
     // Срок snooze (22:30) попал в тихие часы: доставка ждёт утра.

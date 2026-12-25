@@ -1592,6 +1592,14 @@ pub enum Action {
         /// Версия задачи на момент отрисовки.
         version: i32,
     },
+    /// «Показать ещё» в сводке по сохранённому виду: проверяет видимость вида в
+    /// момент клика и открывает `Screen::SavedView` либо `fallback` без ошибки.
+    DigestMore {
+        /// Сохранённый вид, по которому собрана сводка.
+        view_id: Uuid,
+        /// Запасной экран, если вид к моменту клика удалён или скрыт.
+        fallback: Box<Screen>,
+    },
     /// Перелистнуть сводное сообщение после тихих часов.
     BatchPage {
         /// Сводное сообщение.
@@ -1854,9 +1862,13 @@ pub enum TimeField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnoozeUntil {
+    /// На 15 минут.
+    FifteenMinutes,
     /// На час.
     OneHour,
-    /// До завтра, 09:00.
+    /// На 3 часа.
+    ThreeHours,
+    /// До завтра в пользовательское время вседневных напоминаний.
     TomorrowMorning,
 }
 
@@ -2697,14 +2709,24 @@ mod tests {
 
     #[test]
     fn snooze_actions_carry_the_rendered_version() {
-        let snooze = Action::Snooze {
-            item_id: Uuid::nil(),
-            until: SnoozeUntil::TomorrowMorning,
-            version: Some(7),
-        };
-        let payload = serde_json::to_value(&snooze).expect("snooze payload");
-        assert_eq!(payload["version"], json!(7));
-        assert_eq!(snooze.version(), Some(7));
+        for (until, expected) in [
+            (SnoozeUntil::FifteenMinutes, "fifteen_minutes"),
+            (SnoozeUntil::OneHour, "one_hour"),
+            (SnoozeUntil::ThreeHours, "three_hours"),
+            (SnoozeUntil::TomorrowMorning, "tomorrow_morning"),
+        ] {
+            let snooze = Action::Snooze {
+                item_id: Uuid::nil(),
+                until,
+                version: Some(7),
+            };
+            let payload = serde_json::to_value(&snooze).expect("snooze payload");
+            assert_eq!(payload["until"], json!(expected));
+            assert_eq!(payload["version"], json!(7));
+            assert_eq!(snooze.version(), Some(7));
+            let roundtrip: Action = serde_json::from_value(payload).expect("snooze roundtrip");
+            assert_eq!(roundtrip, snooze);
+        }
 
         let batch = Action::BatchSnooze {
             batch_id: Uuid::nil(),
@@ -2714,6 +2736,25 @@ mod tests {
         let payload = serde_json::to_value(&batch).expect("batch snooze payload");
         assert_eq!(payload["version"], json!(9));
         assert_eq!(batch.version(), Some(9));
+    }
+
+    #[test]
+    fn digest_more_serializes_and_names_correctly() {
+        let view_id = Uuid::now_v7();
+        let action = Action::DigestMore {
+            view_id,
+            fallback: Box::new(Screen::Agenda {
+                list: None,
+                page: 0,
+            }),
+        };
+        assert_eq!(action.name(), "digest_more");
+        assert_eq!(action.version(), None);
+        let payload = serde_json::to_value(&action).expect("digest_more payload");
+        assert_eq!(payload["a"], json!("digest_more"));
+        assert_eq!(payload["view_id"], json!(view_id));
+        let roundtrip: Action = serde_json::from_value(payload).expect("digest_more roundtrip");
+        assert_eq!(roundtrip, action);
     }
 
     #[test]

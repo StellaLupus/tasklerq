@@ -399,13 +399,15 @@ async fn scheduler_reminder_has_five_action_buttons() {
     assert!(html.contains("⏰ Через 15 мин"), "{html}");
     assert!(html.contains("Оплатить интернет"), "{html}");
     let labels: Vec<String> = buttons(&html).into_iter().map(|(label, _)| label).collect();
-    assert_eq!(labels.len(), 5, "{labels:?}");
+    assert_eq!(labels.len(), 7, "{labels:?}");
     for expected in [
         "Выполнено",
-        "Отложить на час",
-        "Завтра в 09:00",
         "Открыть",
         "Убрать",
+        "😴 15 мин",
+        "😴 1 ч",
+        "😴 3 ч",
+        "Завтра в 09:00",
     ] {
         assert!(
             labels.iter().any(|label| label.contains(expected)),
@@ -507,7 +509,7 @@ async fn snooze_one_hour_creates_one_delivery_and_keeps_the_due_date() {
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     let pressed_at = bot.now;
 
     bot.press_data(&snooze, message_id).await;
@@ -546,7 +548,7 @@ async fn snooze_one_hour_creates_one_delivery_and_keeps_the_due_date() {
     assert_eq!(message_count(&bot, "Позвонить маме"), 1);
     assert!(deleted(&bot, message_id));
     let (_, reminder) = bot.latest();
-    assert_eq!(buttons(&reminder).len(), 5, "{reminder}");
+    assert_eq!(buttons(&reminder).len(), 7, "{reminder}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -633,7 +635,7 @@ async fn snooze_at_night_is_delivered_at_the_end_of_quiet_hours() {
 
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 21, 30)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
 
     // 22:30 попадает в тихие часы: доставка переносится на 08:00.
@@ -652,7 +654,7 @@ async fn snooze_at_night_is_delivered_at_the_end_of_quiet_hours() {
     .await;
     assert_eq!(message_count(&bot, "Выключить свет"), 1);
     assert!(deleted(&bot, message_id));
-    assert_eq!(buttons(&bot.latest().1).len(), 5);
+    assert_eq!(buttons(&bot.latest().1).len(), 7);
     assert_eq!(snooze_rows(&db.pool, item.id).await[0].0, "sent");
 }
 
@@ -667,7 +669,7 @@ async fn disabling_reminders_cancels_a_snoozed_delivery() {
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
     let deliver_at = snooze_rows(&db.pool, item.id).await[0].1;
 
@@ -705,7 +707,7 @@ async fn completing_the_task_cancels_the_snoozed_delivery() {
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
     let deliver_at = snooze_rows(&db.pool, item.id).await[0].1;
 
@@ -740,7 +742,7 @@ async fn actions_on_a_deleted_task_report_unavailable_and_do_nothing() {
     let household = household_for(&db.pool, bot.chat).await;
     let due = rounded_now() + Duration::hours(3);
 
-    for label in ["Выполнено", "на час", "Завтра в 09:00", "Открыть"] {
+    for label in ["Выполнено", "😴 1 ч", "Завтра в 09:00", "Открыть"] {
         let item = create_task(
             &db.pool,
             &household,
@@ -807,7 +809,7 @@ async fn done_and_snooze_on_a_completed_task_change_nothing() {
     let snoozed = create_task(&db.pool, &household, "Выполненная задача", due, None).await;
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     items::complete(
         &mut conn,
         household.household_id,
@@ -878,7 +880,7 @@ async fn snooze_records_the_current_occurrence_as_origin() {
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
 
     let reminder_key = reminder_occurrence_key(&db.pool, timed.id).await;
@@ -898,7 +900,7 @@ async fn snooze_records_the_current_occurrence_as_origin() {
     let all_day = create_all_day_task(&db.pool, &household, "Вынести мусор", day).await;
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 9, 0)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
 
     let reminder_key = reminder_occurrence_key(&db.pool, all_day.id).await;
@@ -927,7 +929,7 @@ async fn changed_due_cancels_the_snooze_and_the_new_reminder_fires() {
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 9, 0)).await;
     let (message_id, html) = bot.latest();
     assert!(html.contains("⏰ Сегодня"), "{html}");
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
     let snooze_at = snooze_rows(&db.pool, item.id).await[0].1;
 
@@ -971,7 +973,7 @@ async fn removed_due_cancels_the_snooze() {
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
     let snooze_at = snooze_rows(&db.pool, item.id).await[0].1;
 
@@ -1011,7 +1013,7 @@ async fn completing_a_recurring_task_cancels_the_snooze_of_the_previous_occurren
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&snooze, message_id).await;
     let snooze_at = snooze_rows(&db.pool, item.id).await[0].1;
 
@@ -1158,10 +1160,10 @@ async fn snooze_until_morning_survives_midnight_for_an_all_day_task() {
 
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 21, 0)).await;
     let (message_id, html) = bot.latest();
-    let tomorrow = button_of(&html, "Завтра в 09:00");
+    let tomorrow = button_of(&html, "Завтра в 21:00");
     bot.press_data(&tomorrow, message_id).await;
 
-    let next_morning = local_utc(moscow, day + Duration::days(1), 9, 0);
+    let next_morning = local_utc(moscow, day + Duration::days(1), 21, 0);
     let rows = snooze_rows(&db.pool, item.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1, next_morning);
@@ -1195,7 +1197,7 @@ async fn snooze_in_a_stale_reminder_only_redraws_and_then_works() {
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let stale = button_of(&html, "на час");
+    let stale = button_of(&html, "😴 1 ч");
     sqlx::query(
         "UPDATE items SET title = 'Позвонить маме (новая)', version = version + 1 WHERE id = $1",
     )
@@ -1215,7 +1217,7 @@ async fn snooze_in_a_stale_reminder_only_redraws_and_then_works() {
     assert!(!edited.contains("😴 Напомню"), "{edited}");
 
     // Новая версия кнопки откладывает напоминание на час.
-    let next = button_of(&edited, "на час");
+    let next = button_of(&edited, "😴 1 ч");
     let pressed_at = bot.now;
     bot.press_data(&next, message_id).await;
     let rows = snooze_rows(&db.pool, item.id).await;
@@ -1290,7 +1292,7 @@ async fn repeat_morning_snooze_after_due_change(cancel_before_second: bool) {
     tick_and_deliver(&mut bot, &db.pool, local_utc(moscow, day, 21, 45)).await;
     let (message_id, html) = bot.latest();
     let tomorrow = button_of(&html, "Завтра в 09:00");
-    let other_snooze = button_of(&html, "на час");
+    let other_snooze = button_of(&html, "😴 1 ч");
     bot.press_data(&tomorrow, message_id).await;
 
     let next_morning = local_utc(moscow, day + Duration::days(1), 9, 0);
@@ -1377,7 +1379,7 @@ async fn a_snooze_token_without_a_version_still_snoozes() {
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    let snooze = button_of(&html, "на час");
+    let snooze = button_of(&html, "😴 1 ч");
 
     sqlx::query(
         "UPDATE items SET title = 'Позвонить маме (новая)', version = version + 1 WHERE id = $1",
@@ -1446,8 +1448,7 @@ async fn event_reminder_shows_start_end_and_event_actions() {
             "button `{expected}` missing: {labels:?}"
         );
     }
-    for forbidden in ["Выполнено", "Отложить на час", "Завтра в 09:00"]
-    {
+    for forbidden in ["Выполнено", "15 мин", "1 ч", "3 ч", "Завтра в 09:00"] {
         assert!(
             !labels.iter().any(|label| label.contains(forbidden)),
             "button `{forbidden}` must be absent: {labels:?}"
@@ -1673,7 +1674,7 @@ async fn dismiss_after_snooze_deletes_the_message_and_keeps_the_snooze_pending()
 
     tick_and_deliver(&mut bot, &db.pool, due - Duration::minutes(15)).await;
     let (message_id, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), message_id)
+    bot.press_data(&button_of(&html, "😴 1 ч"), message_id)
         .await;
     let rows = snooze_rows(&db.pool, item.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -1968,7 +1969,7 @@ async fn undo_in_the_window_cancels_the_scheduled_delete() {
     assert_eq!(item_status(&db.pool, item.id).await.0, "open");
     let (_, restored) = bot.latest();
     assert!(!restored.contains("✅"), "{restored}");
-    assert!(restored.contains("Отложить на час"), "{restored}");
+    assert!(restored.contains("😴 1 ч"), "{restored}");
 
     tick_and_deliver(&mut bot, &db.pool, at + Duration::minutes(11)).await;
     assert!(
@@ -2609,7 +2610,7 @@ async fn snooze_records_the_message_it_will_replace() {
 
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (message_id, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), message_id)
+    bot.press_data(&button_of(&html, "😴 1 ч"), message_id)
         .await;
 
     assert_eq!(
@@ -2638,7 +2639,7 @@ async fn repeating_the_same_snooze_from_the_same_message_queues_no_delete() {
 
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (message_id, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), message_id)
+    bot.press_data(&button_of(&html, "😴 1 ч"), message_id)
         .await;
 
     // Повтор того же snooze из того же сообщения: новый токен, тот же id.
@@ -2719,7 +2720,7 @@ async fn snooze_after_cancel_from_another_message_deletes_the_overwritten_one() 
 
     tick_and_deliver(&mut bot, &db.pool, at).await;
     let (first_id, html) = bot.latest();
-    bot.press_data(&button_of(&html, "на час"), first_id).await;
+    bot.press_data(&button_of(&html, "😴 1 ч"), first_id).await;
     let snoozed_at = snooze_rows(&db.pool, item.id).await[0].1;
     assert_eq!(
         snooze_replaces(&db.pool, item.id).await,
@@ -2762,7 +2763,7 @@ async fn snooze_after_cancel_from_another_message_deletes_the_overwritten_one() 
 
     // Тот же час snooze из другого сообщения: поле обновлено. Удаление прежнего
     // сообщения тем же ключом уже поставлено отменой — вторая строка не создаётся.
-    bot.press_data_pending(&button_of(&html, "на час"), second_id)
+    bot.press_data_pending(&button_of(&html, "😴 1 ч"), second_id)
         .await;
     let rows = snooze_rows(&db.pool, item.id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -3208,7 +3209,7 @@ async fn done_on_a_changed_recurring_task_keeps_the_delivery_open() {
     // Сообщение снова показывает напоминание, а не «✅ Выполнено».
     let (_, redrawn) = bot.latest();
     assert!(!redrawn.contains("✅ Выполнено"), "{redrawn}");
-    assert!(redrawn.contains("Отложить на час"), "{redrawn}");
+    assert!(redrawn.contains("😴 1 ч"), "{redrawn}");
 }
 
 // ===== Касание строки сводки: Action::DigestToggle (0019, пункт 4.1) =====
@@ -3949,4 +3950,349 @@ async fn digest_toggle_owner_stale_open_button_after_completion_toasts_done() {
     );
     let (_, after) = bot.latest();
     assert!(after.contains("✅ Вынести мусор · Маша"), "{after}");
+}
+
+// ===== Гибкий snooze, Mute, Action::DigestMore и from_saved_view (0027, 5.1) =====
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn four_snooze_buttons_use_custom_all_day_time_and_check_version() {
+    let db = isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    sqlx::query(
+        "UPDATE users
+         SET settings = jsonb_set(
+             settings,
+             '{notifications}',
+             COALESCE(settings->'notifications', '{}'::jsonb) || $2::jsonb,
+             true
+         )
+         WHERE id = $1",
+    )
+    .bind(household.owner_id)
+    .bind(json!({
+        "quiet_hours_enabled": false,
+        "digest_enabled": false,
+        "all_day_time": "08:00"
+    }))
+    .execute(&db.pool)
+    .await
+    .expect("set all_day_time");
+
+    let at = next_moscow_time(&bot, 10, 0);
+    bot.freeze_at(at);
+    let moscow = chrono_tz::Europe::Moscow;
+    let tomorrow = at.with_timezone(&moscow).date_naive() + Duration::days(1);
+    let expected_tomorrow = moscow
+        .from_local_datetime(&tomorrow.and_hms_opt(8, 0, 0).expect("time"))
+        .single()
+        .expect("local")
+        .with_timezone(&Utc);
+
+    let cases = [
+        ("😴 15 мин", at + Duration::minutes(15)),
+        ("😴 1 ч", at + Duration::hours(1)),
+        ("😴 3 ч", at + Duration::hours(3)),
+        ("📅 Завтра в 08:00", expected_tomorrow),
+    ];
+
+    for (label, expected_at) in cases {
+        let item = create_task(
+            &db.pool,
+            &household,
+            &format!("Задача {label}"),
+            at + Duration::minutes(15),
+            None,
+        )
+        .await;
+        tick_and_deliver(&mut bot, &db.pool, at).await;
+        let (message_id, html) = bot.latest();
+        assert!(html.contains("📅 Завтра в 08:00"), "{html}");
+        assert!(!html.contains("09:00"), "{html}");
+        bot.press_data(&button_of(&html, label), message_id).await;
+
+        let rows = snooze_rows(&db.pool, item.id).await;
+        assert_eq!(rows.len(), 1, "{label}: {rows:?}");
+        assert_eq!(rows[0].0, "pending", "{label}: {rows:?}");
+        assert_eq!(rows[0].1, expected_at, "{label}: {rows:?}");
+    }
+
+    // Проверка устаревшей версии для всех 4 кнопок snooze.
+    let stale_item = create_task(
+        &db.pool,
+        &household,
+        "Устаревшая задача",
+        at + Duration::minutes(15),
+        None,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (message_id, html) = bot.latest();
+    let stale_tokens: Vec<(&str, String)> = ["😴 15 мин", "😴 1 ч", "😴 3 ч", "📅 Завтра в 08:00"]
+        .into_iter()
+        .map(|label| (label, button_of(&html, label)))
+        .collect();
+
+    sqlx::query(
+        "UPDATE items SET title = 'Обновлённая задача', version = version + 1 WHERE id = $1",
+    )
+    .bind(stale_item.id)
+    .execute(&db.pool)
+    .await
+    .expect("bump version");
+
+    for (label, token) in stale_tokens {
+        bot.press_data(&token, message_id).await;
+        assert_eq!(
+            last_toast(&bot).as_deref(),
+            Some("Задача уже изменилась"),
+            "{label}"
+        );
+        assert!(
+            snooze_rows(&db.pool, stale_item.id).await.is_empty(),
+            "{label}: stale snooze must not create delivery"
+        );
+        let (_, redrawn) = bot.latest();
+        assert!(redrawn.contains("Обновлённая задача"), "{label}: {redrawn}");
+        assert!(redrawn.contains("📅 Завтра в 08:00"), "{label}: {redrawn}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snooze_rejected_on_muted_task_and_on_event() {
+    let db = isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    quiet_off(&db.pool, bot.chat).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    let at = next_moscow_time(&bot, 10, 0);
+    bot.freeze_at(at);
+
+    // 1. Задача переведена в `reminder_mode = 'mute'`.
+    let item = create_task(
+        &db.pool,
+        &household,
+        "Без напоминаний",
+        at + Duration::minutes(15),
+        None,
+    )
+    .await;
+    tick_and_deliver(&mut bot, &db.pool, at).await;
+    let (message_id, html) = bot.latest();
+    let old_snooze = button_of(&html, "😴 15 мин");
+
+    sqlx::query("UPDATE items SET reminder_mode = 'mute', version = version + 1 WHERE id = $1")
+        .bind(item.id)
+        .execute(&db.pool)
+        .await
+        .expect("mute task");
+
+    bot.press_data(&old_snooze, message_id).await;
+    assert_eq!(
+        last_toast(&bot).as_deref(),
+        Some("Напоминания для этой задачи отключены")
+    );
+    assert!(snooze_rows(&db.pool, item.id).await.is_empty());
+    let (_, redrawn) = bot.latest();
+    assert!(!redrawn.contains("😴 15 мин"), "{redrawn}");
+    assert!(!redrawn.contains("Завтра в"), "{redrawn}");
+
+    // Даже свежий токен с актуальной версией отклоняется на `Mute`-задаче.
+    let current_version = item_status(&db.pool, item.id).await.2;
+    let fresh = fresh_snooze_token(
+        &db.pool,
+        &bot,
+        &household,
+        item.id,
+        current_version,
+        SnoozeUntil::ThreeHours,
+    )
+    .await;
+    bot.press_data(&fresh, message_id).await;
+    assert_eq!(
+        last_toast(&bot).as_deref(),
+        Some("Напоминания для этой задачи отключены")
+    );
+    assert!(snooze_rows(&db.pool, item.id).await.is_empty());
+
+    // 2. Событие: все 4 варианта `SnoozeUntil` отклоняются.
+    let event = create_event(
+        &db.pool,
+        &household,
+        "Концерт",
+        at + Duration::hours(2),
+        at + Duration::hours(4),
+        None,
+    )
+    .await;
+    for until in [
+        SnoozeUntil::FifteenMinutes,
+        SnoozeUntil::OneHour,
+        SnoozeUntil::ThreeHours,
+        SnoozeUntil::TomorrowMorning,
+    ] {
+        let token =
+            fresh_snooze_token(&db.pool, &bot, &household, event.id, event.version, until).await;
+        bot.press_data(&token, message_id).await;
+        assert_eq!(
+            last_toast(&bot).as_deref(),
+            Some("Событие нельзя отложить"),
+            "{until:?}"
+        );
+        assert!(snooze_rows(&db.pool, event.id).await.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_more_opens_saved_view_and_falls_back_after_view_deletion() {
+    use tasklerq::domain::search::{FilterSpec, SavedViewScope, SearchSort, StatusQuery};
+    use tasklerq::storage::repositories::saved_views;
+
+    let db = isolated_db().await;
+    let mut bot = onboarded(&db.pool).await;
+    let household = household_for(&db.pool, bot.chat).await;
+    set_household_timezone(&db.pool, household.household_id, "Europe/Moscow").await;
+    let (masha, _) = add_member(&db.pool, household.household_id, "Маша", false).await;
+
+    let day = digest_morning(&mut bot, &db.pool).await;
+    let now = bot.now;
+
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let view = saved_views::create(
+        &mut conn,
+        household.household_id,
+        SavedViewScope::Household,
+        None,
+        "Работа",
+        FilterSpec {
+            status: StatusQuery::All,
+            sort: SearchSort::CreatedDesc,
+            ..FilterSpec::default()
+        },
+        now - Duration::hours(1),
+    )
+    .await
+    .expect("saved view");
+    drop(conn);
+
+    sqlx::query(
+        "UPDATE users
+         SET settings = jsonb_set(
+             settings,
+             '{notifications}',
+             COALESCE(settings->'notifications', '{}'::jsonb) || $2::jsonb,
+             true
+         )
+         WHERE id = $1",
+    )
+    .bind(household.owner_id)
+    .bind(json!({
+        "digest_enabled": true,
+        "digest_scope": "mine",
+        "digest_view_id": view.id,
+        "quiet_hours_enabled": false,
+    }))
+    .execute(&db.pool)
+    .await
+    .expect("set digest_view_id");
+
+    // 22 открытые задачи (> 20), включая просроченные и назначенные Маше.
+    let mut first_masha_task = None;
+    for idx in 1..=22 {
+        let mut input = new_item(household.tasks_list_id, &format!("Рабочая {idx}"));
+        input.due_date = Some(if idx % 2 == 0 {
+            day - Duration::days(1)
+        } else {
+            day
+        });
+        if idx == 22 {
+            input.assignee_user_id = Some(masha);
+        }
+        let created = create_item(
+            &db.pool,
+            &household,
+            household.tasks_list_id,
+            &household.owner(),
+            input,
+        )
+        .await;
+        if idx == 22 {
+            first_masha_task = Some(created);
+        }
+    }
+    let masha_task = first_masha_task.expect("masha task");
+
+    tick_and_deliver(&mut bot, &db.pool, now).await;
+    let (digest_msg_id, digest_html) = bot.latest();
+    assert!(digest_html.contains("· Работа"), "{digest_html}");
+    assert!(digest_html.contains("…и ещё 2 задачи"), "{digest_html}");
+    assert!(
+        digest_html.contains("Рабочая 22") && digest_html.contains("👤 Маша"),
+        "saved view digest must show Маша's task with label: {digest_html}"
+    );
+    assert!(!digest_html.contains("<b>Сегодня</b>"), "{digest_html}");
+    assert!(!digest_html.contains("<b>Просрочено</b>"), "{digest_html}");
+
+    // 1. Вид жив: «Показать ещё» открывает Screen::SavedView «Работа».
+    let more_token = button_of(&digest_html, "Показать ещё");
+    bot.press_data(&more_token, digest_msg_id).await;
+    bot.assert_screen_contains("Работа");
+
+    // 2. Удаляем сохранённый вид после доставки сводки.
+    let mut conn = db.pool.acquire().await.expect("conn");
+    saved_views::delete(&mut conn, household.household_id, view.id, None)
+        .await
+        .expect("delete view");
+
+    // 3. F1≈F6: уже доставленная сводка при перерисовке (`digest_view`) не
+    //    скрывает задачу Маши при `digest_scope = mine`, сохраняет `👤 Маша`
+    //    и не вставляет чередующиеся заголовки разделов!
+    let delivery_id = digest_delivery_id(&db.pool, household.owner_id).await;
+    let redrawn_view = tasklerq::jobs::digest::digest_view(&mut conn, delivery_id)
+        .await
+        .expect("digest_view after delete");
+    drop(conn);
+    assert!(redrawn_view.from_saved_view);
+    assert!(redrawn_view.saved_view.is_none());
+    assert!(
+        redrawn_view
+            .lines
+            .iter()
+            .any(|line| line.item_id == masha_task.id),
+        "Маша's task must remain visible in already-delivered saved-view digest"
+    );
+    let redrawn_ui = tasklerq::telegram::bot::notify::digest_ui(&redrawn_view);
+    let tokens = vec!["t:AAAAAAAAAAAAAAAA".to_owned(); redrawn_ui.button_count()];
+    let redrawn_html = tasklerq::telegram::rich::render(&redrawn_ui, &tokens).html;
+    assert!(redrawn_html.contains("👤 Маша"), "{redrawn_html}");
+    assert!(!redrawn_html.contains("<b>Сегодня</b>"), "{redrawn_html}");
+    assert!(
+        !redrawn_html.contains("<b>Просрочено</b>"),
+        "{redrawn_html}"
+    );
+
+    // 4. Клик по `Action::DigestMore` после удаления вида откатывается на
+    //    fallback (`Screen::Mine`) без ошибки и без экрана «Вид не найден».
+    let fallback_action = Action::DigestMore {
+        view_id: view.id,
+        fallback: Box::new(tasklerq::telegram::bot::model::Screen::Mine { page: 0 }),
+    };
+    let specs = [NewToken {
+        telegram_user_id: bot.chat,
+        household_id: Some(household.household_id),
+        scope: Scope::Notice,
+        action: fallback_action.name(),
+        payload: serde_json::to_value(&fallback_action).expect("payload"),
+        version: fallback_action.version(),
+    }];
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let stale_more = callbacks::issue_many(&mut conn, &specs, bot.now)
+        .await
+        .expect("digest_more token")
+        .remove(0);
+    drop(conn);
+
+    bot.press_data(&stale_more, digest_msg_id).await;
+    let screen = bot.screen();
+    assert!(screen.contains("Мои задачи"), "{screen}");
+    assert!(!screen.contains("не найден"), "{screen}");
 }

@@ -770,9 +770,8 @@ async fn digest_view_with(
     } else {
         day
     };
-    let saved_view = if kind != DigestKind::Evening
-        && let Some(view_id) = effective_view_id
-    {
+    let from_saved_view = kind != DigestKind::Evening && effective_view_id.is_some();
+    let saved_view = if from_saved_view && let Some(view_id) = effective_view_id {
         match saved_views::get_visible(conn, delivery.household_id, view_id, Some(delivery.user_id))
             .await
         {
@@ -827,7 +826,7 @@ async fn digest_view_with(
         // что items::mine_predicate у content: назначена получателю или общая.
         // Для сводки по сохранённому виду фильтр `Mine` не накладывается:
         // строки уже отобраны фильтром вида.
-        if saved_view.is_none()
+        if !from_saved_view
             && scope == DigestScope::Mine
             && !item.is_none_or(|item| {
                 item.assignee_user_id
@@ -970,6 +969,7 @@ async fn digest_view_with(
         kind,
         day,
         target_day,
+        from_saved_view,
         saved_view,
         timezone,
         scope,

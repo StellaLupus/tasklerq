@@ -20,7 +20,9 @@ use crate::telegram::ru;
 
 use super::super::model::{Action, SnoozeUntil, Ui};
 use super::super::{Ctx, Fail};
-use super::{edit_notice, insert_snooze, open, snooze_time, title_spans, when_line};
+use super::{
+    edit_notice, insert_snooze, open, snooze_time, title_spans, user_all_day_time, when_line,
+};
 
 /// Сколько блоков сводного сообщения помещается на страницу.
 pub const BATCH_PAGE_SIZE: usize = 5;
@@ -641,7 +643,8 @@ async fn snooze_batch_item(
         return Ok(false);
     }
 
-    let deliver_at = snooze_time(SnoozeUntil::OneHour, ctx.tz, ctx.now)?;
+    let all_day_time = user_all_day_time(ctx);
+    let deliver_at = snooze_time(SnoozeUntil::OneHour, ctx.tz, ctx.now, &all_day_time)?;
     let origin_key = snooze_origin(item.due_at, item.due_date);
     // Сводное сообщение snooze не удаляет: заменяемого сообщения нет.
     insert_snooze(ctx, item_id, &origin_key, deliver_at, batched, None).await?;
